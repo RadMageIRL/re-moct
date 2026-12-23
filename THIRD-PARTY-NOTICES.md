@@ -15,7 +15,7 @@ license texts referenced here must accompany the distribution.
 
 | Component | Purpose in RE-MOCT | How linked | License | Upstream |
 |-----------|--------------------|------------|---------|----------|
-| **miniaudio** | Audio device I/O, decode/convert, resample | Vendored header (`lib/miniaudio.h`) | Public domain (Unlicense) **or** MIT-0 (dual, your choice) | https://github.com/mackron/miniaudio |
+| **miniaudio** | Audio device I/O, decode/convert, resample | Vendored header (`lib/miniaudio.h`, 0.11.26 with a small local patch, see `lib/MINIAUDIO.md`) | Public domain (Unlicense) **or** MIT-0 (dual, your choice) | https://github.com/mackron/miniaudio |
 | **nlohmann/json** | JSON parsing (metadata, service APIs) | Vendored header (`lib/json.hpp`) | MIT | https://github.com/nlohmann/json |
 | **Openwall MD5** (Solar Designer) | `api_sig` signing for Last.fm | Vendored C (`lib/md5.c`, `lib/md5.h`), byte-verbatim | Public domain | https://openwall.info/wiki/people/solar/software/public-domain-source-code-md5 |
 | **PDCursesMod** (Bill Gray) | Terminal UI on Windows (the wingui/GDI port) | Vendored C (`lib/pdcursesmod/`), compiled in (Windows only) | Public domain | https://github.com/Bill-Gray/PDCursesMod |
@@ -81,7 +81,7 @@ build; there is no configure option that leaves it out.
 
 > **VERIFY before shipping binaries:** copy the exact upstream `NOTICE` / license file
 > from the FDK-AAC build you link and confirm the four obligations above against it.
-> For 1.6.3, `licenses/FDK-AAC-LICENSE` is byte-identical to the file the MSYS2
+> For 1.6.4, `licenses/FDK-AAC-LICENSE` is byte-identical to the file the MSYS2
 > fdk-aac 2.0.3 package installs.
 
 ### ⚠ TagLib - LGPL-2.1-only OR MPL-1.1 (dual)

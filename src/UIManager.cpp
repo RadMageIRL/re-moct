@@ -12,6 +12,8 @@
 #include "PortUtil.h"   // port::exeDir - locate a bundled wingui font beside the exe
 #include "BrowserPins.h" // the one pinned-row order, shared by refreshDir and the sort
 #include "BrowserSections.h" // slice 17: the one virtual-section flag set
+#include "ProgressRow.h"
+#include "HelpKeys.h"
 #include "PaneScroll.h"  // the one cursor/scroll rule, shared by both list panes
 #ifdef _WIN32
 #include <shellapi.h>   // ShellExecuteA for Last.fm browser auth
@@ -19,6 +21,7 @@
 #include <termios.h>    // IXON off so ^Q/^S reach curses (ctor block below)
 #include <unistd.h>
 #endif
+#include "TagWrite.h"
 #include "StringUtils.h"
 #include "NextArm.h"   // XF C3: queue-aware preload (resolver + reconcile core)
 #include "CdTrackSelect.h"  // CD-S3: marked synthetic rows -> TOC indices (the one mapping)
@@ -4244,122 +4247,13 @@ void UIManager::drawHelp() {
     int rows, cols;
     getmaxyx(w, rows, cols);
 
-    struct Entry { const char* key; const char* desc; bool is_section = false; };
-    static const Entry entries[] = {
-        { "Playback",       "",                             true  },
-        { "Enter",          "Play selected / enter dir"           },
-        { "Space",          "Pause / Resume"                      },
-        { "s",              "Stop"                                },
-        { "n",              "Next track"                          },
-        { "p",              "Previous track"                      },
-        { "[  /  ]",        "Seek -5 / +5 seconds"                },
-        { "-  /  +",        "Volume down / up  (5%)"              },
-        { "m",              "Mute / unmute"                       },
-        { "<  /  >",        "Balance left / right  (`=center)"   },
-        { "{  /  }",        "Speed down / up  (2% steps, 50-200%)"  },
-        { "f",              "Toggle ReplayGain normalization"      },
-        { "*",              "Star/favourite highlighted track"      },
-        { "e",              "10-band EQ  (1-5:presets  0:flat)"  },
-        { "t",              "Toggle elapsed / remaining time"     },
-        { "w",              "Toggle clock display in title bar"   },
-        { "!",              "Toggle Windows toast notifications"  },
-        { "Modes",          "",                             true  },
-        { "r",              "Cycle repeat:  off / one / all"      },
-        { "Z  (Shift+Z)",   "Sleep timer: cycle 15/30/45/60/90m / off" },
-        { "Navigation",     "",                             true  },
-        { "Tab",            "Switch focus: browser / playlist"    },
-        { "j / k",          "Navigate down / up"                  },
-        { "Arrow up/down",  "Navigate down / up"                  },
-        { "PgDn / PgUp",    "Navigate down / up one page"         },
-        { "Home / End",     "Jump to first / last row"            },
-        { "Left arrow",     "Go to parent directory"              },
-        { "g",              "Goto directory  (in [Library]: genres - see below)" },
-        { "Playlist",       "",                             true  },
-        { "a",              "Add selection to playlist (recursive)"},
-        { "d",              "Delete selected track"               },
-        { "K  /  J",        "Move track up / down"                },
-        { "c",              "Clear entire playlist"               },
-        { "S  (Shift+S)",   "Save playlist as M3U file"           },
-        { "l",              "Load / append M3U playlist file"     },
-        { "Convert",        "",                             true  },
-        { "x",              "Convert file / folder / marked set to another format" },
-        { "u",              "Mark / unmark file (for convert)"    },
-        { "U  (Shift+U)",   "Clear all marks"                     },
-        { "Up/Dn L/R M",    "Rip/rec/convert modal: pick per-format quality" },
-        { "Views",          "",                             true  },
-        { "o",              "Cycle playlist sort: none/title/artist/dur/file" },
-        { "O  (Shift+O)",   "Cycle browser sort: name / modified / size"  },
-        { "H  (Shift+H)",   "Toggle hidden files in browser"              },
-        { "b",              "Bookmark current directory"          },
-        { "B",              "Show bookmarks  (Enter:jump x:del)"  },
-        { "v",              "Toggle visualizer"                   },
-        { "L  (Shift+L)",   "Toggle lyrics  (needs .lrc file)"   },
-        { "A  (Shift+A)",   "About RE-MOCT"                      },
-        { "X  (Shift+X)",   "Output device picker"               },
-        { "i",              "Track info - follows the cursor in either pane"  },
-        { "e  (in info)",   "Edit tags of the track the info pane is showing" },
-        { "Ctrl+L",         "Force redraw / fix layout after resize" },
-        { "?",              "Toggle this help  (j/k, PgUp/PgDn, Home/End scroll)"  },
-        { "q",              "Add track to play queue"             },
-        { "Q  (Shift+Q)",   "Show / hide queue pane"              },
-        { "Ctrl+R",         "Fetch CD metadata from MusicBrainz" },
-        { "Ctrl+Y",         "Rip CD  (A=AccurateRip  C=CUETools  Y=Local  B=Local 2-pass)" },
-        { "Ctrl+D",         "Toggle Discord Rich Presence" },
-        { "Ctrl+T",         "Toggle Classic / Awesome theme" },
-        { "F2",             "Spectrum style: classic / 80s LED"   },
-        { "F3",             "Follow the playing track (cursor tracks the song)" },
-        { "F6",             "iHeart re-pin: off / ad-escape / hybrid / timed / live-edge" },
-        { "F7  /  F8",      "Awesome theme: previous / next" },
-        { "F  (Shift+F)",   "Toggle file-type column (FLAC/MP3/...) in the playlist" },
-        { "F12",            "Refresh [Drives], or rescan [Library]" },
-        { "E  (Shift+E)",   "Eject highlighted CD drive (in [Drives])" },
-        { "\\",             "Search the focused list - playlist or browser (jump to a row)" },
-        { "/",              "Find new online: stations in [Radio], podcasts in [Podcasts]" },
-        // ── [Library] ────────────────────────────────────────────────────────
-        // Sixteen slices of capability that a user could not previously discover
-        // from this pane at all. DISCOVERY ONLY: what exists and which key reaches
-        // it. The per-level "[Back]/Left goes here" detail deliberately stays in the
-        // browser header, where it is already correct and level-aware - putting it
-        // here too would be a second list that has to agree with the first, which is
-        // the BrowserPins failure LIB-S3b existed to fix.
-        { "[Library]",      "",                             true  },
-        { "(about)",        "Browse by artist / album / track, however the folders are arranged" },
-        { "(setup)",        "Off by default: library=1 in remoct.conf, library_root=<folder>" },
-        { "@",              "Add or remove a library folder (on a folder in the browser)" },
-        { "Enter",          "Open artist, then album; on a track, add it and play it" },
-        { "a",              "Add without playing - on an album row, adds the whole album" },
-        { "|  (Shift+\\)",  "Search your WHOLE collection  (\\ searches just this list)" },
-        { "g",              "Genres  (press again to go back)"    },
-        { "%",              "Most played / never played  (again for next, again to leave)" },
-        { "F12  /  Esc",    "Rescan the library / cancel a running scan" },
 #ifdef PDCURSES
-        { "Alt+Enter",      "Toggle fullscreen (borderless)"      },
+    const bool wingui = true;
+#else
+    const bool wingui = false;
 #endif
-        { "~",              "Reload theme.conf colours (live)" },
-        { "Ctrl+N",         "Toggle Nerd Font icons (needs Nerd Font)" },
-        { "Ctrl+A",         "Toggle deep-analysis iHeart log (diagnostic)" },
-        { "Ctrl+K",         "Stream mode: Web Player (fewer ads) / Raw broadcast" },
-        { "Ctrl+U",         "Play an internet-radio stream URL" },
-        { "Ctrl+E",         "Record the playing stream ([Rec] panel)" },
-        { "Ctrl+O",         "Normalize folder (batch ReplayGain scan)" },
-        { "Ctrl+G",         "Last.fm login (scrobbling)" },
-        { "Ctrl+B",         "ListenBrainz login (paste user token)" },
-    };
-
-    const int n    = (int)(sizeof(entries) / sizeof(entries[0]));
-    const int key_w = 16;
-    const int desc_w = cols - key_w - 6;
-
-    // Build flat list of rendered lines with type tags so we can scroll
-    struct Line { bool is_section; std::string key; std::string desc; };
-    std::vector<Line> lines;
-    for (int i = 0; i < n; ++i) {
-        if (entries[i].is_section) {
-            lines.push_back({ true, entries[i].key, "" });
-        } else {
-            lines.push_back({ false, entries[i].key, entries[i].desc });
-        }
-    }
+    const std::vector<helpkeys::Line> lines = helpkeys::lines(cols, wingui);   // HelpKeys.h
+    const int text_x = helpkeys::textColumn(cols);
 
     int total_lines  = (int)lines.size();
     int visible_rows = rows - 2;  // -1 header -1 border bottom
@@ -4369,7 +4263,8 @@ void UIManager::drawHelp() {
     help_scroll_ = std::clamp(help_scroll_, 0, max_scroll);
 
     // Header
-    std::string hdr = " RE-MOCT keybindings  [? close  j/k scroll] ";
+    std::string hdr = cols >= 48 ? " RE-MOCT keybindings  [? close  j/k scroll] "
+                                 : " Keys  [? close  j/k scroll] ";
     hdr.resize((size_t)cols, ' ');
     wattron(w, COLOR_PAIR(CP_FOCUSED) | A_BOLD);
     mvwaddnstr(w, 0, 0, hdr.c_str(), cols);
@@ -4381,25 +4276,22 @@ void UIManager::drawHelp() {
         if (li >= total_lines) break;
         int screen_row = r + 1;
 
-        if (lines[(size_t)li].is_section) {
+        const helpkeys::Line& l = lines[(size_t)li];
+        if (l.section) {
             // Section header - cyan bold, full width
             wattron(w, COLOR_PAIR(CP_TITLE) | A_BOLD);
-            std::string sh = "  " + lines[(size_t)li].key;
+            std::string sh = "  " + l.key;
             sh.resize((size_t)cols, ' ');
             mvwaddnstr(w, screen_row, 0, sh.c_str(), cols);
             wattroff(w, COLOR_PAIR(CP_TITLE) | A_BOLD);
         } else {
-            // Key
             wattron(w, COLOR_PAIR(CP_STATUS_OK));
-            std::string k = "    " + lines[(size_t)li].key;
-            k.resize((size_t)(key_w + 4), ' ');
-            mvwaddnstr(w, screen_row, 0, k.c_str(), key_w + 4);
+            std::string k = "    " + l.key;
+            k.resize((size_t)text_x, ' ');
+            mvwaddnstr(w, screen_row, 0, k.c_str(), text_x);
             wattroff(w, COLOR_PAIR(CP_STATUS_OK));
-            // Description
             wattron(w, COLOR_PAIR(CP_DIM));
-            std::string d = lines[(size_t)li].desc;
-            if ((int)d.size() > desc_w) d = d.substr(0, (size_t)desc_w);
-            mvwaddnstr(w, screen_row, key_w + 4, d.c_str(), desc_w);
+            mvwaddnstr(w, screen_row, text_x, l.text.c_str(), std::max(0, cols - text_x - 1));
             wattroff(w, COLOR_PAIR(CP_DIM));
         }
     }
@@ -4849,29 +4741,8 @@ UIManager::TagEditability UIManager::tagEditability(const std::string& path) con
 // must reflect the unchanged disk, not the attempted edit.
 bool UIManager::saveTagEdits() {
     if (tag_edit_path_.empty()) return false;
-    bool ok = false;
-    try {
-#ifdef _WIN32
-        auto wp = utf8_to_wide(tag_edit_path_);
-        TagLib::FileRef ref(wp.c_str(), false, TagLib::AudioProperties::Fast);
-#else
-        TagLib::FileRef ref(tag_edit_path_.c_str(), false, TagLib::AudioProperties::Fast);
-#endif
-        if (ref.isNull() || !ref.tag()) return false;
-        auto* tag = ref.tag();
-        tag->setTitle (TagLib::String(tag_edit_values_[0], TagLib::String::UTF8));
-        tag->setArtist(TagLib::String(tag_edit_values_[1], TagLib::String::UTF8));
-        tag->setAlbum (TagLib::String(tag_edit_values_[2], TagLib::String::UTF8));
-        tag->setGenre (TagLib::String(tag_edit_values_[3], TagLib::String::UTF8));
-        if (!tag_edit_values_[4].empty()) {
-            try { tag->setYear((unsigned int)std::stoi(tag_edit_values_[4])); }
-            catch (...) {}
-        }
-        ok = ref.save();                       // capture it - false = write refused
-    } catch (...) {
-        return false;
-    }
-    if (!ok) return false;                      // disk unchanged: do NOT lie to the UI
+    if (!tagwrite::save(tag_edit_path_, tag_edit_values_))
+        return false;                           // disk unchanged: do NOT lie to the UI
 
     info_cached_path_.clear();  // invalidate so drawTrackInfo re-reads on next open
 
@@ -6015,17 +5886,19 @@ void UIManager::drawTrackInfo() {
                     val = f.value;
 
                 if (is_selected) {
-                    // Show edit cursor at end
+                    // Show the edit cursor: _ at the end, the character reversed inside
                     wattron(w, COLOR_PAIR(CP_SELECTED) | A_BOLD);
-                    // Tail + cursor measured in DISPLAY columns (reserve 1 col for the
-                    // cursor) so a multibyte value scrolls/positions correctly.
-                    std::string disp = val;
-                    if (dispWidth(disp) > val_w - 1) disp = truncateToWidthRight(disp, val_w - 1);
-                    std::wstring wdisp = utf8_to_wide(padToWidth(disp, val_w));
+                    const textin::View tv = textin::view(val, tag_edit_cursor_, val_w);
+                    std::wstring wdisp = utf8_to_wide(tv.text);
                     mvwaddnwstr(w, row, val_x, wdisp.c_str(), (int)wdisp.size());
-                    // Blink cursor position
-                    int cur_col = std::min(dispWidth(val), val_w - 1);
-                    mvwaddch(w, row, val_x + cur_col, '_');
+                    if (tag_edit_cursor_ >= (int)val.size()) {
+                        mvwaddch(w, row, val_x + tv.col, '_');
+                    } else {
+                        const std::wstring wc = utf8_to_wide(tv.under);
+                        wattron(w, A_REVERSE);
+                        mvwaddnwstr(w, row, val_x + tv.col, wc.c_str(), (int)wc.size());
+                        wattroff(w, A_REVERSE);
+                    }
                     wattroff(w, COLOR_PAIR(CP_SELECTED) | A_BOLD);
                 } else {
                     wattron(w, edit_idx >= 0 && !tag_edit_mode_
@@ -6086,25 +5959,24 @@ void UIManager::drawProgress() {
         ts = formatTime((int)pos) + " / " + formatTime((int)dur);
     }
 
-    std::string meta;
+    std::vector<std::string> details;   // most important first: the row drops from the end
     if (audio_.cdMode()) {
-        meta = "1411 kbps  44.1 kHz  stereo  CD";
+        details = {"1411 kbps", "44.1 kHz", "stereo", "CD"};
         // Live BPM is detected from the playback stream just like file mode; show
-        // it here too (the CD meta string above is otherwise fixed Red Book values).
+        // it here too (the CD details above are otherwise fixed Red Book values).
         if (audio_.currentBpm() > 0)
-            meta += "  " + std::to_string(audio_.currentBpm()) + " bpm";
+            details.push_back(std::to_string(audio_.currentBpm()) + " bpm");
         else if (audio_.state() == PlaybackState::Playing)
-            meta += "  bpm:...";
+            details.push_back("bpm:...");
     } else {
     if (track.bitrate_kbps > 0 || audio_.bitrateKbps() > 0) {
         int br = audio_.bitrateKbps();
         if (br <= 0) br = track.bitrate_kbps;
-        meta += std::to_string(br) + " kbps";
+        details.push_back(std::to_string(br) + " kbps");
     }
     if (track.sample_rate  > 0) {
-        if (!meta.empty()) meta += "  ";
-        meta += std::to_string(track.sample_rate/1000)+"."+
-                std::to_string((track.sample_rate%1000)/100)+" kHz";
+        std::string rate = std::to_string(track.sample_rate/1000)+"."+
+                           std::to_string((track.sample_rate%1000)/100)+" kHz";
         // ── What actually reaches the DAC (docs/DESIGN-bit-perfect.md) ──────
         // The number above is the FILE's rate, read from its tags. It has never
         // said anything about the output, and on hardware whose endpoints do not
@@ -6121,32 +5993,27 @@ void UIManager::drawProgress() {
         // NARROW curses calls, which do not decode UTF-8 (the 1.6.1 fold work).
         const uint32_t out_rate = audio_.endpointMixRate();
         if (audio_.bitPerfectActive()) {
-            meta += " =";                            // verified exact, nothing between
+            rate += " =";                            // verified exact, nothing between
         } else if (audio_.bitPerfectRequested() && audio_.dspActive()) {
-            meta += " -> dsp";                       // scaling: no claim can hold
+            rate += " -> dsp";                       // scaling: no claim can hold
         } else if (out_rate > 0 && (int)out_rate != track.sample_rate) {
-            meta += " -> " + std::to_string(out_rate / 1000);   // "44.1 kHz -> 48"
+            rate += " -> " + std::to_string(out_rate / 1000);   // "44.1 kHz -> 48"
         }
+        details.push_back(rate);
     }
     if (track.channels > 0) {
-        if (!meta.empty()) meta += "  ";
-        meta += (track.channels==1?"mono":"stereo");
+        details.push_back(track.channels==1?"mono":"stereo");
     }
     if (audio_.currentBpm() > 0) {
-        if (!meta.empty()) meta += "  ";
-        meta += std::to_string(audio_.currentBpm()) + " bpm";
+        details.push_back(std::to_string(audio_.currentBpm()) + " bpm");
     } else if (audio_.state() == PlaybackState::Playing) {
-        if (!meta.empty()) meta += "  ";
-        meta += "bpm:...";
+        details.push_back("bpm:...");
     }
     }
-    {
-        int vp = (int)(audio_.volume() * 100.0f + 0.5f);
-        if (!meta.empty()) meta += "  ";
-        meta += "vol:" + std::to_string(vp) + "%";
-    }
-    int bw = cols - (int)ts.size() - (int)meta.size() - 6;
-    if (bw < 4) bw = 4;
+    const int vp = (int)(audio_.volume() * 100.0f + 0.5f);
+    const ProgressRow row = layoutProgressRow(cols, ts, std::move(details),
+                                              "vol:" + std::to_string(vp) + "%");
+    const int bw = row.bar;
     int filled = (dur > 0) ? (int)((pos/dur)*bw) : 0;
     filled = std::clamp(filled, 0, bw);
     // Stream status readouts - portable since slice 2 (the whole radio path
@@ -6258,7 +6125,9 @@ void UIManager::drawProgress() {
         return;
     }
     wattron(win_progress_, COLOR_PAIR(CP_PROGRESS));
-    if (config_.awesome_mode) {
+    if (bw <= 0) {
+        wmove(win_progress_, 0, 0);             // no room for a bar
+    } else if (config_.awesome_mode) {
         // Comet-style progress with a proportional gradient tail: a bright █ head at
         // the playhead, fading back through ▓▒░ over a span sized to how much has
         // PLAYED - so the gradient stretches across the whole track. The 2-cell head
@@ -6306,7 +6175,7 @@ void UIManager::drawProgress() {
     }
     wattroff(win_progress_, COLOR_PAIR(CP_PROGRESS));
     wattron(win_progress_, COLOR_PAIR(CP_TITLE));
-    waddstr(win_progress_, ("  "+ts+"   "+meta).c_str());
+    waddstr(win_progress_, row.text.c_str());
     wattroff(win_progress_, COLOR_PAIR(CP_TITLE));
 }
 
@@ -6471,17 +6340,14 @@ void UIManager::drawGotoBar() {
     int cols; { int _r; getmaxyx(win_cmdline_, _r, cols); (void)_r; }
     int input_x = (int)prompt.size();
     int input_w = cols - input_x - 1;
-    std::string display = goto_input_;
-    if ((int)display.size() > input_w)
-        display = display.substr(display.size() - (size_t)input_w);
+    const textin::View gv = textin::view(goto_input_, goto_cursor_, input_w);
 
     wattron(win_cmdline_, COLOR_PAIR(CP_SELECTED));
-    std::string field = display;
-    field.resize((size_t)input_w, ' ');
-    mvwaddnstr(win_cmdline_, 0, input_x, field.c_str(), input_w);
+    const std::wstring wfield = utf8_to_wide(gv.text);
+    mvwaddnwstr(win_cmdline_, 0, input_x, wfield.c_str(), (int)wfield.size());
     wattroff(win_cmdline_, COLOR_PAIR(CP_SELECTED));
 
-    int cursor_col = input_x + std::min((int)display.size(), input_w - 1);
+    const int cursor_col = std::min(input_x + gv.col, std::max(0, cols - 1));
     curs_set(1);
     wmove(win_cmdline_, 0, cursor_col);
     wnoutrefresh(win_cmdline_);
@@ -7119,6 +6985,48 @@ void UIManager::lastfmBeginAuth() {
     }
 }
 
+// Every key while a tag is being edited. Letters are text here, whatever they do
+// elsewhere: i, j, k and v could not be typed until 1.6.4 (found and first fixed by
+// Ron Moore, PR #95).
+void UIManager::handleTagEditInput(int ch) {
+    std::string& v = tag_edit_values_[tag_edit_field_];
+    auto toField = [&](int f) {
+        if (f < 0 || f > 4) return;
+        tag_edit_field_  = f;
+        tag_edit_cursor_ = (int)tag_edit_values_[f].size();
+    };
+    switch (ch) {
+        case 27:  // Esc - cancel
+            tag_edit_mode_ = false;
+            break;
+        case '\n': case KEY_ENTER: case '\r':  // Enter - save
+            if (!saveTagEdits()) {
+                // Write refused (file locked/read-only). Exit edit mode anyway -
+                // staying would trap the user (s = stop isn't reachable from
+                // inside edit mode). Warn persistently; the display title was NOT
+                // updated, so the UI still shows the unchanged disk.
+                warn_msg_ = "Tag save failed - file locked or read-only";
+                warn_msg_ticks_ = 0;
+            }
+            tag_edit_mode_ = false;
+            break;
+        case KEY_UP:    toField(tag_edit_field_ - 1); break;
+        case KEY_DOWN:  toField(tag_edit_field_ + 1); break;
+        case KEY_LEFT:  textin::left (v, tag_edit_cursor_); break;
+        case KEY_RIGHT: textin::right(v, tag_edit_cursor_); break;
+        case KEY_HOME:  tag_edit_cursor_ = 0; break;
+        case KEY_END:   tag_edit_cursor_ = (int)v.size(); break;
+        case KEY_DC:    textin::del(v, tag_edit_cursor_); break;
+        case KEY_BACKSPACE: case 127: case 8:
+            textin::backspace(v, tag_edit_cursor_);
+            break;
+        default:
+            textin::insert(v, tag_edit_cursor_, text_keys_.feed(ch));
+            break;
+    }
+    redraw_needed_.store(true);
+}
+
 void UIManager::handleInput(int ch) {
     // slice 6: overlay input is common. The RipConfirm modal (^Y) is live on Linux;
     // both MB modals are live on Linux now (^F is no longer gated).
@@ -7750,17 +7658,21 @@ void UIManager::handleInput(int ch) {
         return;   // modal
     }
 
-    // ? toggles help from anywhere
-    // Don't let pane-toggle hotkeys fire while editing tags
-    bool in_tag_edit = (right_pane_ == RightPane::TrackInfo && tag_edit_mode_);
+    // The tag editor takes every key while it is open. It has to come before the first
+    // shortcut below: i and v used to be tested ahead of it and never reached the text.
+    if (right_pane_ == RightPane::TrackInfo && tag_edit_mode_) {
+        handleTagEditInput(ch);
+        return;
+    }
 
-    if (ch == 'L' && !in_tag_edit) {
+    if (ch == 'L') {
         right_pane_ = (right_pane_ == RightPane::Lyrics)
                     ? RightPane::Playlist : RightPane::Lyrics;
         return;
     }
 
-    if (ch == '?' && !in_tag_edit) {
+    // ? toggles help from anywhere
+    if (ch == '?') {
         if (right_pane_ == RightPane::Help) {
             right_pane_ = RightPane::Playlist;
         } else {
@@ -7770,7 +7682,7 @@ void UIManager::handleInput(int ch) {
         return;
     }
 
-    if (ch == 'A' && !in_tag_edit) {
+    if (ch == 'A') {
         right_pane_ = (right_pane_ == RightPane::About)
                     ? RightPane::Playlist : RightPane::About;
         return;
@@ -8130,45 +8042,6 @@ void UIManager::handleInput(int ch) {
 
     // Track info - global keys only
     if (right_pane_ == RightPane::TrackInfo) {
-        // In edit mode - capture all keystrokes for text editing
-        if (tag_edit_mode_) {
-            switch (ch) {
-                case 27:  // Esc - cancel
-                    tag_edit_mode_ = false;
-                    break;
-                case '\n': case KEY_ENTER: case '\r':  // Enter - save
-                    if (!saveTagEdits()) {
-                        // Write refused (file locked/read-only). Exit edit mode anyway -
-                        // staying would trap the user (s = stop isn't reachable from
-                        // inside edit mode). Warn persistently; the display title was NOT
-                        // updated, so the UI still shows the unchanged disk.
-                        warn_msg_ = "Tag save failed - file locked or read-only";
-                        warn_msg_ticks_ = 0;
-                        redraw_needed_.store(true);
-                    }
-                    tag_edit_mode_ = false;
-                    break;
-                case KEY_UP: case 'k':
-                    if (tag_edit_field_ > 0) --tag_edit_field_;
-                    break;
-                case KEY_DOWN: case 'j':
-                    if (tag_edit_field_ < 4) ++tag_edit_field_;
-                    break;
-                case KEY_BACKSPACE: case 127: case 8: {
-                    auto& v = tag_edit_values_[tag_edit_field_];
-                    if (!v.empty()) v.pop_back();
-                    break;
-                }
-                default:
-                    if (ch >= 32 && ch < 127) {
-                        // Printable ASCII
-                        tag_edit_values_[tag_edit_field_] += (char)ch;
-                    }
-                    break;
-            }
-            redraw_needed_.store(true);
-            return;
-        }
         // Normal mode
         switch (ch) {
             case 17: audio_.stop(); running_ = false; return;
@@ -8272,7 +8145,9 @@ void UIManager::handleInput(int ch) {
                         } catch (...) {}
                     }
                 }
+                tag_edit_cursor_ = (int)tag_edit_values_[0].size();
                 tag_edit_mode_ = true;
+                text_keys_.reset();
                 return;
             }
             case 'n': case 'N':
@@ -9623,6 +9498,7 @@ void UIManager::openInputBar(InputMode mode, const std::string& initial) {
     tab_matches_.clear();
     tab_idx_    = -1;
     tab_prefix_ = "";
+    text_keys_.reset();
     curs_set(1);
     redraw_needed_.store(true);
 }
@@ -10032,18 +9908,19 @@ void UIManager::handleGotoInput(int ch) {
             break;
         case KEY_BACKSPACE: case 127: case 8:
             resetTab();
-            if (!goto_input_.empty()) {
-                goto_input_.pop_back();
-                goto_cursor_ = (int)goto_input_.size();
-            }
+            textin::backspace(goto_input_, goto_cursor_);
+            break;
+        case KEY_DC:
+            resetTab();
+            textin::del(goto_input_, goto_cursor_);
             break;
         case KEY_LEFT:
             resetTab();
-            if (goto_cursor_ > 0) --goto_cursor_;
+            textin::left(goto_input_, goto_cursor_);
             break;
         case KEY_RIGHT:
             resetTab();
-            if (goto_cursor_ < (int)goto_input_.size()) ++goto_cursor_;
+            textin::right(goto_input_, goto_cursor_);
             break;
         case KEY_HOME:
             resetTab();
@@ -10054,12 +9931,7 @@ void UIManager::handleGotoInput(int ch) {
             goto_cursor_ = (int)goto_input_.size();
             break;
         default:
-            // Printable ASCII
-            if (ch >= 32 && ch < 256) {
-                resetTab();
-                goto_input_.insert(goto_input_.begin() + goto_cursor_, (char)ch);
-                ++goto_cursor_;
-            }
+            if (textin::insert(goto_input_, goto_cursor_, text_keys_.feed(ch))) resetTab();
             break;
     }
     // LIVE SEARCH (slice 7). One hook at the ONE exit point, so it cannot miss a
@@ -11921,6 +11793,7 @@ void UIManager::showLibrarySearch() {
     // whether the album still fits. The pane does the actual column-correct clipping.
     int wrows = 0, wcols = 0;
     if (win_dir_) getmaxyx(win_dir_, wrows, wcols);
+    (void)wrows;
     const int cols = std::max(20, wcols - 4);     // borders plus the row prefix
     std::vector<std::string> ident;
     ident.reserve(rows.size());
@@ -13892,43 +13765,21 @@ void UIManager::drawMBSearch() {
     if (!config_.awesome_mode)
         mvwaddstr(w, 0, (BOX_W - (int)strlen(title)) / 2, title);
 
-    // Artist field
-    mvwaddstr(w, 2, 3, "Artist :");
-    {
-        int fw = BOX_W - 18;
-        int cur = mb_search_.artist_cursor;
-        int sc  = std::max(0, cur - fw + 1);
-        std::string view = mb_search_.artist_buf.size() > (size_t)sc
-                         ? mb_search_.artist_buf.substr((size_t)sc, (size_t)fw) : "";
-        mvwprintw(w, 2, 12, "[%-*s]", fw, view.c_str());
-        if (snap_field == 0) {
-            int cx = 13 + std::min(cur - sc, fw - 1);
-            char cc = (cur < (int)mb_search_.artist_buf.size())
-                    ? mb_search_.artist_buf[(size_t)cur] : ' ';
-            wattron(w, A_REVERSE);
-            mvwaddch(w, 2, cx, (unsigned char)cc);
-            wattroff(w, A_REVERSE);
-        }
-    }
-
-    // Album field
-    mvwaddstr(w, 4, 3, "Album  :");
-    {
-        int fw = BOX_W - 18;
-        int cur = mb_search_.album_cursor;
-        int sc  = std::max(0, cur - fw + 1);
-        std::string view = mb_search_.album_buf.size() > (size_t)sc
-                         ? mb_search_.album_buf.substr((size_t)sc, (size_t)fw) : "";
-        mvwprintw(w, 4, 12, "[%-*s]", fw, view.c_str());
-        if (snap_field == 1) {
-            int cx = 13 + std::min(cur - sc, fw - 1);
-            char cc = (cur < (int)mb_search_.album_buf.size())
-                    ? mb_search_.album_buf[(size_t)cur] : ' ';
-            wattron(w, A_REVERSE);
-            mvwaddch(w, 4, cx, (unsigned char)cc);
-            wattroff(w, A_REVERSE);
-        }
-    }
+    auto field = [&](int row, const char* label, const std::string& text, int cur, bool active) {
+        const int fw = BOX_W - 18;
+        if (fw <= 0) return;
+        const textin::View v = textin::view(text, cur, fw);
+        const std::wstring wl = utf8_to_wide("[" + v.text + "]");
+        mvwaddstr(w, row, 3, label);
+        mvwaddnwstr(w, row, 12, wl.c_str(), (int)wl.size());
+        if (!active) return;
+        const std::wstring wc = utf8_to_wide(v.under);
+        wattron(w, A_REVERSE);
+        mvwaddnwstr(w, row, 13 + v.col, wc.c_str(), (int)wc.size());
+        wattroff(w, A_REVERSE);
+    };
+    field(2, "Artist :", mb_search_.artist_buf, mb_search_.artist_cursor, snap_field == 0);
+    field(4, "Album  :", mb_search_.album_buf,  mb_search_.album_cursor,  snap_field == 1);
 
     // Divider
     mvwhline(w, 6, 1, ACS_HLINE, BOX_W - 2);
@@ -13999,17 +13850,6 @@ void UIManager::drawMBSearch() {
 
 void UIManager::handleMBSearchInput(int ch) {
     auto& s = mb_search_;
-
-    // Helper: insert char into a string at cursor position
-    auto insertChar = [](std::string& buf, int& cur, char c) {
-        if (buf.size() < 128) {
-            buf.insert((size_t)cur, 1, c);
-            ++cur;
-        }
-    };
-    auto deleteBack = [](std::string& buf, int& cur) {
-        if (cur > 0) { buf.erase((size_t)(cur - 1), 1); --cur; }
-    };
 
     if (ch == 27) {  // Escape - close modal
         if (s.searching) mb_lookup_.cancel();
@@ -14220,16 +14060,16 @@ void UIManager::handleMBSearchInput(int ch) {
     int&         cur = (s.field == 0) ? s.artist_cursor : s.album_cursor;
 
     switch (ch) {
-        case KEY_LEFT:  if (cur > 0) --cur; break;
-        case KEY_RIGHT: if (cur < (int)buf.size()) ++cur; break;
+        case KEY_LEFT:  textin::left (buf, cur); break;
+        case KEY_RIGHT: textin::right(buf, cur); break;
         case KEY_HOME:  cur = 0; break;
         case KEY_END:   cur = (int)buf.size(); break;
-        case KEY_BACKSPACE: case 127: case '\b': deleteBack(buf, cur); break;
+        case KEY_BACKSPACE: case 127: case '\b': textin::backspace(buf, cur); break;
         case KEY_DC:    // Delete key
-            if (cur < (int)buf.size()) buf.erase((size_t)cur, 1);
+            textin::del(buf, cur);
             break;
         default:
-            if (ch >= 32 && ch < 127) insertChar(buf, cur, (char)ch);
+            textin::insert(buf, cur, text_keys_.feed(ch), 128);
             break;
     }
     redraw_needed_.store(true);

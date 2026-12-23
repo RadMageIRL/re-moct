@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 # C is enabled alongside CXX for the one vendored C TU: lib/md5.c (the
 # public-domain Openwall MD5 behind LastFm's api_sig - slice 2, both platforms).
-project(remoct VERSION 1.6.3 LANGUAGES C CXX)
+project(remoct VERSION 1.6.4 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -215,6 +215,14 @@ find_library(LAME_LIB NAMES mp3lame
 find_path(LAME_INCLUDE NAMES lame/lame.h
     PATHS "${MSYS2_PREFIX}/include" REQUIRED)
 message(STATUS "lame: ${LAME_LIB}")
+# A static library does not bring what it depends on. LAME 4 decodes through mpg123;
+# 3.100 did not, and linking mpg123 anyway adds nothing to the program.
+if(WIN32 AND REMOCT_STATIC_PROBE)
+    find_library(MPG123_LIB NAMES mpg123 PATHS "${MSYS2_PREFIX}/lib")
+    if(MPG123_LIB)
+        list(APPEND LAME_LIB ${MPG123_LIB} shlwapi)
+    endif()
+endif()
 
 # ── libebur128 (ReplayGain EBU R128) ──────────────────────────────────────
 find_library(EBUR128_LIB NAMES ebur128
@@ -328,6 +336,9 @@ if(NOT TAGLIB_FOUND)
 else()
     message(STATUS "TagLib (pkg-config): ${TAGLIB_LIBRARIES}")
 endif()
+if(WIN32 AND REMOCT_STATIC_PROBE)
+    list(APPEND TAGLIB_LIBRARIES z)     # static again: TagLib 2.3 stopped naming zlib itself
+endif()
 target_include_directories(remoct PRIVATE ${TAGLIB_INCLUDE_DIRS})
 
 # ── Curses linkage (selected above) ────────────────────────────────────────
@@ -343,6 +354,10 @@ else()
 endif()
 
 # ── Link ───────────────────────────────────────────────────────────────────
+# A TagLib outside the linker's own folders (/usr/local, say). From Ron Moore, PR #95.
+if(TAGLIB_LIBRARY_DIRS)
+    target_link_directories(remoct PRIVATE ${TAGLIB_LIBRARY_DIRS})
+endif()
 target_link_libraries(remoct PRIVATE
     ${TAGLIB_LIBRARIES}
     ${FLAC_LIB}
@@ -406,8 +421,8 @@ set_target_properties(remoct PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 # ── App icon (Windows) ─────────────────────────────────────────────────────
-# icon/remoct.ico is a LOCAL, gitignored asset. When present, embed it as the
-# exe's first icon resource: Explorer/taskbar/shortcut use it, and PDCursesMod
+# icon/remoct.ico, built from icon/remoct.svg by tools/make_icons.py. Embedded as the
+# exe's first icon resource: Explorer, taskbar and shortcut use it, and PDCursesMod
 # wingui uses the exe's first icon for its window class (titlebar top-left). A
 # generated .rc (build tree) points windres at the absolute path. Conditional,
 # so a checkout without the asset still builds.
@@ -415,6 +430,8 @@ if(WIN32 AND EXISTS "${CMAKE_SOURCE_DIR}/icon/remoct.ico")
     enable_language(RC)
     set(REMOCT_ICON_RC "${CMAKE_BINARY_DIR}/remoct_icon.rc")
     file(WRITE "${REMOCT_ICON_RC}" "1 ICON \"${CMAKE_SOURCE_DIR}/icon/remoct.ico\"\n")
+    set_source_files_properties("${REMOCT_ICON_RC}" PROPERTIES
+        OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/icon/remoct.ico")   # a new icon relinks
     target_sources(remoct PRIVATE "${REMOCT_ICON_RC}")
     message(STATUS "app icon: embedding icon/remoct.ico")
 endif()
@@ -434,6 +451,17 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/icon/remoct_logo.jpg")
 endif()
 
 install(TARGETS remoct RUNTIME DESTINATION bin)
+
+# ── Desktop entry and icons (Linux) ─────────────────────────────────────────
+if(UNIX AND NOT APPLE)
+    install(FILES "${CMAKE_SOURCE_DIR}/icon/remoct.desktop" DESTINATION share/applications)
+    foreach(_n 16 32 48 64 128 256)
+        install(FILES "${CMAKE_SOURCE_DIR}/icon/hicolor/${_n}x${_n}.png"
+                DESTINATION share/icons/hicolor/${_n}x${_n}/apps RENAME remoct.png)
+    endforeach()
+    install(FILES "${CMAKE_SOURCE_DIR}/icon/remoct.svg"
+            DESTINATION share/icons/hicolor/scalable/apps)
+endif()
 
 # ── Phase 4 slice (c): the streaming source as a loadable plugin ────────────
 # Built AFTER the host target so FDKAAC_LIB/INCLUDE + CURL::libcurl (found above)

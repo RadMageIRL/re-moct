@@ -67,8 +67,8 @@ There is also a useful staleness signal: comparing the current track's end time 
 The core now-playing read from RE-MOCT, in C++ (using `nlohmann::json`), with the three guards:
 
 ```
-// iHeart's live metadata is NOT in the HLS stream - it is a separate JSON API
-// keyed on the station id from the stream URL:
+// The song feed is a separate JSON API, not the segment tags in the HLS stream
+// (see "In-band: the segment tag"). It is keyed on the station id from the stream URL:
 //   .../zc4366/hls.m3u8  ->  id 4366  ->  .../live-meta/stream/4366/trackHistory
 std::string IHeartRadio::pollNowPlaying(long* endedSecsAgo) {
     std::string body; long st = 0;
@@ -155,7 +155,7 @@ The manifest gives you the tool to detect it: the newest segment's media sequenc
 
 ## Takeaway
 
-Do not try to read iHeart now-playing from timed metadata inside the HLS segments the ID3 way - but do not assume a single API replaces it either. There is a ladder: read the **in-band #EXTINF song tag** when the station carries it (it can't go stale while music plays), fall back to **trackHistory** with the three guards (scan newest, filter future, stay monotonic) and the staleness signal, optionally cross-check **currentTrackMeta**, and accept the floor beneath all three: on some stations, during some programming, none of them answer. Prefer whichever source is freshest. And be honest about the floor: `trackHistory` freezes for the length of some programs, the paid-ad markers are mostly absent mid-break, and during certain programming - a countdown, a talk block - *no* source has a title, and the official iHeart web player shows a plain “LIVE” too. Matching it means falling back to an honest LIVE in exactly those moments, not inventing a title nobody published.
+Timed ID3 inside the HLS segments does carry the song on the stations we checked, but it is easy to miss and not safe to trust alone. A segment starts with **two** ID3 tags: the first holds only the HLS timestamp, and the title and artist sit in the second. A reader that stops after the first concludes that iHeart sends no titles, and so did an earlier version of this page. The second tag also carries station promos in the title field, so check it against another source before you scrobble it. No single API replaces it either. There is a ladder: read the **in-band #EXTINF song tag** when the station carries it (it can't go stale while music plays), fall back to **trackHistory** with the three guards (scan newest, filter future, stay monotonic) and the staleness signal, optionally cross-check **currentTrackMeta**, and accept the floor beneath all three: on some stations, during some programming, none of them answer. Prefer whichever source is freshest. And be honest about the floor: `trackHistory` freezes for the length of some programs, the paid-ad markers are mostly absent mid-break, and during certain programming - a countdown, a talk block - *no* source has a title, and the official iHeart web player shows a plain “LIVE” too. Matching it means falling back to an honest LIVE in exactly those moments, not inventing a title nobody published.
 
 And the reason none of this is your bug to fix: iHeart does not originate this metadata - it ingests distributor-supplied XML and displays a best-effort reconciliation of it. The authoritative record lives upstream of iHeart, so no reader can be more correct than the feed iHeart received. Build to that ceiling honestly rather than fabricating a certainty the source never had.
 

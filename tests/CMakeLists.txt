@@ -1,6 +1,11 @@
 # Phase 0 pure-unit tests - link ONLY the pure units (no WinINet/ncurses/miniaudio),
 # so this builds & runs on Linux CI as well as MSYS2/UCRT64.
 
+# The TagLib folder the player links from, for the tests that link TagLib too (PR #95).
+if(TAGLIB_LIBRARY_DIRS)
+    link_directories(${TAGLIB_LIBRARY_DIRS})
+endif()
+
 # Per-platform HTTP transport for tests that link the REAL impl (slice 2): the
 # same test drives WinINet on Windows and libcurl on Linux - identical scenarios
 # and assertions against both transports, which IS the parity check.

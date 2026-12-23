@@ -170,10 +170,15 @@ and a playlist/rip view. The public feature guide is [`docs/index.html`](docs/in
 
 ## Download
 
-Windows x64 builds are attached to each
-[release](https://github.com/RadMageIRL/re-moct/releases): unzip anywhere and run
-`remoct.exe`. There is no installer, and settings live in `%APPDATA%\RE-MOCT\`. On
-Linux, build from source as below.
+Builds are attached to each [release](https://github.com/RadMageIRL/re-moct/releases),
+with their SHA-256 checksums.
+
+- **Windows x64** (zip): unzip anywhere and run `remoct.exe`. There is no installer, and
+  settings live in `%APPDATA%\RE-MOCT\`.
+- **Linux x86_64** (tar.gz, from 1.6.4): built and tested on **Debian 13 (Trixie)**. It
+  uses the system's libraries, so other distributions need the same library versions;
+  where they differ, build from source as below. `INSTALL.txt` inside lists the packages
+  to install first.
 
 ## Build
 

@@ -44,9 +44,12 @@ the repo - no separate download step.
 3. Configure and build from the repo root:
 
    ```bash
-   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+   cmake -S . -B build -G Ninja
    cmake --build build
    ```
+
+   This is the console build. The release is configured differently, see
+   [The Windows release build](#the-windows-release-build).
 
 4. Run: `build/bin/remoct.exe`. The streaming plugin is built beside it at
    `build/bin/plugins/remoct_stream.dll`.
@@ -150,6 +153,20 @@ the Linux build - renders with the terminal emulator's font. See the README sect
 4. Run: `build/bin/remoct` (plugin at `build/bin/plugins/remoct_stream.so`). A running
    PulseAudio/PipewWire (or ALSA) server is needed for audio; a notification daemon for
    toasts.
+
+### The Linux release build
+
+The `re-moct-v<version>-linux-x86_64-debian13.tar.gz` attached to a release is built on
+Debian 13 (Trixie) from the release tag:
+
+```bash
+tools/package-linux.sh <output folder>
+```
+
+It configures with `-DCMAKE_BUILD_TYPE=Release -DREMOCT_BUILD_TESTS=OFF`, installs into
+the package folder, adds the licenses and an `INSTALL.txt` with the packages the program
+needs, and writes the archive and its SHA-256. The program uses the system's shared
+libraries, so it runs where those have the same versions as on Debian 13.
 
 ### The application icon
 

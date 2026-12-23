@@ -1,8 +1,8 @@
 # Screenshots
 
 - `visualizer.png` - Awesome mode (Ctrl+T) sub-cell block visualizer on a **Linux**
-  256-color terminal (the 256-color visuals are the highlight; Windows/MSYS2 reports
-  `COLORS=8`, so capture this one on Linux).
+  256-color terminal. The Windows console (ncursesw) build has 8 colors, so capture this
+  one on Linux or with the Windows release build.
 - `playlist.png` - the two-pane browser + playlist view during playback.
 - `ripping.png` - the CD rip panel / AccurateRip status (optional third shot).
 

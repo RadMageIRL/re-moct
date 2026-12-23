@@ -81,7 +81,7 @@ build; there is no configure option that leaves it out.
 
 > **VERIFY before shipping binaries:** copy the exact upstream `NOTICE` / license file
 > from the FDK-AAC build you link and confirm the four obligations above against it.
-> For 1.6.3, `licenses/FDK-AAC-LICENSE` is byte-identical to the file the MSYS2
+> For 1.6.4, `licenses/FDK-AAC-LICENSE` is byte-identical to the file the MSYS2
 > fdk-aac 2.0.3 package installs.
 
 ### ⚠ TagLib - LGPL-2.1-only OR MPL-1.1 (dual)

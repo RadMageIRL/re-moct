@@ -5,7 +5,11 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.6.4] - Unreleased
+## [1.6.4] - 2026-12-23
+
+A maintenance release. Titles from more radio stations, a tag editor that takes any
+letter in any script, a volume that is never cut off, better MP3 seeking, and a help
+pane that lists every key.
 
 ### Fixed
 
@@ -56,6 +60,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a menu entry with the same icon.
 - **miniaudio updated from 0.11.25 to 0.11.26.** On Linux with PulseAudio, sound is now
   handed over in the player's own format and converted by the sound server.
+
+### Added
+
+- **A ready-made Linux download**, for x86_64, built and tested on Debian 13 (Trixie).
+  `INSTALL.txt` inside lists the packages it needs.
 
 ## [1.6.3] - 2026-10-17
 

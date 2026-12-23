@@ -133,6 +133,67 @@ compiles on Linux, nothing leaked. Nothing platform-specific belongs in an inter
 > **Phase 1's seam work is complete: core/ no longer touches WinINet, named
 > pipes, PowerShell, or IOCTLs directly.**
 
+## Which disc this is, and what may leave the machine
+
+Since 1.6.1. A release can have several discs, and the disc in the drive has to be matched to
+one of them. A wrong match gives every track the title of another song, so there is exactly one
+answer to the question, and it carries how it was found. (This section describes how the result
+is used. The disc-ID math and the CD read addressing are locked, see
+[LOCKED-CODE.md](LOCKED-CODE.md) and [CD-ADDRESSING-LOCKED.md](CD-ADDRESSING-LOCKED.md).)
+
+### `DiscPick` is the one answer
+`DiscPick` (`include/MBLookup.h`) is `{disc, total, matches, user}`. `pickDisc` compares the
+number of audio tracks on the disc with the track count of each medium of the release.
+
+- Exactly one medium fits: that is the disc.
+- None fits, or several do: disc 1 is **assumed**. `ambiguous()` is
+  `!user && total > 1 && matches != 1`. A release with one medium is never ambiguous.
+- A person chose the disc (`withUserDisc`): it is determined, whatever the counts say.
+
+Consumers call `UIManager::resolvedPick()`, which applies the user's choice.
+`pickDiscForTrackCount` is a thin wrapper that returns only the number and does not know about
+that choice. Everything that reports the disc (`discLogLine`, `discSourceLabel`,
+`discAmbiguityNote`, `discColumn`) is a pure function over `DiscPick` in the same header, so the
+log, the sidecar, the picker and the status line cannot disagree.
+
+The hidden track (track 0) is not counted. Counting it makes a 13-track disc look like one with
+14 tracks and picks the wrong medium.
+
+### Two numbers that are easy to confuse
+`toc_track_count` is the number of **tracks** on the disc. `total_discs` and `DiscPick::total`
+are the number of **media** in the release. Both were once called `disc_total` in the same file.
+
+In `disc.json` (schema 4) the names still collide, on purpose: `disc.disc_total` is the media
+count, the older `selection.disc_total` is the track count. The older one was published in 1.5.0
+and is not renamed, because readers of it would break. The `disc` block has `disc_number`,
+`disc_total` and `disc_source`, which is `unique_track_count`, `ambiguous_fallback` or `user`:
+a "1" from a match and a "1" from a guess are different facts.
+
+Every output that can hold tags carries the disc number, `1/1` included, so a missing number
+means only that this program did not write it. `include/DiscTag.h` has the field for each format.
+
+### The display may guess, the record may not
+A guess on screen comes with a warning and is gone with the next track. A scrobble is permanent.
+
+- **`cd_identity_` is the only identity for anything that leaves the machine**: raw artist,
+  title and album by CD track number, written by `applyReleaseTitles` from the same medium it
+  titles the rows with, and cleared with them. Scrobbling, the system's media card and Discord
+  read it. **Nothing outbound works out the disc again.** A separate calculation in the scrobbler
+  once did: it ignored the disc the user had chosen, and it compared an old release with the rows
+  of a new disc. That does not fail, it *succeeds wrongly*, because some medium of the old
+  release may well have the new disc's track count.
+- **No entry means the track is not known**, and no scrobble is sent.
+- **An assumed disc is never scrobbled.** `cd_identity_assumed_` is `pick.ambiguous()` of the pick
+  that titled the rows. It stops Last.fm and ListenBrainz only. The media card and Discord show
+  what the screen shows and correct themselves with the next track.
+- **A release is stamped with the disc it was adopted for** (`mb_release_disc_id_`, set in
+  `adoptReleaseLocked`). After a disc is opened, `dropReleaseIfDiscChanged` compares the stamp
+  with the loaded disc and drops the release if they differ. The question is "was it adopted for
+  this disc", not "does it describe this disc". The second cannot be answered for a release picked
+  with `Ctrl+F`, where a different disc ID is expected.
+- **A release picked with `Ctrl+F` is trusted**, and its track list is deliberately not checked
+  against the disc. The rule about an assumed disc still applies to it.
+
 ## Linux port
 - WSL2 on 7of9 = fast local inner loop; CI on real Ubuntu = source of truth.
 - The port is the forcing function that proves the boundary is clean.

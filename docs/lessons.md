@@ -22,11 +22,18 @@
   the bug. Raw text is what identity and outbound paths carry (library index,
   `TrackInfo`, `now_playing_`, the CD `MBRelease`); the fold happens at the draw
   site and nowhere upstream of it. Fold on the way IN and you scrobble what you
-  drew, which is how Last.fm got "???? - ????".
+  drew, which is how Last.fm got "???? - ????". For each codepoint: malformed UTF-8 becomes
+  `?`, the typography table is normalized, everything else passes through verbatim.
+- **Boxes instead of letters are a missing glyph, not a fold failure.** The wingui build picks
+  its own font (`wingui_font`), and the bundled JetBrains Mono has no CJK. Check the font before
+  the fold.
+- **Scan for a free key before assigning one.** Bindings exist in two forms, `case 'x':` and
+  `if (ch == ...)`, and searching for only one of them finds a key that is not free.
 - Color pairs 1–13 are themed (init loop); `CP_VIZ_TIP` (14) = peak fg on default bg,
   init_pair'd after the loop. Viz pairs are fg==bg solid space-fills, so a partial
   block needs a real bg - that's why the sub-cell tip uses `CP_VIZ_TIP`. Theme reload
-  re-runs `initColours()`, so new pairs added there survive `~` live-reload.
+  re-runs `initColours()`, so new pairs added there survive `~` live-reload. The named
+  pairs now run to 18: 15-17 are the text-safe `_B` forms of the viz hues, 18 is `CP_MODE`.
 - **A curses pair index is a handle into a global table, not a colour.** `init_pair()`
   mutates process-global state. Caching pair indices per art source (`info_art_pairs_`
   and `radio_art_pairs_`) produced two vectors of identical integers pointing at one
@@ -40,7 +47,8 @@
   The `static_assert(CP_VIZ_HIGH_B < kArtPairBase)` in `UIManager.h` is the only thing
   standing between a new visualizer colour role and art cells being silently repainted
   on every theme apply. If you add an LED role and it fires, raise `kArtPairBase` and
-  re-check `p_budget` in `allocArtColorPairs()`.
+  re-check `p_budget` in `allocArtColorPairs()`. **Since then `CP_MODE` took 18**, so only 19
+  is free, and the assert compares `CP_VIZ_HIGH_B` (17): it does not see a new pair above that.
 - **Playlist move rebound `u`/`D` -> `K`/`J`.** `J`/`K` were freed from main-handler
   navigation (they were pure dupes of `j`/`k`) and repurposed to move-down / move-up;
   `j`/`k` + arrows still navigate. Sub-pane `J`/`K` scroll aliases (help, device picker,
@@ -1028,6 +1036,29 @@ runtime-discoverable, not compile-discoverable; a green build proves nothing abo
   INSIDE that modal loop - repaint from there. Skip the intermediate blank-frame `doupdate()` in
   resizeWindows for wingui or every WM_SIZE flashes (wingui double-buffers WM_PAINT, so one clean
   composed frame per tick is flicker-free).
+- **A MOVE is not a RESIZE and needs its own repaint.** A move sends `WM_MOVING`, not `WM_SIZE`,
+  so the callback above does not carry it. The timer inside the modal loop
+  (`PDC_set_paint_tick_callback`) is not enough: Windows creates `WM_TIMER` only when the message
+  queue is empty, and a held, moving drag never lets it empty. Measured in one modal loop: 344 ms
+  of motion gave **zero** `WM_TIMER` and 235 `WM_MOVING`. The timer does cover a drag that is held
+  still, where no `WM_MOVING` arrives. So both are used.
+  - **Move:** `remoctWndProc` subclasses the window from the application side, so nothing vendored
+    changes, and it always calls the previous procedure. It only raises a flag.
+    `servicePendingMove` repaints at most every 33 ms (`WM_MOVING` was measured at about 680 a
+    second), draws only the animated panes, and has no way to reach `resizeWindows()`: a move
+    changes no geometry.
+  - **Resize:** `onWinguiLiveResize` repaints **synchronously** inside `WM_SIZE`. Deferring it to
+    a flag was tried in 1.6.1 and taken back: wingui already has the new size while curses still
+    has the old one, so every paint in between draws the old grid into the new window, and that
+    is visible flicker. The deferral did not prevent the abort it was meant for either. The patch
+    in `pdcurses/refresh.c` does, see `lib/pdcursesmod/VENDOR.md`.
+- **`doupdate()` is not a leaf here.** `PDC_doupdate()` runs a `PeekMessage`/`DispatchMessage`
+  loop, so a window message can be handled in the middle of a repaint, and anything drawn from a
+  window handler can be entered again. Guard such handlers against re-entry, as the resize and
+  timer handlers are, or only raise a flag, as the move handler does.
+- **Leave the assertions on.** The Windows release build has an empty `CMAKE_BUILD_TYPE` and no
+  `-DNDEBUG`. A failed assertion is what made the fullwidth-glyph crash findable. Do not silence
+  one to get past it.
 - **THE ordering trap: register that callback LAST.** Any window op that fires WM_SIZE
   SYNCHRONOUSLY (SetWindowPos with SWP_FRAMECHANGED, SetMenu, ...) re-enters the resize callback
   the instant it is registered - and in the CONSTRUCTOR that runs `resizeWindows()` (drawAll,

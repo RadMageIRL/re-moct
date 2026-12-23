@@ -41,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Combining marks no longer push the line out of place.** Kana and other letters written
   with separate marks were counted as wider than they are drawn, and titles could be cut
   between a letter and its mark. Character widths now follow Unicode 15.1.
+- **Seeking in MP3s lands where it should.** In some files a seek was off by a fraction
+  of a second, some stopped just short of the end, and a file with two tags at the front
+  could decode wrongly. Fixed in miniaudio 0.11.26.
 - **Builds find TagLib outside the standard library path.** Thanks to Ron Moore, #95.
 
 ### Changed
@@ -48,6 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The `?` help lists every key.** `Ctrl+Q`, shuffle, chapters, podcast, CD, rip and
   equalizer keys were missing and several were under the wrong heading. Keys are now
   grouped by what you are doing, and long lines wrap instead of being cut off.
+- **miniaudio updated from 0.11.25 to 0.11.26.** On Linux with PulseAudio, sound is now
+  handed over in the player's own format and converted by the sound server.
 
 ## [1.6.3] - 2026-10-17
 

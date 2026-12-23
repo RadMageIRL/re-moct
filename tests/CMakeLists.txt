@@ -1217,6 +1217,26 @@ target_compile_definitions(pdcurses_patch_test PRIVATE PDC_WIDE PDC_FORCE_UTF8
 target_compile_options(pdcurses_patch_test PRIVATE -w)
 add_test(NAME pdcurses_patch_test COMMAND pdcurses_patch_test)
 
+# The vendored miniaudio (lib/MINIAUDIO.md): our patch, and what its decoders give.
+add_executable(vendored_audio_test
+    vendored_audio_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/FlacEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/Mp3Encoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/WavEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/Log.cpp)
+target_include_directories(vendored_audio_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib ${FLAC_INCLUDE} ${LAME_INCLUDE})
+target_compile_definitions(vendored_audio_test PRIVATE
+    MINIAUDIO_H="${CMAKE_SOURCE_DIR}/lib/miniaudio.h")
+target_link_libraries(vendored_audio_test PRIVATE
+    ${FLAC_LIB} ${LAME_LIB} ${OGG_LIB}
+    $<$<PLATFORM_ID:Linux>:dl> $<$<PLATFORM_ID:Linux>:pthread> $<$<PLATFORM_ID:Linux>:m>)
+if(WIN32 AND REMOCT_STATIC_PROBE)
+    target_compile_definitions(vendored_audio_test PRIVATE FLAC__NO_DLL)
+endif()
+add_test(NAME vendored_audio_test COMMAND vendored_audio_test)
+set_tests_properties(vendored_audio_test PROPERTIES TIMEOUT 120)
+
 # ── No test sees the user's own files ───────────────────────────────────────
 # Temp, config and state folders point into the build tree for every test above.
 # The tests that touch such files also redirect themselves (private_temp.h), so

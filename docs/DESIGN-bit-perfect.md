@@ -77,7 +77,7 @@ size.
 | EQ (`:958-961`) | `eq_enabled = false` | **no** |
 | Visualiser feed (`:964-970`) | always | **no - reads only** |
 | Mute (`:973-974`) | `muted_ { false }` | **no** |
-| miniaudio master volume (`:20392`) | `volume_ { 1.0f }`, guarded `if (masterVolumeFactor != 1)` | **no** |
+| miniaudio master volume | `volume_ { 1.0f }`, guarded `if (masterVolumeFactor != 1)` | **no** |
 
 **At stock settings the float samples reach WASAPI exactly as the decoder produced them.** The FLAC
 s16 → f32 conversion is a divide by 32768, which is exact and reversible.
@@ -277,11 +277,11 @@ visible.**
 `internal*` exactness check and the indicator contain zero `#ifdef`. Both mechanisms are implemented
 by miniaudio for every backend:
 
-- **`nativeDataFormats`** - the ALSA backend fills it at `miniaudio.h:29013-29018`, enumerating
+- **`nativeDataFormats`** - the ALSA backend fills it (`ma_context_get_device_info__alsa`), enumerating
   supported rates through `snd_pcm_hw_params_test_rate`. It is not a WASAPI field.
-- **`shareMode`** - `ma_context_open_pcm__alsa` takes it (`:28687`) and selects `hw:`-style device
-  names for exclusive (`:28718`), which is the ALSA no-conversion device. `:29250` threads it through
-  device init.
+- **`shareMode`** - `ma_context_open_pcm__alsa` takes it and selects `hw:`-style device
+  names for exclusive, which is the ALSA no-conversion device. Device init threads it
+  through.
 - **`internalFormat` / `internalChannels` / `internalSampleRate`** are generic `ma_device` fields
   every backend populates.
 
@@ -293,6 +293,11 @@ backend: PulseAudio        RDP Sink [DEFAULT]   native: s16 2ch 44100
 shared    f32/2/44100  ->  internal s16 2ch 44100   (format converted, rate not)
 exclusive f32/2/44100  ->  internal f32 2ch 44100   <= EXACT
 ```
+
+*Changed with miniaudio 0.11.26 (RE-MOCT 1.6.4), measured again on 2026-12-23: the shared row now
+reads* `internal f32 2ch 44100`. *PulseAudio does the conversion to s16 itself, where miniaudio
+cannot see it, so on this backend an unconverted shared format no longer shows that nothing was
+converted.*
 
 **So the `=` state IS reachable on Linux and the exactness check does fire there** - the code path is
 verified, not merely compiled. **What that does NOT verify is the audio path:** the RDP Sink is a

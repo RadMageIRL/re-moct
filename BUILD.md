@@ -10,7 +10,8 @@ Reference environments:
 - Windows 11 · MSYS2 UCRT64 · GCC 16.1
 - Debian Trixie · GCC 14.2
 
-The single-header dependencies **miniaudio** (`lib/miniaudio.h`) and **nlohmann/json**
+The single-header dependencies **miniaudio** (`lib/miniaudio.h`, 0.11.26 with one small
+local patch, see [`lib/MINIAUDIO.md`](lib/MINIAUDIO.md)) and **nlohmann/json**
 (`lib/json.hpp`), plus the vendored public-domain MD5 (`lib/md5.{c,h}`), are checked into
 the repo - no separate download step.
 

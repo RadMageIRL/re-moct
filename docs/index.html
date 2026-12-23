@@ -636,7 +636,7 @@
 <div class="kb">
   <div class="kb-row"><div class="kb-key">← / →</div><div class="kb-desc">Select band</div></div>
   <div class="kb-row"><div class="kb-key">↑ / ↓</div><div class="kb-desc">Adjust gain (±1 dB)</div></div>
-  <div class="kb-row"><div class="kb-key">1 – 5</div><div class="kb-desc">Load preset: Flat / Bass Boost / Vocal / Treble / V-Shape</div></div>
+  <div class="kb-row"><div class="kb-key">1 – 5</div><div class="kb-desc">Load preset: Rock / Bass Boost / Vocal / Reference (EQ off) / Night Mode</div></div>
   <div class="kb-row"><div class="kb-key">0</div><div class="kb-desc">Reset all bands to flat</div></div>
   <div class="kb-row"><div class="kb-key">e</div><div class="kb-desc">Close EQ pane</div></div>
 </div>
@@ -677,8 +677,8 @@
 <div class="kb">
   <div class="kb-row"><div class="kb-key">ICY / SHOUTcast</div><div class="kb-desc">MP3/AAC streams with live <code>StreamTitle</code> now-playing metadata</div></div>
   <div class="kb-row"><div class="kb-key">iHeartRadio</div><div class="kb-desc">HLS playback with now-playing reconciliation and a digital (web-player) rendition path</div></div>
-  <div class="kb-row"><div class="kb-key">Ctrl+A</div><div class="kb-desc">Toggle the opt-in iHeart deep-analysis log (NDJSON)</div></div>
-  <div class="kb-row"><div class="kb-key">Ctrl+P</div><div class="kb-desc">Experimental iHeart minted-profileId A/B probe (off by default; evaluated only in the deep log)</div></div>
+  <div class="kb-row"><div class="kb-key">Ctrl+A</div><div class="kb-desc">Diagnostics: toggle the opt-in iHeart analysis log (NDJSON)</div></div>
+  <div class="kb-row"><div class="kb-key">Ctrl+P</div><div class="kb-desc">Diagnostics: iHeart identity probe (experimental, only while the Ctrl+A log is on)</div></div>
 </div>
 
 <p>Streaming is decoded and buffered off the UI thread through a lock-free ring, so radio playback never stutters the interface.</p>
@@ -725,7 +725,7 @@
   <div class="kb-row"><div class="kb-key">Z</div><div class="kb-desc">Sleep timer: cycle 15 / 30 / 45 / 60 / 90 min / off</div></div>
   <div class="kb-row"><div class="kb-key">t</div><div class="kb-desc">Toggle elapsed / remaining time display</div></div>
   <div class="kb-row"><div class="kb-key">w</div><div class="kb-desc">Toggle clock in title bar</div></div>
-  <div class="kb-row"><div class="kb-key">!</div><div class="kb-desc">Toggle Windows toast notifications</div></div>
+  <div class="kb-row"><div class="kb-key">!</div><div class="kb-desc">Toggle desktop notifications</div></div>
 </div>
 
 <div class="kb-group">Navigation</div>
@@ -783,14 +783,45 @@
 <div class="kb">
   <div class="kb-row"><div class="kb-key">Ctrl+R</div><div class="kb-desc">Fetch CD metadata from MusicBrainz via DiscID (CD mode only)</div></div>
   <div class="kb-row"><div class="kb-key">Ctrl+F</div><div class="kb-desc">Manual MusicBrainz / Discogs search (artist + album text search)</div></div>
+  <div class="kb-row"><div class="kb-key">F5</div><div class="kb-desc">Choose the release or disc again</div></div>
   <div class="kb-row"><div class="kb-key">Ctrl+Y</div><div class="kb-desc">Open rip dialog (A=AccurateRip  C=CUETools  Y=Local  B=Local 2-pass  N=cancel)</div></div>
   <div class="kb-row"><div class="kb-key">u</div><div class="kb-desc">Mark the highlighted CD track for ripping - mark none and the whole disc is ripped. Also marks the <code>00</code> hidden-track row, which rips as its own file</div></div>
   <div class="kb-row"><div class="kb-key">U</div><div class="kb-desc">Clear the rip selection - back to ripping the whole disc</div></div>
   <div class="kb-row"><div class="kb-key">Shift+E</div><div class="kb-desc">Eject the highlighted CD drive (in [Drives])</div></div>
 </div>
 
+<div class="kb-group">Podcasts, audiobooks, chapters</div>
+<div class="kb">
+  <div class="kb-row"><div class="kb-key">/ &nbsp;·&nbsp; a</div><div class="kb-desc">In [Podcasts]: search online / add a feed by address</div></div>
+  <div class="kb-row"><div class="kb-key">Shift+D</div><div class="kb-desc">Download the episode</div></div>
+  <div class="kb-row"><div class="kb-key">y</div><div class="kb-desc">Mark the episode played / unplayed</div></div>
+  <div class="kb-row"><div class="kb-key">d</div><div class="kb-desc">Remove the feed, or the download</div></div>
+  <div class="kb-row"><div class="kb-key">, / .</div><div class="kb-desc">Previous / next chapter</div></div>
+</div>
+
+<div class="kb-group">Library</div>
+<div class="kb">
+  <div class="kb-row"><div class="kb-key">@</div><div class="kb-desc">Add the highlighted folder to the library, or remove it</div></div>
+  <div class="kb-row"><div class="kb-key">|</div><div class="kb-desc">Search the whole collection</div></div>
+  <div class="kb-row"><div class="kb-key">g</div><div class="kb-desc">Genres</div></div>
+  <div class="kb-row"><div class="kb-key">%</div><div class="kb-desc">Most played / never played</div></div>
+  <div class="kb-row"><div class="kb-key">F12</div><div class="kb-desc">Rescan</div></div>
+</div>
+
+<div class="kb-group">Radio</div>
+<div class="kb">
+  <div class="kb-row"><div class="kb-key">Ctrl+U</div><div class="kb-desc">Play a stream address</div></div>
+  <div class="kb-row"><div class="kb-key">Ctrl+E</div><div class="kb-desc">Record the playing stream</div></div>
+  <div class="kb-row"><div class="kb-key">Ctrl+K</div><div class="kb-desc">iHeart: web player stream / raw broadcast</div></div>
+  <div class="kb-row"><div class="kb-key">F6</div><div class="kb-desc">iHeart: when to return to the live edge</div></div>
+</div>
+
 <div class="kb-group">Global</div>
 <div class="kb">
+  <div class="kb-row"><div class="kb-key">Ctrl+O</div><div class="kb-desc">Normalize a folder (ReplayGain)</div></div>
+  <div class="kb-row"><div class="kb-key">Ctrl+N</div><div class="kb-desc">Title icons on / off (needs a Nerd Font)</div></div>
+  <div class="kb-row"><div class="kb-key">~</div><div class="kb-desc">Reload the colors from theme.conf</div></div>
+  <div class="kb-row"><div class="kb-key">Alt+Enter</div><div class="kb-desc">Fullscreen (Windows)</div></div>
   <div class="kb-row"><div class="kb-key">Ctrl+L</div><div class="kb-desc">Force redraw / fix layout after resize</div></div>
   <div class="kb-row"><div class="kb-key">Ctrl+Q</div><div class="kb-desc">Quit RE-MOCT</div></div>
 </div>

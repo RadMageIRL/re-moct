@@ -1197,10 +1197,16 @@ target_compile_definitions(text_input_test PRIVATE
 target_link_libraries(text_input_test PRIVATE ${TAGLIB_LIBRARIES})
 add_test(NAME text_input_test COMMAND text_input_test)
 
-# The progress row: pure layout, checked at every width.
+# The progress row and the ? pane: pure layout, checked at every width.
 add_executable(progress_row_test progress_row_test.cpp)
 target_include_directories(progress_row_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 add_test(NAME progress_row_test COMMAND progress_row_test)
+
+add_executable(help_keys_test help_keys_test.cpp)
+target_include_directories(help_keys_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_definitions(help_keys_test PRIVATE
+    UIMANAGER_CPP="${CMAKE_SOURCE_DIR}/src/UIManager.cpp")
+add_test(NAME help_keys_test COMMAND help_keys_test)
 
 # Our patches in the vendored PDCursesMod. Compiles its refresh.c against a recorder,
 # so it runs on Linux too, where the library itself is not built.

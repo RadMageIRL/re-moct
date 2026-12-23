@@ -13,6 +13,7 @@
 #include "BrowserPins.h" // the one pinned-row order, shared by refreshDir and the sort
 #include "BrowserSections.h" // slice 17: the one virtual-section flag set
 #include "ProgressRow.h"
+#include "HelpKeys.h"
 #include "PaneScroll.h"  // the one cursor/scroll rule, shared by both list panes
 #ifdef _WIN32
 #include <shellapi.h>   // ShellExecuteA for Last.fm browser auth
@@ -4246,122 +4247,13 @@ void UIManager::drawHelp() {
     int rows, cols;
     getmaxyx(w, rows, cols);
 
-    struct Entry { const char* key; const char* desc; bool is_section = false; };
-    static const Entry entries[] = {
-        { "Playback",       "",                             true  },
-        { "Enter",          "Play selected / enter dir"           },
-        { "Space",          "Pause / Resume"                      },
-        { "s",              "Stop"                                },
-        { "n",              "Next track"                          },
-        { "p",              "Previous track"                      },
-        { "[  /  ]",        "Seek -5 / +5 seconds"                },
-        { "-  /  +",        "Volume down / up  (5%)"              },
-        { "m",              "Mute / unmute"                       },
-        { "<  /  >",        "Balance left / right  (`=center)"   },
-        { "{  /  }",        "Speed down / up  (2% steps, 50-200%)"  },
-        { "f",              "Toggle ReplayGain normalization"      },
-        { "*",              "Star/favourite highlighted track"      },
-        { "e",              "10-band EQ  (1-5:presets  0:flat)"  },
-        { "t",              "Toggle elapsed / remaining time"     },
-        { "w",              "Toggle clock display in title bar"   },
-        { "!",              "Toggle Windows toast notifications"  },
-        { "Modes",          "",                             true  },
-        { "r",              "Cycle repeat:  off / one / all"      },
-        { "Z  (Shift+Z)",   "Sleep timer: cycle 15/30/45/60/90m / off" },
-        { "Navigation",     "",                             true  },
-        { "Tab",            "Switch focus: browser / playlist"    },
-        { "j / k",          "Navigate down / up"                  },
-        { "Arrow up/down",  "Navigate down / up"                  },
-        { "PgDn / PgUp",    "Navigate down / up one page"         },
-        { "Home / End",     "Jump to first / last row"            },
-        { "Left arrow",     "Go to parent directory"              },
-        { "g",              "Goto directory  (in [Library]: genres - see below)" },
-        { "Playlist",       "",                             true  },
-        { "a",              "Add selection to playlist (recursive)"},
-        { "d",              "Delete selected track"               },
-        { "K  /  J",        "Move track up / down"                },
-        { "c",              "Clear entire playlist"               },
-        { "S  (Shift+S)",   "Save playlist as M3U file"           },
-        { "l",              "Load / append M3U playlist file"     },
-        { "Convert",        "",                             true  },
-        { "x",              "Convert file / folder / marked set to another format" },
-        { "u",              "Mark / unmark file (for convert)"    },
-        { "U  (Shift+U)",   "Clear all marks"                     },
-        { "Up/Dn L/R M",    "Rip/rec/convert modal: pick per-format quality" },
-        { "Views",          "",                             true  },
-        { "o",              "Cycle playlist sort: none/title/artist/dur/file" },
-        { "O  (Shift+O)",   "Cycle browser sort: name / modified / size"  },
-        { "H  (Shift+H)",   "Toggle hidden files in browser"              },
-        { "b",              "Bookmark current directory"          },
-        { "B",              "Show bookmarks  (Enter:jump x:del)"  },
-        { "v",              "Toggle visualizer"                   },
-        { "L  (Shift+L)",   "Toggle lyrics  (needs .lrc file)"   },
-        { "A  (Shift+A)",   "About RE-MOCT"                      },
-        { "X  (Shift+X)",   "Output device picker"               },
-        { "i",              "Track info - follows the cursor in either pane"  },
-        { "e  (in info)",   "Edit tags of the track the info pane is showing" },
-        { "Ctrl+L",         "Force redraw / fix layout after resize" },
-        { "?",              "Toggle this help  (j/k, PgUp/PgDn, Home/End scroll)"  },
-        { "q",              "Add track to play queue"             },
-        { "Q  (Shift+Q)",   "Show / hide queue pane"              },
-        { "Ctrl+R",         "Fetch CD metadata from MusicBrainz" },
-        { "Ctrl+Y",         "Rip CD  (A=AccurateRip  C=CUETools  Y=Local  B=Local 2-pass)" },
-        { "Ctrl+D",         "Toggle Discord Rich Presence" },
-        { "Ctrl+T",         "Toggle Classic / Awesome theme" },
-        { "F2",             "Spectrum style: classic / 80s LED"   },
-        { "F3",             "Follow the playing track (cursor tracks the song)" },
-        { "F6",             "iHeart re-pin: off / ad-escape / hybrid / timed / live-edge" },
-        { "F7  /  F8",      "Awesome theme: previous / next" },
-        { "F  (Shift+F)",   "Toggle file-type column (FLAC/MP3/...) in the playlist" },
-        { "F12",            "Refresh [Drives], or rescan [Library]" },
-        { "E  (Shift+E)",   "Eject highlighted CD drive (in [Drives])" },
-        { "\\",             "Search the focused list - playlist or browser (jump to a row)" },
-        { "/",              "Find new online: stations in [Radio], podcasts in [Podcasts]" },
-        // ── [Library] ────────────────────────────────────────────────────────
-        // Sixteen slices of capability that a user could not previously discover
-        // from this pane at all. DISCOVERY ONLY: what exists and which key reaches
-        // it. The per-level "[Back]/Left goes here" detail deliberately stays in the
-        // browser header, where it is already correct and level-aware - putting it
-        // here too would be a second list that has to agree with the first, which is
-        // the BrowserPins failure LIB-S3b existed to fix.
-        { "[Library]",      "",                             true  },
-        { "(about)",        "Browse by artist / album / track, however the folders are arranged" },
-        { "(setup)",        "Off by default: library=1 in remoct.conf, library_root=<folder>" },
-        { "@",              "Add or remove a library folder (on a folder in the browser)" },
-        { "Enter",          "Open artist, then album; on a track, add it and play it" },
-        { "a",              "Add without playing - on an album row, adds the whole album" },
-        { "|  (Shift+\\)",  "Search your WHOLE collection  (\\ searches just this list)" },
-        { "g",              "Genres  (press again to go back)"    },
-        { "%",              "Most played / never played  (again for next, again to leave)" },
-        { "F12  /  Esc",    "Rescan the library / cancel a running scan" },
 #ifdef PDCURSES
-        { "Alt+Enter",      "Toggle fullscreen (borderless)"      },
+    const bool wingui = true;
+#else
+    const bool wingui = false;
 #endif
-        { "~",              "Reload theme.conf colours (live)" },
-        { "Ctrl+N",         "Toggle Nerd Font icons (needs Nerd Font)" },
-        { "Ctrl+A",         "Toggle deep-analysis iHeart log (diagnostic)" },
-        { "Ctrl+K",         "Stream mode: Web Player (fewer ads) / Raw broadcast" },
-        { "Ctrl+U",         "Play an internet-radio stream URL" },
-        { "Ctrl+E",         "Record the playing stream ([Rec] panel)" },
-        { "Ctrl+O",         "Normalize folder (batch ReplayGain scan)" },
-        { "Ctrl+G",         "Last.fm login (scrobbling)" },
-        { "Ctrl+B",         "ListenBrainz login (paste user token)" },
-    };
-
-    const int n    = (int)(sizeof(entries) / sizeof(entries[0]));
-    const int key_w = 16;
-    const int desc_w = cols - key_w - 6;
-
-    // Build flat list of rendered lines with type tags so we can scroll
-    struct Line { bool is_section; std::string key; std::string desc; };
-    std::vector<Line> lines;
-    for (int i = 0; i < n; ++i) {
-        if (entries[i].is_section) {
-            lines.push_back({ true, entries[i].key, "" });
-        } else {
-            lines.push_back({ false, entries[i].key, entries[i].desc });
-        }
-    }
+    const std::vector<helpkeys::Line> lines = helpkeys::lines(cols, wingui);   // HelpKeys.h
+    const int text_x = helpkeys::textColumn(cols);
 
     int total_lines  = (int)lines.size();
     int visible_rows = rows - 2;  // -1 header -1 border bottom
@@ -4371,7 +4263,8 @@ void UIManager::drawHelp() {
     help_scroll_ = std::clamp(help_scroll_, 0, max_scroll);
 
     // Header
-    std::string hdr = " RE-MOCT keybindings  [? close  j/k scroll] ";
+    std::string hdr = cols >= 48 ? " RE-MOCT keybindings  [? close  j/k scroll] "
+                                 : " Keys  [? close  j/k scroll] ";
     hdr.resize((size_t)cols, ' ');
     wattron(w, COLOR_PAIR(CP_FOCUSED) | A_BOLD);
     mvwaddnstr(w, 0, 0, hdr.c_str(), cols);
@@ -4383,25 +4276,22 @@ void UIManager::drawHelp() {
         if (li >= total_lines) break;
         int screen_row = r + 1;
 
-        if (lines[(size_t)li].is_section) {
+        const helpkeys::Line& l = lines[(size_t)li];
+        if (l.section) {
             // Section header - cyan bold, full width
             wattron(w, COLOR_PAIR(CP_TITLE) | A_BOLD);
-            std::string sh = "  " + lines[(size_t)li].key;
+            std::string sh = "  " + l.key;
             sh.resize((size_t)cols, ' ');
             mvwaddnstr(w, screen_row, 0, sh.c_str(), cols);
             wattroff(w, COLOR_PAIR(CP_TITLE) | A_BOLD);
         } else {
-            // Key
             wattron(w, COLOR_PAIR(CP_STATUS_OK));
-            std::string k = "    " + lines[(size_t)li].key;
-            k.resize((size_t)(key_w + 4), ' ');
-            mvwaddnstr(w, screen_row, 0, k.c_str(), key_w + 4);
+            std::string k = "    " + l.key;
+            k.resize((size_t)text_x, ' ');
+            mvwaddnstr(w, screen_row, 0, k.c_str(), text_x);
             wattroff(w, COLOR_PAIR(CP_STATUS_OK));
-            // Description
             wattron(w, COLOR_PAIR(CP_DIM));
-            std::string d = lines[(size_t)li].desc;
-            if ((int)d.size() > desc_w) d = d.substr(0, (size_t)desc_w);
-            mvwaddnstr(w, screen_row, key_w + 4, d.c_str(), desc_w);
+            mvwaddnstr(w, screen_row, text_x, l.text.c_str(), std::max(0, cols - text_x - 1));
             wattroff(w, COLOR_PAIR(CP_DIM));
         }
     }

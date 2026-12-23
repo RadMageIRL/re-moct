@@ -43,6 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   between a letter and its mark. Character widths now follow Unicode 15.1.
 - **Builds find TagLib outside the standard library path.** Thanks to Ron Moore, #95.
 
+### Changed
+
+- **The `?` help lists every key.** `Ctrl+Q`, shuffle, chapters, podcast, CD, rip and
+  equalizer keys were missing and several were under the wrong heading. Keys are now
+  grouped by what you are doing, and long lines wrap instead of being cut off.
+
 ## [1.6.3] - 2026-10-17
 
 Two small fixes and a paperwork correction. Radio station search had quietly come to

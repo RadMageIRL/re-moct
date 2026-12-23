@@ -203,24 +203,25 @@ wingui build linked statically, and BUILD.md gives its exact configure line.
 | `Enter` | Play file / enter directory | `Ctrl+U` | Add / play a stream by URL |
 | `Space` | Pause / Resume | `Ctrl+R` | CD → MusicBrainz metadata (choose, when a disc matches several releases) |
 | `n` / `p` | Next / Previous | `Ctrl+Y` | Open CD rip panel (`P` cover art, `F5` release) |
+| `s` / `m` | Stop / mute | `z` / `r` | Shuffle / repeat off, one, all |
 | `[` / `]` | Seek back / forward | `F5` | Reopen the release / disc picker |
 | `Ctrl+G` / `Ctrl+B` | Last.fm / ListenBrainz login | `Ctrl+F` | Find a release by name (Windows + Linux) |
 | `-` / `+` | Volume down / up | `Ctrl+D` | Discord Rich Presence toggle |
-| `*` | Star / unstar (FAVs) | `Ctrl+A` | iHeart deep-analysis log toggle |
-| `?` | Help pane | `Ctrl+P` | iHeart minted-profileId probe (experimental, off by default) |
+| `*` | Star / unstar (FAVs) | `Ctrl+A` | Diagnostics: iHeart analysis log toggle |
+| `?` | Help pane: every key, by topic | `Ctrl+P` | Diagnostics: iHeart identity probe (experimental, only while the `Ctrl+A` log is on) |
 | `Ctrl+Q` | Quit | `Ctrl+K` | Stream mode: Web Player / Raw broadcast |
 | `i` / `e` | Track info / 10-band EQ | `Shift+L` / `Shift+A` / `Shift+X` | Lyrics / About / Output device picker |
 | `F2` | Spectrum: classic / 80s LED | `F7` / `F8` | Awesome theme: previous / next |
 | `K` / `J` | Move track up / down | `F3` | Follow the playing track (default on) |
 | `PgUp` / `PgDn` / `Home` / `End` | Page / top-bottom jump | `\` | Focus-aware list search |
 | `Shift+F` | File-type column toggle | `Shift+E` | Eject CD drive (in `[Drives]`) |
-| `F12` | Refresh drive list | `;` / `,` / `.` | Chapter list (books, files, episodes) / previous / next |
+| `F12` | Refresh drives (in `[Drives]`) / rescan (in `[Library]`) | `;` / `,` / `.` | Chapter list (books, files, episodes) / previous / next |
 | `/` / `a` | Search Podcast Index / add feed by URL (in `[Podcasts]`) | `Shift+D` / `y` | Download episode / mark played-unplayed |
 | `x` / `u` / `U` | Convert / mark / clear marks | `Ctrl+E` | Record playing stream |
 | `Ctrl+O` | Batch ReplayGain (normalize folder) | `Alt+Enter` | Fullscreen (Windows wingui) |
 | `Ctrl+N` | Nerd Font title icons toggle | `F6` | iHeart re-pin mode: off / ad-escape / hybrid / timed / live-edge |
 | `\|` / `g` / `%` | Library: collection search / genres / play-stat views | `@` | Add a folder to the library |
-| `~` | Reload `theme.conf` colours (live) | `F12` | Rescan library (in `[Library]`) |
+| `~` | Reload `theme.conf` colours (live) | `i`, then `e` | Edit tags: `Enter` saves, `Esc` cancels |
 
 ## Configuration
 

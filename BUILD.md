@@ -150,6 +150,9 @@ the Linux build - renders with the terminal emulator's font. See the README sect
    cmake --build build
    ```
 
+   The configure output names `ncursesw`, which is right here: `REMOCT_PDCURSES` applies to
+   Windows only.
+
 4. Run: `build/bin/remoct` (plugin at `build/bin/plugins/remoct_stream.so`). A running
    PulseAudio/PipewWire (or ALSA) server is needed for audio; a notification daemon for
    toasts.
@@ -186,6 +189,10 @@ ctest --test-dir build --no-tests=error --output-on-failure
 `--no-tests=error` matters: plain `ctest` **exits 0 when it finds no tests at all**, so a
 build configured without them reports success having run nothing. The flag turns that
 into the failure it is. CI builds only; the suite is run locally on both platforms.
+
+On Windows, put `/c/msys64/ucrt64/bin` on `PATH` in the same shell before running `ctest`.
+Without it, tests that need a UCRT64 DLL find none, or another version of it, and fail to
+start (`0xc0000139` is the usual sign). That looks like broken code and is not.
 
 `xfade_handoff_test` self-skips (ctest `SKIP_RETURN_CODE 77`) when the machine has no
 audio device - expected on a headless machine. Some tests are Windows-only or Linux-only by

@@ -1,7 +1,7 @@
 # CI: does it build. Nothing else.
 #
 # The test suite does not run here. It is gated locally on both toolchains for
-# every change (docs/CLAUDE.md, Build & run), alongside the hardware gates no
+# every change (BUILD.md, Tests), alongside the hardware gates no
 # runner can do. CI answers one question per platform:
 #   linux   - debian:trixie container, the same distro as the WSL2 inner loop.
 #             Catches a Windows-ism leaking into core/ the moment it appears.

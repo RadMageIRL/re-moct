@@ -18,6 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Titles from radio tags are always valid text.** Damaged or unusual encodings in a
   station's tags could put broken characters into the title, and from there into
   scrobbles and file names.
+- **The saved list of iHeart stations can no longer be damaged by two programs using it
+  at once.** RE-MOCT rewrote the file in place, so a second RE-MOCT or SniffIHeartRadio
+  could lose entries, or read half a file and start a new one without the names you had
+  typed. RE-MOCT now takes the same lock SniffIHeartRadio does, replaces the file in one
+  step, and keeps a copy of a file it cannot read instead of overwriting it.
+- **Now-playing works for stations saved by old versions of SniffIHeartRadio.** Those
+  entries pointed at an address RE-MOCT cannot read.
 
 ## [1.6.3] - 2026-10-17
 

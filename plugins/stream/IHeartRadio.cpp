@@ -1,11 +1,11 @@
 #include "IHeartRadio.h"
 #include "core/IHttp.h"
+#include "StationCache.h"
 #include "json.hpp"
 
 #include "PortUtil.h"     // tempDir (the GetTempPathA baseline on Windows) - no WinINet since slice 4
 #include "StringUtils.h"  // localtimeSafe
 
-#include <fstream>
 #include <ctime>
 #include <cstdlib>
 #include <cstring>
@@ -79,60 +79,67 @@ bool IHeartRadio::httpGet(const std::string& url, std::string& body, long& statu
 }
 
 // ── Sidecar identity cache ───────────────────────────────────────────────────
+// The file is shared with SniffIHeartRadio; StationCache.h holds the rules.
+static std::string historyUrl(long id) {
+    return "https://api.iheart.com/api/v3/live-meta/stream/" + std::to_string(id) + "/trackHistory";
+}
+
+// A string field, or "" when it is absent or some other type. json::value()
+// throws on a type mismatch, and this file is editable by hand.
+static std::string strField(const json& e, const char* key) {
+    const auto it = e.find(key);
+    return it != e.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+
 bool IHeartRadio::readSidecar(const std::string& zc) {
-    std::ifstream in(sidecarPath());
-    if (!in) return false;
     json root;
-    try { in >> root; } catch (...) { return false; }
-    if (!root.is_object() || !root.contains(zc)) return false;
-    const json& e = root[zc];
-    try {
-        station_id_   = e.value("station_id", 0L);
-        meta_url_     = e.value("meta_url", std::string());
-        station_name_ = e.value("station_name", std::string());
-    } catch (...) { return false; }
-    if (station_id_ == 0 || meta_url_.empty()) return false;
+    if (station_cache::loadShared(sidecarPath(), root) != station_cache::Read::Ok) return false;
+    const auto it = root.find(zc);
+    if (it == root.end() || !it->is_object()) return false;
+    const auto id = it->find("station_id");
+    if (id == it->end() || !id->is_number_integer() || id->get<long>() <= 0) return false;
+    station_id_   = id->get<long>();
+    station_name_ = strField(*it, "station_name");
+    // Built from the id, never taken from the file: entries written by an old
+    // SniffIHeartRadio point at currentTrackMeta, which this parser cannot read.
+    meta_url_     = historyUrl(station_id_);
     logmsg("iheart: sidecar hit " + zc + " id=" + std::to_string(station_id_) +
            " name=\"" + station_name_ + "\"");
     return true;
 }
 
 void IHeartRadio::writeSidecar() {
-    std::string path = sidecarPath();
-    json root = json::object();
-    { std::ifstream in(path); if (in) { try { in >> root; } catch (...) { root = json::object(); } } }
-    if (!root.is_object()) root = json::object();
-
-    // Protect a user-supplied name: never overwrite name/name_source when the
-    // existing entry was tagged "user". Otherwise store the iHeart-resolved name.
-    std::string name_to_write   = station_name_;
-    std::string source_to_write = "iheart";
-    if (root.contains(zc_) && root[zc_].is_object()) {
-        const json& prev = root[zc_];
-        if (prev.value("name_source", std::string()) == "user") {
-            name_to_write   = prev.value("station_name", station_name_);
-            source_to_write = "user";
-        }
-    }
-
-    json entry = json::object();
-    entry["station_id"]  = station_id_;
-    entry["meta_url"]    = meta_url_;
-    if (!name_to_write.empty()) {
-        entry["station_name"] = name_to_write;
-        entry["name_source"]  = source_to_write;
-    }
+    std::string when;
     {
         std::time_t t = std::time(nullptr); std::tm tmv{};
         localtimeSafe(t, tmv);
         char b[32]; std::strftime(b, sizeof(b), "%Y-%m-%dT%H:%M:%S", &tmv);
-        entry["resolved_at"] = b;
+        when = b;
     }
-    root[zc_] = entry;
-
-    std::ofstream out(path, std::ios::trunc);
-    if (out) { out << root.dump(2) << "\n"; logmsg("iheart: sidecar written " + zc_); }
-    else     logmsg("iheart: sidecar WRITE FAILED " + path);
+    const auto result = station_cache::update(sidecarPath(), [&](json& root) {
+        // Start from the existing entry, so a field another program added stays.
+        json entry = root.contains(zc_) && root[zc_].is_object() ? root[zc_] : json::object();
+        entry["station_id"]  = station_id_;
+        entry["meta_url"]    = meta_url_;
+        entry["resolved_at"] = when;
+        // Protect a user-supplied name: never overwrite name/name_source when the
+        // existing entry was tagged "user". Otherwise store the iHeart-resolved name.
+        const bool user = strField(entry, "name_source") == "user" &&
+                          !strField(entry, "station_name").empty();
+        if (!user && !station_name_.empty()) {
+            entry["station_name"] = station_name_;
+            entry["name_source"]  = "iheart";
+        }
+        root[zc_] = std::move(entry);
+    });
+    // Busy means another program holds the file. Nothing was written, so try again
+    // on a later poll rather than wait here on the producer thread.
+    sidecar_pending_ = result == station_cache::Write::Busy;
+    switch (result) {
+        case station_cache::Write::Ok:     logmsg("iheart: sidecar written " + zc_); break;
+        case station_cache::Write::Busy:   logmsg("iheart: sidecar busy, will retry " + zc_); break;
+        case station_cache::Write::Failed: logmsg("iheart: sidecar WRITE FAILED " + sidecarPath()); break;
+    }
 }
 
 // ── Self-resolve (sidecar miss): confirm id + name via liveStations ──────────
@@ -158,7 +165,7 @@ bool IHeartRadio::selfResolve(const std::string& url) {
     }
 
     // trackHistory is the verified now-playing source (currentTrackMeta 410s here).
-    meta_url_ = "https://api.iheart.com/api/v3/live-meta/stream/" + id + "/trackHistory";
+    meta_url_ = historyUrl(station_id_);
     resolved_ = true;
     logmsg("iheart: self-resolved " + zc_ + " id=" + id + " name=\"" + station_name_ + "\"");
     writeSidecar();
@@ -168,10 +175,14 @@ bool IHeartRadio::selfResolve(const std::string& url) {
 // ── Public: resolve ──────────────────────────────────────────────────────────
 bool IHeartRadio::resolve(const std::string& url) {
     // Already resolved THIS url? Reuse it. (Idempotent + cheap to call every poll.)
-    if (resolved_ && url == resolved_url_) return true;
+    if (resolved_ && url == resolved_url_) {
+        if (sidecar_pending_) writeSidecar();   // the cache was busy when we resolved
+        return true;
+    }
     // Different url (station switch) or first call: re-resolve from scratch so we
     // never keep serving the previous station's meta_url/name.
     resolved_ = false;
+    sidecar_pending_ = false;
     station_id_ = 0; meta_url_.clear(); station_name_.clear();
     accepted_max_start_ = 0;   // new station -> forget the previous schedule's max
     std::string zc; long num = 0;

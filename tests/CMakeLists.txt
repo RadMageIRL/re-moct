@@ -517,11 +517,19 @@ target_link_libraries(hls_id3_label_test PRIVATE ${FDKAAC_LIB} ${HTTP_LIBS}
 add_test(NAME hls_id3_label_test COMMAND hls_id3_label_test)
 set_tests_properties(hls_id3_label_test PROPERTIES TIMEOUT 180)
 
-# The rules behind it (which tag names the song, when a label may change).
+# The rules behind it (which tag names the song, when a label may change), and the
+# station cache shared with SniffIHeartRadio. Both are header-only.
 add_executable(id3_nowplaying_test id3_nowplaying_test.cpp)
 target_include_directories(id3_nowplaying_test PRIVATE ${CMAKE_SOURCE_DIR}/plugins/stream)
 add_test(NAME id3_nowplaying_test COMMAND id3_nowplaying_test)
 set_tests_properties(id3_nowplaying_test PROPERTIES TIMEOUT 60)
+add_executable(station_cache_test station_cache_test.cpp)
+target_include_directories(station_cache_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/plugins/stream)
+target_link_libraries(station_cache_test PRIVATE $<$<PLATFORM_ID:Linux>:pthread>)
+add_test(NAME station_cache_test COMMAND station_cache_test)
+set_tests_properties(station_cache_test PROPERTIES TIMEOUT 120)
+
 # icy_pipeline_test (slice 3): a REAL localhost ICY server fixture through the
 # REAL StreamSource Continuous path - connect (raw WinINet / curl twin) ->
 # readAudio de-interleave -> FDK -> ring -> readFrames. Closes the slice-0

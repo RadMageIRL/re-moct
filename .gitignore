@@ -36,5 +36,9 @@ icon/*
 !icon/remoct.desktop
 !icon/hicolor/
 
+# Local working notes, never part of the repository
+CLAUDE.md
+CLAUDE.local.md
+
 # ctest scratch (a stray repo-root ctest run creates this)
 Testing/

@@ -215,6 +215,14 @@ find_library(LAME_LIB NAMES mp3lame
 find_path(LAME_INCLUDE NAMES lame/lame.h
     PATHS "${MSYS2_PREFIX}/include" REQUIRED)
 message(STATUS "lame: ${LAME_LIB}")
+# A static library does not bring what it depends on. LAME 4 decodes through mpg123;
+# 3.100 did not, and linking mpg123 anyway adds nothing to the program.
+if(WIN32 AND REMOCT_STATIC_PROBE)
+    find_library(MPG123_LIB NAMES mpg123 PATHS "${MSYS2_PREFIX}/lib")
+    if(MPG123_LIB)
+        list(APPEND LAME_LIB ${MPG123_LIB} shlwapi)
+    endif()
+endif()
 
 # ── libebur128 (ReplayGain EBU R128) ──────────────────────────────────────
 find_library(EBUR128_LIB NAMES ebur128
@@ -327,6 +335,9 @@ if(NOT TAGLIB_FOUND)
     message(STATUS "TagLib (manual): ${TAGLIB_LIB}")
 else()
     message(STATUS "TagLib (pkg-config): ${TAGLIB_LIBRARIES}")
+endif()
+if(WIN32 AND REMOCT_STATIC_PROBE)
+    list(APPEND TAGLIB_LIBRARIES z)     # static again: TagLib 2.3 stopped naming zlib itself
 endif()
 target_include_directories(remoct PRIVATE ${TAGLIB_INCLUDE_DIRS})
 

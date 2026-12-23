@@ -49,6 +49,8 @@ pane that lists every key.
   of a second, some stopped just short of the end, and a file with two tags at the front
   could decode wrongly. Fixed in miniaudio 0.11.26.
 - **Builds find TagLib outside the standard library path.** Thanks to Ron Moore, #95.
+- **The Windows build links with current MSYS2 packages.** LAME 4 and TagLib 2.3 need two
+  more libraries named when they are linked statically.
 
 ### Changed
 

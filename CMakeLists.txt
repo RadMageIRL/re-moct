@@ -343,6 +343,10 @@ else()
 endif()
 
 # ── Link ───────────────────────────────────────────────────────────────────
+# A TagLib outside the linker's own folders (/usr/local, say). From Ron Moore, PR #95.
+if(TAGLIB_LIBRARY_DIRS)
+    target_link_directories(remoct PRIVATE ${TAGLIB_LIBRARY_DIRS})
+endif()
 target_link_libraries(remoct PRIVATE
     ${TAGLIB_LIBRARIES}
     ${FLAC_LIB}

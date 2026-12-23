@@ -29,6 +29,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   too few, so the last character of the volume was missing, and on narrow windows the
   whole number was. When there is no room for everything, BPM, channels, sample rate and
   then bitrate make way, and the volume stays.
+- **The tag editor accepts every letter.** Typing `i`, `v`, `j` or `k` in a tag did not
+  type it: the first two opened another pane and threw the edit away, the others changed
+  the field. Keys now belong to the editor while it is open. Found and first fixed by
+  Ron Moore (quizno50) in #95.
+- **You can type Japanese, Cyrillic, accented and other text.** The tag editor and the
+  go-to and release search boxes took only plain ASCII, or stored broken characters, and
+  Backspace removed one byte instead of one character, which could save a damaged tag.
+  Left, Right, Home, End and Del now work in the tag editor too.
+- **Saving tags changes only the fields you changed.**
+- **Combining marks no longer push the line out of place.** Kana and other letters written
+  with separate marks were counted as wider than they are drawn, and titles could be cut
+  between a letter and its mark. Character widths now follow Unicode 15.1.
+- **Builds find TagLib outside the standard library path.** Thanks to Ron Moore, #95.
 
 ## [1.6.3] - 2026-10-17
 

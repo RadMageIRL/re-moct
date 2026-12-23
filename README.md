@@ -29,7 +29,7 @@ and a playlist/rip view. The public feature guide is [`docs/index.html`](docs/in
 - Gapless playback, configurable crossfade, varispeed
 - Repeat (track/all), shuffle, seek, volume, 10-band equalizer
 - ReplayGain tag support (including Opus R128); per-track play counts
-- LRC lyrics, tag editor (via TagLib), queue, bookmarks, favorites (star key), goto bar
+- LRC lyrics, tag editor (any script, via TagLib), queue, bookmarks, favorites (star key), goto bar
 - Split-pane UI: directory browser + playlist/views; focus-aware list search (`\`) that
   jumps to a match in whichever pane has focus - the playlist, or any browser view
   (directories, feeds, episodes, radio, books, favorites, recent, drives)

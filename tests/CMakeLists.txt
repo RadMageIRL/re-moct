@@ -1176,10 +1176,40 @@ target_include_directories(art_candidates_test PRIVATE
 add_test(NAME art_candidates_test COMMAND art_candidates_test)
 set_tests_properties(art_candidates_test PROPERTIES TIMEOUT 60)
 
+# ── Text on screen and text typed in ────────────────────────────────────────
+# Character widths against the renderer's own table: PDCursesMod's on Windows (the
+# reason this one links it), the C library's elsewhere.
+if(NOT WIN32 OR TARGET pdcurses_wingui)
+    add_executable(width_table_test width_table_test.cpp)
+    target_include_directories(width_table_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    if(WIN32)
+        target_link_libraries(width_table_test PRIVATE pdcurses_wingui)
+    endif()
+    add_test(NAME width_table_test COMMAND width_table_test)
+endif()
+
+# Typing into the tag editor, the input bar and the searches, and saving tags.
+add_executable(text_input_test text_input_test.cpp)
+target_include_directories(text_input_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${TAGLIB_INCLUDE_DIRS})
+target_compile_definitions(text_input_test PRIVATE
+    UIMANAGER_CPP="${CMAKE_SOURCE_DIR}/src/UIManager.cpp")
+target_link_libraries(text_input_test PRIVATE ${TAGLIB_LIBRARIES})
+add_test(NAME text_input_test COMMAND text_input_test)
+
 # The progress row: pure layout, checked at every width.
 add_executable(progress_row_test progress_row_test.cpp)
 target_include_directories(progress_row_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 add_test(NAME progress_row_test COMMAND progress_row_test)
+
+# Our patches in the vendored PDCursesMod. Compiles its refresh.c against a recorder,
+# so it runs on Linux too, where the library itself is not built.
+add_executable(pdcurses_patch_test pdcurses_patch_test.c)
+target_include_directories(pdcurses_patch_test PRIVATE ${CMAKE_SOURCE_DIR}/lib/pdcursesmod)
+target_compile_definitions(pdcurses_patch_test PRIVATE PDC_WIDE PDC_FORCE_UTF8
+    PDC_DIR="${CMAKE_SOURCE_DIR}/lib/pdcursesmod")
+target_compile_options(pdcurses_patch_test PRIVATE -w)
+add_test(NAME pdcurses_patch_test COMMAND pdcurses_patch_test)
 
 # ── No test sees the user's own files ───────────────────────────────────────
 # Temp, config and state folders point into the build tree for every test above.

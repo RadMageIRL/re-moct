@@ -20,6 +20,7 @@
 #include <termios.h>    // IXON off so ^Q/^S reach curses (ctor block below)
 #include <unistd.h>
 #endif
+#include "TagWrite.h"
 #include "StringUtils.h"
 #include "NextArm.h"   // XF C3: queue-aware preload (resolver + reconcile core)
 #include "CdTrackSelect.h"  // CD-S3: marked synthetic rows -> TOC indices (the one mapping)
@@ -4850,29 +4851,8 @@ UIManager::TagEditability UIManager::tagEditability(const std::string& path) con
 // must reflect the unchanged disk, not the attempted edit.
 bool UIManager::saveTagEdits() {
     if (tag_edit_path_.empty()) return false;
-    bool ok = false;
-    try {
-#ifdef _WIN32
-        auto wp = utf8_to_wide(tag_edit_path_);
-        TagLib::FileRef ref(wp.c_str(), false, TagLib::AudioProperties::Fast);
-#else
-        TagLib::FileRef ref(tag_edit_path_.c_str(), false, TagLib::AudioProperties::Fast);
-#endif
-        if (ref.isNull() || !ref.tag()) return false;
-        auto* tag = ref.tag();
-        tag->setTitle (TagLib::String(tag_edit_values_[0], TagLib::String::UTF8));
-        tag->setArtist(TagLib::String(tag_edit_values_[1], TagLib::String::UTF8));
-        tag->setAlbum (TagLib::String(tag_edit_values_[2], TagLib::String::UTF8));
-        tag->setGenre (TagLib::String(tag_edit_values_[3], TagLib::String::UTF8));
-        if (!tag_edit_values_[4].empty()) {
-            try { tag->setYear((unsigned int)std::stoi(tag_edit_values_[4])); }
-            catch (...) {}
-        }
-        ok = ref.save();                       // capture it - false = write refused
-    } catch (...) {
-        return false;
-    }
-    if (!ok) return false;                      // disk unchanged: do NOT lie to the UI
+    if (!tagwrite::save(tag_edit_path_, tag_edit_values_))
+        return false;                           // disk unchanged: do NOT lie to the UI
 
     info_cached_path_.clear();  // invalidate so drawTrackInfo re-reads on next open
 
@@ -6016,17 +5996,19 @@ void UIManager::drawTrackInfo() {
                     val = f.value;
 
                 if (is_selected) {
-                    // Show edit cursor at end
+                    // Show the edit cursor: _ at the end, the character reversed inside
                     wattron(w, COLOR_PAIR(CP_SELECTED) | A_BOLD);
-                    // Tail + cursor measured in DISPLAY columns (reserve 1 col for the
-                    // cursor) so a multibyte value scrolls/positions correctly.
-                    std::string disp = val;
-                    if (dispWidth(disp) > val_w - 1) disp = truncateToWidthRight(disp, val_w - 1);
-                    std::wstring wdisp = utf8_to_wide(padToWidth(disp, val_w));
+                    const textin::View tv = textin::view(val, tag_edit_cursor_, val_w);
+                    std::wstring wdisp = utf8_to_wide(tv.text);
                     mvwaddnwstr(w, row, val_x, wdisp.c_str(), (int)wdisp.size());
-                    // Blink cursor position
-                    int cur_col = std::min(dispWidth(val), val_w - 1);
-                    mvwaddch(w, row, val_x + cur_col, '_');
+                    if (tag_edit_cursor_ >= (int)val.size()) {
+                        mvwaddch(w, row, val_x + tv.col, '_');
+                    } else {
+                        const std::wstring wc = utf8_to_wide(tv.under);
+                        wattron(w, A_REVERSE);
+                        mvwaddnwstr(w, row, val_x + tv.col, wc.c_str(), (int)wc.size());
+                        wattroff(w, A_REVERSE);
+                    }
                     wattroff(w, COLOR_PAIR(CP_SELECTED) | A_BOLD);
                 } else {
                     wattron(w, edit_idx >= 0 && !tag_edit_mode_
@@ -6468,17 +6450,14 @@ void UIManager::drawGotoBar() {
     int cols; { int _r; getmaxyx(win_cmdline_, _r, cols); (void)_r; }
     int input_x = (int)prompt.size();
     int input_w = cols - input_x - 1;
-    std::string display = goto_input_;
-    if ((int)display.size() > input_w)
-        display = display.substr(display.size() - (size_t)input_w);
+    const textin::View gv = textin::view(goto_input_, goto_cursor_, input_w);
 
     wattron(win_cmdline_, COLOR_PAIR(CP_SELECTED));
-    std::string field = display;
-    field.resize((size_t)input_w, ' ');
-    mvwaddnstr(win_cmdline_, 0, input_x, field.c_str(), input_w);
+    const std::wstring wfield = utf8_to_wide(gv.text);
+    mvwaddnwstr(win_cmdline_, 0, input_x, wfield.c_str(), (int)wfield.size());
     wattroff(win_cmdline_, COLOR_PAIR(CP_SELECTED));
 
-    int cursor_col = input_x + std::min((int)display.size(), input_w - 1);
+    const int cursor_col = std::min(input_x + gv.col, std::max(0, cols - 1));
     curs_set(1);
     wmove(win_cmdline_, 0, cursor_col);
     wnoutrefresh(win_cmdline_);
@@ -7116,6 +7095,48 @@ void UIManager::lastfmBeginAuth() {
     }
 }
 
+// Every key while a tag is being edited. Letters are text here, whatever they do
+// elsewhere: i, j, k and v could not be typed until 1.6.4 (found and first fixed by
+// Ron Moore, PR #95).
+void UIManager::handleTagEditInput(int ch) {
+    std::string& v = tag_edit_values_[tag_edit_field_];
+    auto toField = [&](int f) {
+        if (f < 0 || f > 4) return;
+        tag_edit_field_  = f;
+        tag_edit_cursor_ = (int)tag_edit_values_[f].size();
+    };
+    switch (ch) {
+        case 27:  // Esc - cancel
+            tag_edit_mode_ = false;
+            break;
+        case '\n': case KEY_ENTER: case '\r':  // Enter - save
+            if (!saveTagEdits()) {
+                // Write refused (file locked/read-only). Exit edit mode anyway -
+                // staying would trap the user (s = stop isn't reachable from
+                // inside edit mode). Warn persistently; the display title was NOT
+                // updated, so the UI still shows the unchanged disk.
+                warn_msg_ = "Tag save failed - file locked or read-only";
+                warn_msg_ticks_ = 0;
+            }
+            tag_edit_mode_ = false;
+            break;
+        case KEY_UP:    toField(tag_edit_field_ - 1); break;
+        case KEY_DOWN:  toField(tag_edit_field_ + 1); break;
+        case KEY_LEFT:  textin::left (v, tag_edit_cursor_); break;
+        case KEY_RIGHT: textin::right(v, tag_edit_cursor_); break;
+        case KEY_HOME:  tag_edit_cursor_ = 0; break;
+        case KEY_END:   tag_edit_cursor_ = (int)v.size(); break;
+        case KEY_DC:    textin::del(v, tag_edit_cursor_); break;
+        case KEY_BACKSPACE: case 127: case 8:
+            textin::backspace(v, tag_edit_cursor_);
+            break;
+        default:
+            textin::insert(v, tag_edit_cursor_, text_keys_.feed(ch));
+            break;
+    }
+    redraw_needed_.store(true);
+}
+
 void UIManager::handleInput(int ch) {
     // slice 6: overlay input is common. The RipConfirm modal (^Y) is live on Linux;
     // both MB modals are live on Linux now (^F is no longer gated).
@@ -7747,17 +7768,21 @@ void UIManager::handleInput(int ch) {
         return;   // modal
     }
 
-    // ? toggles help from anywhere
-    // Don't let pane-toggle hotkeys fire while editing tags
-    bool in_tag_edit = (right_pane_ == RightPane::TrackInfo && tag_edit_mode_);
+    // The tag editor takes every key while it is open. It has to come before the first
+    // shortcut below: i and v used to be tested ahead of it and never reached the text.
+    if (right_pane_ == RightPane::TrackInfo && tag_edit_mode_) {
+        handleTagEditInput(ch);
+        return;
+    }
 
-    if (ch == 'L' && !in_tag_edit) {
+    if (ch == 'L') {
         right_pane_ = (right_pane_ == RightPane::Lyrics)
                     ? RightPane::Playlist : RightPane::Lyrics;
         return;
     }
 
-    if (ch == '?' && !in_tag_edit) {
+    // ? toggles help from anywhere
+    if (ch == '?') {
         if (right_pane_ == RightPane::Help) {
             right_pane_ = RightPane::Playlist;
         } else {
@@ -7767,7 +7792,7 @@ void UIManager::handleInput(int ch) {
         return;
     }
 
-    if (ch == 'A' && !in_tag_edit) {
+    if (ch == 'A') {
         right_pane_ = (right_pane_ == RightPane::About)
                     ? RightPane::Playlist : RightPane::About;
         return;
@@ -8127,45 +8152,6 @@ void UIManager::handleInput(int ch) {
 
     // Track info - global keys only
     if (right_pane_ == RightPane::TrackInfo) {
-        // In edit mode - capture all keystrokes for text editing
-        if (tag_edit_mode_) {
-            switch (ch) {
-                case 27:  // Esc - cancel
-                    tag_edit_mode_ = false;
-                    break;
-                case '\n': case KEY_ENTER: case '\r':  // Enter - save
-                    if (!saveTagEdits()) {
-                        // Write refused (file locked/read-only). Exit edit mode anyway -
-                        // staying would trap the user (s = stop isn't reachable from
-                        // inside edit mode). Warn persistently; the display title was NOT
-                        // updated, so the UI still shows the unchanged disk.
-                        warn_msg_ = "Tag save failed - file locked or read-only";
-                        warn_msg_ticks_ = 0;
-                        redraw_needed_.store(true);
-                    }
-                    tag_edit_mode_ = false;
-                    break;
-                case KEY_UP: case 'k':
-                    if (tag_edit_field_ > 0) --tag_edit_field_;
-                    break;
-                case KEY_DOWN: case 'j':
-                    if (tag_edit_field_ < 4) ++tag_edit_field_;
-                    break;
-                case KEY_BACKSPACE: case 127: case 8: {
-                    auto& v = tag_edit_values_[tag_edit_field_];
-                    if (!v.empty()) v.pop_back();
-                    break;
-                }
-                default:
-                    if (ch >= 32 && ch < 127) {
-                        // Printable ASCII
-                        tag_edit_values_[tag_edit_field_] += (char)ch;
-                    }
-                    break;
-            }
-            redraw_needed_.store(true);
-            return;
-        }
         // Normal mode
         switch (ch) {
             case 17: audio_.stop(); running_ = false; return;
@@ -8269,7 +8255,9 @@ void UIManager::handleInput(int ch) {
                         } catch (...) {}
                     }
                 }
+                tag_edit_cursor_ = (int)tag_edit_values_[0].size();
                 tag_edit_mode_ = true;
+                text_keys_.reset();
                 return;
             }
             case 'n': case 'N':
@@ -9620,6 +9608,7 @@ void UIManager::openInputBar(InputMode mode, const std::string& initial) {
     tab_matches_.clear();
     tab_idx_    = -1;
     tab_prefix_ = "";
+    text_keys_.reset();
     curs_set(1);
     redraw_needed_.store(true);
 }
@@ -10029,18 +10018,19 @@ void UIManager::handleGotoInput(int ch) {
             break;
         case KEY_BACKSPACE: case 127: case 8:
             resetTab();
-            if (!goto_input_.empty()) {
-                goto_input_.pop_back();
-                goto_cursor_ = (int)goto_input_.size();
-            }
+            textin::backspace(goto_input_, goto_cursor_);
+            break;
+        case KEY_DC:
+            resetTab();
+            textin::del(goto_input_, goto_cursor_);
             break;
         case KEY_LEFT:
             resetTab();
-            if (goto_cursor_ > 0) --goto_cursor_;
+            textin::left(goto_input_, goto_cursor_);
             break;
         case KEY_RIGHT:
             resetTab();
-            if (goto_cursor_ < (int)goto_input_.size()) ++goto_cursor_;
+            textin::right(goto_input_, goto_cursor_);
             break;
         case KEY_HOME:
             resetTab();
@@ -10051,12 +10041,7 @@ void UIManager::handleGotoInput(int ch) {
             goto_cursor_ = (int)goto_input_.size();
             break;
         default:
-            // Printable ASCII
-            if (ch >= 32 && ch < 256) {
-                resetTab();
-                goto_input_.insert(goto_input_.begin() + goto_cursor_, (char)ch);
-                ++goto_cursor_;
-            }
+            if (textin::insert(goto_input_, goto_cursor_, text_keys_.feed(ch))) resetTab();
             break;
     }
     // LIVE SEARCH (slice 7). One hook at the ONE exit point, so it cannot miss a
@@ -11918,6 +11903,7 @@ void UIManager::showLibrarySearch() {
     // whether the album still fits. The pane does the actual column-correct clipping.
     int wrows = 0, wcols = 0;
     if (win_dir_) getmaxyx(win_dir_, wrows, wcols);
+    (void)wrows;
     const int cols = std::max(20, wcols - 4);     // borders plus the row prefix
     std::vector<std::string> ident;
     ident.reserve(rows.size());
@@ -13889,43 +13875,21 @@ void UIManager::drawMBSearch() {
     if (!config_.awesome_mode)
         mvwaddstr(w, 0, (BOX_W - (int)strlen(title)) / 2, title);
 
-    // Artist field
-    mvwaddstr(w, 2, 3, "Artist :");
-    {
-        int fw = BOX_W - 18;
-        int cur = mb_search_.artist_cursor;
-        int sc  = std::max(0, cur - fw + 1);
-        std::string view = mb_search_.artist_buf.size() > (size_t)sc
-                         ? mb_search_.artist_buf.substr((size_t)sc, (size_t)fw) : "";
-        mvwprintw(w, 2, 12, "[%-*s]", fw, view.c_str());
-        if (snap_field == 0) {
-            int cx = 13 + std::min(cur - sc, fw - 1);
-            char cc = (cur < (int)mb_search_.artist_buf.size())
-                    ? mb_search_.artist_buf[(size_t)cur] : ' ';
-            wattron(w, A_REVERSE);
-            mvwaddch(w, 2, cx, (unsigned char)cc);
-            wattroff(w, A_REVERSE);
-        }
-    }
-
-    // Album field
-    mvwaddstr(w, 4, 3, "Album  :");
-    {
-        int fw = BOX_W - 18;
-        int cur = mb_search_.album_cursor;
-        int sc  = std::max(0, cur - fw + 1);
-        std::string view = mb_search_.album_buf.size() > (size_t)sc
-                         ? mb_search_.album_buf.substr((size_t)sc, (size_t)fw) : "";
-        mvwprintw(w, 4, 12, "[%-*s]", fw, view.c_str());
-        if (snap_field == 1) {
-            int cx = 13 + std::min(cur - sc, fw - 1);
-            char cc = (cur < (int)mb_search_.album_buf.size())
-                    ? mb_search_.album_buf[(size_t)cur] : ' ';
-            wattron(w, A_REVERSE);
-            mvwaddch(w, 4, cx, (unsigned char)cc);
-            wattroff(w, A_REVERSE);
-        }
-    }
+    auto field = [&](int row, const char* label, const std::string& text, int cur, bool active) {
+        const int fw = BOX_W - 18;
+        if (fw <= 0) return;
+        const textin::View v = textin::view(text, cur, fw);
+        const std::wstring wl = utf8_to_wide("[" + v.text + "]");
+        mvwaddstr(w, row, 3, label);
+        mvwaddnwstr(w, row, 12, wl.c_str(), (int)wl.size());
+        if (!active) return;
+        const std::wstring wc = utf8_to_wide(v.under);
+        wattron(w, A_REVERSE);
+        mvwaddnwstr(w, row, 13 + v.col, wc.c_str(), (int)wc.size());
+        wattroff(w, A_REVERSE);
+    };
+    field(2, "Artist :", mb_search_.artist_buf, mb_search_.artist_cursor, snap_field == 0);
+    field(4, "Album  :", mb_search_.album_buf,  mb_search_.album_cursor,  snap_field == 1);
 
     // Divider
     mvwhline(w, 6, 1, ACS_HLINE, BOX_W - 2);
@@ -13996,17 +13960,6 @@ void UIManager::drawMBSearch() {
 
 void UIManager::handleMBSearchInput(int ch) {
     auto& s = mb_search_;
-
-    // Helper: insert char into a string at cursor position
-    auto insertChar = [](std::string& buf, int& cur, char c) {
-        if (buf.size() < 128) {
-            buf.insert((size_t)cur, 1, c);
-            ++cur;
-        }
-    };
-    auto deleteBack = [](std::string& buf, int& cur) {
-        if (cur > 0) { buf.erase((size_t)(cur - 1), 1); --cur; }
-    };
 
     if (ch == 27) {  // Escape - close modal
         if (s.searching) mb_lookup_.cancel();
@@ -14217,16 +14170,16 @@ void UIManager::handleMBSearchInput(int ch) {
     int&         cur = (s.field == 0) ? s.artist_cursor : s.album_cursor;
 
     switch (ch) {
-        case KEY_LEFT:  if (cur > 0) --cur; break;
-        case KEY_RIGHT: if (cur < (int)buf.size()) ++cur; break;
+        case KEY_LEFT:  textin::left (buf, cur); break;
+        case KEY_RIGHT: textin::right(buf, cur); break;
         case KEY_HOME:  cur = 0; break;
         case KEY_END:   cur = (int)buf.size(); break;
-        case KEY_BACKSPACE: case 127: case '\b': deleteBack(buf, cur); break;
+        case KEY_BACKSPACE: case 127: case '\b': textin::backspace(buf, cur); break;
         case KEY_DC:    // Delete key
-            if (cur < (int)buf.size()) buf.erase((size_t)cur, 1);
+            textin::del(buf, cur);
             break;
         default:
-            if (ch >= 32 && ch < 127) insertChar(buf, cur, (char)ch);
+            textin::insert(buf, cur, text_keys_.feed(ch), 128);
             break;
     }
     redraw_needed_.store(true);

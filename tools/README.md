@@ -9,6 +9,11 @@ These captured the "probe-first" discipline: prove a parsing/protocol assumption
 throwaway tool, *then* write the real module. Several read as annotated field notes on
 iHeart's undocumented API and ICY/HLS streaming behavior.
 
+## Maintenance scripts (`tools/`)
+
+| Script | What it does |
+|--------|--------------|
+| `gen_width_table.py` | Builds `include/UnicodeWidth.h`, the character widths, from the Unicode data files. |
 ## The tools (`tools/src/`)
 
 | Tool | What it does |

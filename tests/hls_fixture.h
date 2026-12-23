@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -124,6 +125,8 @@ struct FakeHls final : core::IHttp {
     uint64_t id3_seq    = 0;                   // segment that carries the ID3 prefix
     std::vector<uint8_t> seg_audio;            // canned ADTS payload (same every segment)
     std::vector<uint8_t> id3;
+    std::map<uint64_t, std::vector<uint8_t>> tags;  // seq -> raw bytes in front of that segment
+    std::string extinf;                        // text after "#EXTINF:2.0," on every line
 
     std::atomic<bool> block_segments { false };// segment GETs block until cancelled
     std::atomic<bool> fail_segments  { false };// segment GETs fail fast (reconnect path)
@@ -144,12 +147,12 @@ struct FakeHls final : core::IHttp {
         }
         if (req.url == VARIANT) {
             ++variant_gets;
-            uint64_t top;
-            { std::lock_guard<std::mutex> lk(mtx); top = window_top; }
+            uint64_t top; std::string info;
+            { std::lock_guard<std::mutex> lk(mtx); top = window_top; info = extinf; }
             std::string m = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:" +
                             std::to_string(top - 3) + "\n";
             for (uint64_t s = top - 3; s <= top; ++s)
-                m += "#EXTINF:2.0,\nhttp://fake.local/hls/seg" + std::to_string(s) + ".aac\n";
+                m += "#EXTINF:2.0," + info + "\nhttp://fake.local/hls/seg" + std::to_string(s) + ".aac\n";
             res.body = m;
             res.ok = true;
             return res;
@@ -186,6 +189,8 @@ struct FakeHls final : core::IHttp {
             std::string body;
             if (seq == id3_seq)
                 body.assign(id3.begin(), id3.end());
+            if (const auto t = tags.find(seq); t != tags.end())
+                body.append(t->second.begin(), t->second.end());
             body.append(seg_audio.begin(), seg_audio.end());
             res.body = std::move(body);
             res.ok = true;

@@ -497,6 +497,31 @@ target_link_libraries(hls_pipeline_test PRIVATE ${FDKAAC_LIB} ${HTTP_LIBS}
 add_test(NAME hls_pipeline_test COMMAND hls_pipeline_test)
 set_tests_properties(hls_pipeline_test PROPERTIES TIMEOUT 120)
 
+# hls_id3_label_test: several ID3 tags in front of a segment, through the same real
+# pipeline. Plain HLS shows the song they name; an iHeart label is left to its
+# state machine. The second half runs in real time, hence the longer limit.
+add_executable(hls_id3_label_test
+    hls_id3_label_test.cpp
+    ${CMAKE_SOURCE_DIR}/plugins/stream/StreamSource.cpp
+    ${CMAKE_SOURCE_DIR}/plugins/stream/IHeartRadio.cpp
+    ${CMAKE_SOURCE_DIR}/plugins/stream/IHeartIdentity.cpp
+    ${CMAKE_SOURCE_DIR}/plugins/stream/IHeartNowPlayingSM.cpp
+    ${CMAKE_SOURCE_DIR}/plugins/stream/IHeartDeepLog.cpp
+    ${CMAKE_SOURCE_DIR}/src/Log.cpp
+    ${HTTP_IMPL}
+)
+target_include_directories(hls_id3_label_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/plugins/stream ${FDKAAC_INCLUDE})
+target_link_libraries(hls_id3_label_test PRIVATE ${FDKAAC_LIB} ${HTTP_LIBS}
+    $<$<PLATFORM_ID:Linux>:dl> $<$<PLATFORM_ID:Linux>:m>)
+add_test(NAME hls_id3_label_test COMMAND hls_id3_label_test)
+set_tests_properties(hls_id3_label_test PROPERTIES TIMEOUT 180)
+
+# The rules behind it (which tag names the song, when a label may change).
+add_executable(id3_nowplaying_test id3_nowplaying_test.cpp)
+target_include_directories(id3_nowplaying_test PRIVATE ${CMAKE_SOURCE_DIR}/plugins/stream)
+add_test(NAME id3_nowplaying_test COMMAND id3_nowplaying_test)
+set_tests_properties(id3_nowplaying_test PROPERTIES TIMEOUT 60)
 # icy_pipeline_test (slice 3): a REAL localhost ICY server fixture through the
 # REAL StreamSource Continuous path - connect (raw WinINet / curl twin) ->
 # readAudio de-interleave -> FDK -> ring -> readFrames. Closes the slice-0
@@ -1142,6 +1167,19 @@ target_include_directories(art_candidates_test PRIVATE
     ${CMAKE_SOURCE_DIR}/lib)
 add_test(NAME art_candidates_test COMMAND art_candidates_test)
 set_tests_properties(art_candidates_test PROPERTIES TIMEOUT 60)
+
+# ── No test sees the user's own files ───────────────────────────────────────
+# Temp, config and state folders point into the build tree for every test above.
+# The tests that touch such files also redirect themselves (private_temp.h), so
+# starting one by hand is safe as well.
+set(_remoct_test_home "${CMAKE_BINARY_DIR}/test-home")
+file(MAKE_DIRECTORY "${_remoct_test_home}")
+get_property(_remoct_all_tests DIRECTORY . PROPERTY TESTS)
+foreach(_t IN LISTS _remoct_all_tests)
+    foreach(_v TMP TEMP TMPDIR APPDATA HOME XDG_STATE_HOME XDG_CONFIG_HOME)
+        set_property(TEST ${_t} APPEND PROPERTY ENVIRONMENT "${_v}=${_remoct_test_home}")
+    endforeach()
+endforeach()
 
 # ── The grouping target: `cmake --build build --target remoct_tests` ─────────
 # What install.sh --tests-only builds. Rather than list forty-odd names here -

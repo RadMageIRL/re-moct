@@ -48,8 +48,15 @@ Three independent channels, **only one is audio-aligned**:
 |---|---|---|---|
 | **Manifest EXTINF** (`song_spot`, `title`, ids) | per-segment class + title | primary on manifest-stations | **~live edge (ahead of audio)** |
 | **trackHistory / currentTrackMeta** (`currentTrackMeta` JSON API) | current track + album art | often **HTTP 204** (empty) on this station | ✅ **audio-aligned** ("rides the same timeline as audio") |
-| **In-band ID3** (in AAC segments) | - | ✅ useless here: `tag found (ver=2.4 size=63) but no TIT2/TPE1` | n/a |
+| **In-band ID3** (in AAC segments) | title + artist, also station promos | carries the song in a **second** tag, behind the 63-byte timestamp tag. Logged, not shown (see below) | ahead of audio (read when the segment is fetched) |
 
+- **Correction (1.6.4).** Earlier versions of this table called in-band ID3 useless and
+  quoted `tag found (ver=2.4 size=63) but no TIT2/TPE1`. That log line was RE-MOCT's own
+  defect: it read only the first tag of a segment, which holds the HLS timestamp. Four of
+  four stations checked on 2026-12-23 send a second tag with `TIT2` and `TPE1` directly
+  behind it. RE-MOCT now reads every leading tag. For iHeart it still does not show them:
+  the same tag was seen carrying a station promo as its title, and writing the label from
+  there bypasses the state machine that times it to the audio.
 - ✅ Album art is sourced from **currentTrackMeta (`ctm.imagePath`)**, gated on a
   title-match against the committed label. Because ctm is audio-aligned, **art is
   already correctly timed**; the *label* was the thing running ahead (see §6).

@@ -33,6 +33,7 @@
 #include <fdk-aac/aacdecoder_lib.h>
 #include "IHeartRadio.h"  // isolated iHeart now-playing service (HLS streams only)
 #include "IHeartIdentity.h"  // probe-only minted anonymous profileId (A/B handshake identity)
+#include "Id3NowPlaying.h"       // pure ID3 tag selection for plain HLS now-playing
 #include "IHeartNowPlayingSM.h"  // pure now-playing reconciliation state machine
 #include "core/IHttp.h"   // HLS manifest/segment one-shots go through the seam (slice 4)
 #include "core/ISource.h" // Phase 2 slice A: the internal Source interface
@@ -206,12 +207,15 @@ private:
     bool hlsFetchSegment(const std::string& url, std::vector<uint8_t>& out);
     bool hlsConnect();                        // HLS branch of connect(): resolve + prime near live edge
     uint32_t hlsRawRead(void* dst, uint32_t want);  // HLS branch of rawRead(): the segment pump
-    void hlsParseId3(const uint8_t* tag, size_t len);  // extract TIT2/TPE1 -> now_playing_
+    size_t hlsReadId3(const std::vector<uint8_t>& seg);  // leading ID3 tags -> now_playing_; returns the audio offset
+    id3np::LabelHold id3_hold_;               // producer thread; reset in open()
+    std::string      id3_logged_;             // last iHeart ID3 label written to the log
 
     // ── iHeart now-playing (HLS only) ────────────────────────────────────────
-    // iHeart doesn't embed song info in-band (their ID3 is only the HLS timestamp
-    // PRIV frame), so for iHeart streams we poll their JSON via the isolated
-    // IHeartRadio module on the producer thread's existing ~10s cadence.
+    // The label comes from their JSON, polled via the isolated IHeartRadio module on
+    // the producer thread's existing ~10s cadence, and from the manifest. iHeart does
+    // also send the song in-band, in a second ID3 tag behind the timestamp, but the
+    // same tag carries station promos, so hlsReadId3 only logs it for these streams.
     // Injected HTTP transport (Phase 4 slice c) - plugin::HostServiceHttp over the
     // host services in production; core::http() for in-tree callers. Backs the HLS
     // one-shots (hls_session_) and IHeartRadio's session. Non-owning; outlives us

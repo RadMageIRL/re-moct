@@ -5,6 +5,20 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.4] - Unreleased
+
+### Fixed
+
+- **Radio stations that send the song in a second tag now show it.** An HLS station
+  puts one or more ID3 tags in front of each piece of audio. The first is normally just
+  a timestamp, and RE-MOCT stopped there, so on those stations no title was shown,
+  scrobbled or used to name recorded tracks. All leading tags are read now. A complete
+  title and artist wins over a partial one, and a stray "LIVE" no longer replaces the
+  song that is playing: it takes a second one in a row to end a track.
+- **Titles from radio tags are always valid text.** Damaged or unusual encodings in a
+  station's tags could put broken characters into the title, and from there into
+  scrobbles and file names.
+
 ## [1.6.3] - 2026-10-17
 
 Two small fixes and a paperwork correction. Radio station search had quietly come to

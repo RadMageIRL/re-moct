@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   step, and keeps a copy of a file it cannot read instead of overwriting it.
 - **Now-playing works for stations saved by old versions of SniffIHeartRadio.** Those
   entries pointed at an address RE-MOCT cannot read.
+- **The volume is no longer cut off at the right edge.** The player bar counted one cell
+  too few, so the last character of the volume was missing, and on narrow windows the
+  whole number was. When there is no room for everything, BPM, channels, sample rate and
+  then bitrate make way, and the volume stays.
 
 ## [1.6.3] - 2026-10-17
 

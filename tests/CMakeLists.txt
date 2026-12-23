@@ -1176,6 +1176,11 @@ target_include_directories(art_candidates_test PRIVATE
 add_test(NAME art_candidates_test COMMAND art_candidates_test)
 set_tests_properties(art_candidates_test PROPERTIES TIMEOUT 60)
 
+# The progress row: pure layout, checked at every width.
+add_executable(progress_row_test progress_row_test.cpp)
+target_include_directories(progress_row_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME progress_row_test COMMAND progress_row_test)
+
 # ── No test sees the user's own files ───────────────────────────────────────
 # Temp, config and state folders point into the build tree for every test above.
 # The tests that touch such files also redirect themselves (private_temp.h), so

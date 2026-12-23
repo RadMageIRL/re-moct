@@ -12,6 +12,7 @@
 #include "PortUtil.h"   // port::exeDir - locate a bundled wingui font beside the exe
 #include "BrowserPins.h" // the one pinned-row order, shared by refreshDir and the sort
 #include "BrowserSections.h" // slice 17: the one virtual-section flag set
+#include "ProgressRow.h"
 #include "PaneScroll.h"  // the one cursor/scroll rule, shared by both list panes
 #ifdef _WIN32
 #include <shellapi.h>   // ShellExecuteA for Last.fm browser auth
@@ -6086,25 +6087,24 @@ void UIManager::drawProgress() {
         ts = formatTime((int)pos) + " / " + formatTime((int)dur);
     }
 
-    std::string meta;
+    std::vector<std::string> details;   // most important first: the row drops from the end
     if (audio_.cdMode()) {
-        meta = "1411 kbps  44.1 kHz  stereo  CD";
+        details = {"1411 kbps", "44.1 kHz", "stereo", "CD"};
         // Live BPM is detected from the playback stream just like file mode; show
-        // it here too (the CD meta string above is otherwise fixed Red Book values).
+        // it here too (the CD details above are otherwise fixed Red Book values).
         if (audio_.currentBpm() > 0)
-            meta += "  " + std::to_string(audio_.currentBpm()) + " bpm";
+            details.push_back(std::to_string(audio_.currentBpm()) + " bpm");
         else if (audio_.state() == PlaybackState::Playing)
-            meta += "  bpm:...";
+            details.push_back("bpm:...");
     } else {
     if (track.bitrate_kbps > 0 || audio_.bitrateKbps() > 0) {
         int br = audio_.bitrateKbps();
         if (br <= 0) br = track.bitrate_kbps;
-        meta += std::to_string(br) + " kbps";
+        details.push_back(std::to_string(br) + " kbps");
     }
     if (track.sample_rate  > 0) {
-        if (!meta.empty()) meta += "  ";
-        meta += std::to_string(track.sample_rate/1000)+"."+
-                std::to_string((track.sample_rate%1000)/100)+" kHz";
+        std::string rate = std::to_string(track.sample_rate/1000)+"."+
+                           std::to_string((track.sample_rate%1000)/100)+" kHz";
         // ── What actually reaches the DAC (docs/DESIGN-bit-perfect.md) ──────
         // The number above is the FILE's rate, read from its tags. It has never
         // said anything about the output, and on hardware whose endpoints do not
@@ -6121,32 +6121,27 @@ void UIManager::drawProgress() {
         // NARROW curses calls, which do not decode UTF-8 (the 1.6.1 fold work).
         const uint32_t out_rate = audio_.endpointMixRate();
         if (audio_.bitPerfectActive()) {
-            meta += " =";                            // verified exact, nothing between
+            rate += " =";                            // verified exact, nothing between
         } else if (audio_.bitPerfectRequested() && audio_.dspActive()) {
-            meta += " -> dsp";                       // scaling: no claim can hold
+            rate += " -> dsp";                       // scaling: no claim can hold
         } else if (out_rate > 0 && (int)out_rate != track.sample_rate) {
-            meta += " -> " + std::to_string(out_rate / 1000);   // "44.1 kHz -> 48"
+            rate += " -> " + std::to_string(out_rate / 1000);   // "44.1 kHz -> 48"
         }
+        details.push_back(rate);
     }
     if (track.channels > 0) {
-        if (!meta.empty()) meta += "  ";
-        meta += (track.channels==1?"mono":"stereo");
+        details.push_back(track.channels==1?"mono":"stereo");
     }
     if (audio_.currentBpm() > 0) {
-        if (!meta.empty()) meta += "  ";
-        meta += std::to_string(audio_.currentBpm()) + " bpm";
+        details.push_back(std::to_string(audio_.currentBpm()) + " bpm");
     } else if (audio_.state() == PlaybackState::Playing) {
-        if (!meta.empty()) meta += "  ";
-        meta += "bpm:...";
+        details.push_back("bpm:...");
     }
     }
-    {
-        int vp = (int)(audio_.volume() * 100.0f + 0.5f);
-        if (!meta.empty()) meta += "  ";
-        meta += "vol:" + std::to_string(vp) + "%";
-    }
-    int bw = cols - (int)ts.size() - (int)meta.size() - 6;
-    if (bw < 4) bw = 4;
+    const int vp = (int)(audio_.volume() * 100.0f + 0.5f);
+    const ProgressRow row = layoutProgressRow(cols, ts, std::move(details),
+                                              "vol:" + std::to_string(vp) + "%");
+    const int bw = row.bar;
     int filled = (dur > 0) ? (int)((pos/dur)*bw) : 0;
     filled = std::clamp(filled, 0, bw);
     // Stream status readouts - portable since slice 2 (the whole radio path
@@ -6258,7 +6253,9 @@ void UIManager::drawProgress() {
         return;
     }
     wattron(win_progress_, COLOR_PAIR(CP_PROGRESS));
-    if (config_.awesome_mode) {
+    if (bw <= 0) {
+        wmove(win_progress_, 0, 0);             // no room for a bar
+    } else if (config_.awesome_mode) {
         // Comet-style progress with a proportional gradient tail: a bright █ head at
         // the playhead, fading back through ▓▒░ over a span sized to how much has
         // PLAYED - so the gradient stretches across the whole track. The 2-cell head
@@ -6306,7 +6303,7 @@ void UIManager::drawProgress() {
     }
     wattroff(win_progress_, COLOR_PAIR(CP_PROGRESS));
     wattron(win_progress_, COLOR_PAIR(CP_TITLE));
-    waddstr(win_progress_, ("  "+ts+"   "+meta).c_str());
+    waddstr(win_progress_, row.text.c_str());
     wattroff(win_progress_, COLOR_PAIR(CP_TITLE));
 }
 

@@ -119,6 +119,7 @@ private:
     std::string zc_;                    // "zc4366"
     std::string resolved_url_;          // url that resolved_ currently reflects (station-switch guard)
     std::string meta_url_;              // trackHistory endpoint
+    bool        sidecar_pending_ = false;  // the cache was busy: write again on a later poll
     std::string station_name_;          // iHeart 'name' (e.g. "92.5 The Breeze")
     long        accepted_max_start_ = 0; // monotonic guard: highest trackHistory startTime accepted; reset on station switch
 

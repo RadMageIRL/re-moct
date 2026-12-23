@@ -5,6 +5,84 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.4] - 2026-12-23
+
+A maintenance release. Titles from more radio stations, a tag editor that takes any
+letter in any script, a volume that is never cut off, better MP3 seeking, and a help
+pane that lists every key.
+
+### Fixed
+
+- **Radio stations that send the song in a second tag now show it.** An HLS station
+  puts one or more ID3 tags in front of each piece of audio. The first is normally just
+  a timestamp, and RE-MOCT stopped there, so on those stations no title was shown,
+  scrobbled or used to name recorded tracks. All leading tags are read now. A complete
+  title and artist wins over a partial one, and a stray "LIVE" no longer replaces the
+  song that is playing: it takes a second one in a row to end a track.
+- **Titles from radio tags are always valid text.** Damaged or unusual encodings in a
+  station's tags could put broken characters into the title, and from there into
+  scrobbles and file names.
+- **The saved list of iHeart stations can no longer be damaged by two programs using it
+  at once.** RE-MOCT rewrote the file in place, so a second RE-MOCT or SniffIHeartRadio
+  could lose entries, or read half a file and start a new one without the names you had
+  typed. RE-MOCT now takes the same lock SniffIHeartRadio does, replaces the file in one
+  step, and keeps a copy of a file it cannot read instead of overwriting it.
+- **Now-playing works for stations saved by old versions of SniffIHeartRadio.** Those
+  entries pointed at an address RE-MOCT cannot read.
+- **The volume is no longer cut off at the right edge.** The player bar counted one cell
+  too few, so the last character of the volume was missing, and on narrow windows the
+  whole number was. When there is no room for everything, BPM, channels, sample rate and
+  then bitrate make way, and the volume stays.
+- **The tag editor accepts every letter.** Typing `i`, `v`, `j` or `k` in a tag did not
+  type it: the first two opened another pane and threw the edit away, the others changed
+  the field. Keys now belong to the editor while it is open. Found and first fixed by
+  Ron Moore (quizno50) in #95.
+- **You can type Japanese, Cyrillic, accented and other text.** The tag editor and the
+  go-to and release search boxes took only plain ASCII, or stored broken characters, and
+  Backspace removed one byte instead of one character, which could save a damaged tag.
+  Left, Right, Home, End and Del now work in the tag editor too.
+- **Saving tags changes only the fields you changed.**
+- **Combining marks no longer push the line out of place.** Kana and other letters written
+  with separate marks were counted as wider than they are drawn, and titles could be cut
+  between a letter and its mark. Character widths now follow Unicode 15.1.
+- **Seeking in MP3s lands where it should.** In some files a seek was off by a fraction
+  of a second, some stopped just short of the end, and a file with two tags at the front
+  could decode wrongly. Fixed in miniaudio 0.11.26.
+- **Builds find TagLib outside the standard library path.** Thanks to Ron Moore, #95.
+- **The Windows build links with current MSYS2 packages.** LAME 4 and TagLib 2.3 need two
+  more libraries named when they are linked statically.
+
+### Changed
+
+- **The `?` help lists every key.** `Ctrl+Q`, shuffle, chapters, podcast, CD, rip and
+  equalizer keys were missing and several were under the wrong heading. Keys are now
+  grouped by what you are doing, and long lines wrap instead of being cut off.
+- **New application icon**, the pixel-art disc from re-moct.app, drawn sharp at every
+  size Windows uses. The radio artwork logo is unchanged. On Linux, installing now adds
+  a menu entry with the same icon.
+- **miniaudio updated from 0.11.25 to 0.11.26.** On Linux with PulseAudio, sound is now
+  handed over in the player's own format and converted by the sound server.
+
+### Added
+
+- **A ready-made Linux download**, for x86_64, built and tested on Debian 13 (Trixie).
+  `INSTALL.txt` inside lists the packages it needs.
+
+### Known issues
+
+None of these is new in 1.6.4.
+
+- **Windows: disconnecting the only active sound output while something plays may end
+  the program.** This is a problem in miniaudio
+  ([#1194](https://github.com/mackron/miniaudio/issues/1194)), fixed there but not yet
+  in a release.
+- **Windows: closing the window with its X does not save your settings.** `Ctrl+Q` does.
+- Windows: with `wingui_font` set to MS Gothic, a wide character right after a narrow one
+  can be cut off, and accents stored as separate characters are drawn beside their letter.
+- Seeking in a malformed FLAC file can make miniaudio compute an invalid position
+  ([#1193](https://github.com/mackron/miniaudio/issues/1193)). The report describes no
+  crash. What it means for RE-MOCT has not been assessed.
+
 ## [1.6.3] - 2026-10-17
 
 Two small fixes and a paperwork correction. Radio station search had quietly come to

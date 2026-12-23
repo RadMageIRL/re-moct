@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=RE-MOCT
+GenericName=Music Player
+Comment=Terminal music player, CD ripper and internet radio
+Exec=remoct
+Icon=remoct
+Terminal=true
+Categories=AudioVideo;Audio;Player;ConsoleOnly;
+Keywords=music;player;radio;podcast;cd;rip;

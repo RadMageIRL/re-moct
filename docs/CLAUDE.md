@@ -30,7 +30,7 @@ is the whole point; keep Classic minimal and faithful, put flair in Awesome.
   Debian. `REMOCT_PDCURSES` is `WIN32`-gated, so `ncursesw` in the banner is
   correct there. No `/dev/sr*`, so no CD work on Linux.
 - `ctest` needs `export PATH="/c/msys64/ucrt64/bin:$PATH"` **in the same shell**,
-  or ~22 tests fail with `0xc0000139`. Gates: Windows **57/57**, Linux **58/58**.
+  or ~22 tests fail with `0xc0000139`. Gates: Windows **66/66**, Linux **67/67**.
 - Audio/encode: miniaudio (`ma_device_*`), FDK-AAC, libFLAC, LAME, libebur128, TagLib.
 - Net: all HTTP via the `core::IHttp` seam (`include/core/IHttp.h`; WinINet impl
   `src/platform/win/HttpWinInet.cpp`) - except StreamSource's live read loop (raw

@@ -16,7 +16,7 @@
 > the per-mode branches encode real semantics. Plugin-layer dispatch is Phase
 > 4's own design, at the host↔plugin registry boundary - not a retrofit here.
 
-## Plugin / Source interface (the endgame, designed but not yet built as a PLUGIN boundary)
+## Plugin / Source interface (built in Phase 4: streaming is the first plugin)
 The plugin contract is a **PCM-centric, transport-agnostic Source**:
 `open / readFrames(float*) / seek? / metadata / capabilities / close`. *How* a
 plugin produces frames - decode in-process, or manage an out-of-process sidecar and
@@ -145,8 +145,9 @@ compiles on Linux, nothing leaked. Nothing platform-specific belongs in an inter
   `ubuntu-latest`, on every push. This is the highest-leverage move - Dos develops on
   Windows, so the Linux job is what catches a Windows-ism leaking into `core/` the
   moment it appears. Wire the Phase 0 harness into CI.
-- **Releases:** tag `vX.Y.Z` → CI builds both → upload `remoct-vX-win.zip` and
-  `remoct-vX-linux.tar.gz` (AppImage later) to one Release. One version, two artifacts.
+- **Releases:** tag `X.Y.Z`, build both packages locally (BUILD.md), and attach
+  `re-moct-vX.Y.Z-win-x64.zip` and `re-moct-vX.Y.Z-linux-x86_64-debian13.tar.gz` with
+  their SHA-256 to one release. CI checks that both platforms build.
 - **Dependencies:** MSYS2/UCRT64 packages on Windows, distro packages on Linux, both
   documented in the README. Reach for vcpkg/Conan only if reproducibility bites.
 - **Plugins on GitHub:** keep them in the monorepo (`plugins/iheart/`) while the ABI

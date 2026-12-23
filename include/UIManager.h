@@ -1,4 +1,5 @@
 #pragma once
+#include "TextInput.h"
 #include "CursesSeam.h"
 #include <algorithm>
 #include <string>
@@ -241,6 +242,7 @@ private:
     void drawGotoBar();   // inline path input at cmdline row
 
     void handleInput(int ch);
+    void handleTagEditInput(int ch);
     void handleGotoInput(int ch);   // input handler when goto bar is active
     void toggleFocus();
     void navigateDown();
@@ -417,8 +419,10 @@ private:
     // Tag edit state (info pane)
     bool        tag_edit_mode_   = false;
     int         tag_edit_field_  = 0;
+    int         tag_edit_cursor_ = 0;       // byte offset into the field
     std::string tag_edit_values_[5];
     std::string tag_edit_path_;
+    textin::Decoder text_keys_;             // getch() values -> typed characters
 
     // Whether a playlist row's tags can be edited, and why not if not. One source of
     // truth shared by the 'e' entry guard and saveTagEdits's reasoning about locking.

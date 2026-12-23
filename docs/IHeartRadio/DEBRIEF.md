@@ -25,7 +25,7 @@ A field report on how RE-MOCT identifies, plays, and labels iHeartRadio stations
 
 iHeart HLS streams are notoriously hard to label. Playing the raw `…/zc####/hls.m3u8` URL gives you clean audio but the obvious now-playing sources fight you:
 
-- The in-band ID3 in iHeart segments carries only an HLS timestamp `PRIV` frame - **no song title**.
+- The first in-band ID3 tag of an iHeart segment carries only an HLS timestamp `PRIV` frame - **no song title**. (Corrected: a **second** tag right behind it does carry the title and artist, but also station promos. RE-MOCT read only the first tag until 1.6.4, which is why this line used to say there was no title at all.)
 - iHeart's ICY metadata is nonstandard and breaks conventional parsers.
 - The `trackHistory` JSON endpoint **freezes for minutes** on some stations (Z100 went dark for 32+ minutes in one capture) and serves an out-of-order "Pnp" feed.
 - The web/app players look perfect, but only because they read iHeart's own synced metadata glued to a stream you're not playing.

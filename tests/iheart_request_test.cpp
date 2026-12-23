@@ -11,11 +11,14 @@
 // and that the parse paths still produce the right now-playing from canned bodies.
 #include "core/IHttp.h"
 #include "IHeartRadio.h"
+#include "StationCache.h"
 #include "json.hpp"
+#include "private_temp.h"
 
 #include <cstdio>
 #include <ctime>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -23,22 +26,13 @@ static int g_fail = 0;
 #define CHECK(c) do{ if(!(c)){ ++g_fail; \
     std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #c);} }while(0)
 
-// Test station: an id no real station uses, so a stale sidecar can't alias it.
+// Test station: an id no real station uses.
 static const char* kZc  = "zc999999991";
 static const long long kId = 999999991;
 
-// The sidecar is a real cache file in %TEMP% shared with the app. Scrub ONLY our
-// test key so resolve() takes the self-resolve path deterministically - never
-// delete the file (it can hold user-named stations).
-static void scrubSidecarKey() {
-    const std::string path = IHeartRadio::sidecarPath();
-    nlohmann::json root;
-    { std::ifstream in(path); if (!in) return;
-      try { in >> root; } catch (...) { return; } }
-    if (!root.is_object() || !root.contains(kZc)) return;
-    root.erase(kZc);
-    std::ofstream out(path, std::ios::trunc);
-    if (out) out << root.dump(2) << "\n";
+static std::string slurp(const std::string& p) {
+    std::ifstream f(p, std::ios::binary);
+    return { std::istreambuf_iterator<char>(f), {} };
 }
 
 struct FakeHttp : core::IHttp {
@@ -85,7 +79,9 @@ static void checkRequestShape(const core::HttpRequest& r) {
 }
 
 int main() {
-    scrubSidecarKey();
+    PrivateTemp tmp;                                // never the user's real cache
+    CHECK(tmp.holds(IHeartRadio::sidecarPath()));
+    if (g_fail) return 1;                           // do not go on against the real one
 
     FakeHttp fake;
     core::setHttp(&fake);
@@ -128,8 +124,52 @@ int main() {
     // ── the request shape holds for every call through the session ──
     for (const auto& r : fake.reqs) checkRequestShape(r);
 
+    // ── the station cache ──
+    const std::string cache = IHeartRadio::sidecarPath();
+    const std::string history = "https://api.iheart.com/api/v3/live-meta/stream/999999991/trackHistory";
+    using nlohmann::json;
+    {   // written by the resolve above, in the shape SniffIHeartRadio reads
+        const json e = json::parse(slurp(cache))[kZc];
+        CHECK(e["station_id"] == kId && e["meta_url"] == history);
+        CHECK(e["station_name"] == "Test FM" && e["name_source"] == "iheart");
+        CHECK(e["resolved_at"].get<std::string>().size() == 19);
+    }
+    auto resolveWith = [&](const json& entry, std::string* name) {   // -> requests it took
+        json root = { { "zc7", { { "station_name", "Another" } } } };
+        root[kZc] = entry;
+        std::ofstream(cache, std::ios::trunc) << root.dump();
+        fake.reqs.clear();
+        IHeartRadio r(core::http());
+        CHECK(r.resolve(url));
+        const size_t n = fake.reqs.size();
+        r.pollNowPlaying();
+        CHECK(!fake.reqs.empty() && fake.reqs.back().url == history);
+        *name = r.stationName();
+        return n;
+    };
+    std::string name;
+    // an entry from an old SniffIHeartRadio points at an endpoint we cannot read
+    CHECK(resolveWith({ { "station_id", kId }, { "station_name", "Old" },
+                        { "meta_url", "https://us.api.iheart.com/api/v3/live-meta/stream/999999991/currentTrackMeta" } }, &name) == 0);
+    CHECK(name == "Old");
+    CHECK(resolveWith({ { "station_id", kId }, { "station_name", "No url" } }, &name) == 0);
+    // fields of the wrong type: resolved again, no exception, the user's name kept
+    CHECK(resolveWith({ { "station_id", "999999991" }, { "station_name", "My name" }, { "name_source", "user" }, { "note", 1 } }, &name) == 1);
+    {   const json r = json::parse(slurp(cache));
+        CHECK(r[kZc]["station_id"] == kId && r[kZc]["station_name"] == "My name" && r[kZc]["name_source"] == "user");
+        CHECK(r[kZc]["note"] == 1 && r["zc7"]["station_name"] == "Another"); }
+    CHECK(resolveWith({ { "station_id", 0 }, { "station_name", 5 }, { "name_source", 6 } }, &name) == 1);
+    CHECK(json::parse(slurp(cache))[kZc]["station_name"] == "Test FM");
+    {   // cache busy while resolving: playback goes on, and a later poll writes it
+        std::remove(cache.c_str());
+        IHeartRadio r(core::http());
+        { station_cache::Lock other(cache); CHECK(other.held()); CHECK(r.resolve(url)); }
+        CHECK(slurp(cache).empty());
+        CHECK(r.resolve(url));
+        CHECK(json::parse(slurp(cache)).contains(kZc));
+    }
+
     core::setHttp(nullptr);
-    scrubSidecarKey();   // leave no test residue in the shared cache
 
     if (!g_fail) std::printf("ALL PASS\n");
     return g_fail ? 1 : 0;

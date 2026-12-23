@@ -5,6 +5,7 @@
 #include <cctype>    // deinvertArtist's tolower
 #include <cstdint>
 #include <ctime>
+#include "UnicodeWidth.h"
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -370,38 +371,15 @@ inline std::wstring utf8_to_wide(const std::string& s) {
 }
 #endif
 
-// Display columns for one codepoint (Kuhn-style East-Asian width).
+// Display columns for one codepoint. The table must agree with whatever draws the
+// text: when it does not, every column after the character is off by one. Windows
+// is PDCursesMod's PDC_wcwidth, Linux the terminal's wcwidth (width_table_test
+// compares against both). Below U+0300 there are no marks and nothing is wide.
 inline int cpWidth(uint32_t cp) {
-    if (cp == 0) return 0;
-    if (cp < 32 || (cp >= 0x7F && cp < 0xA0)) return 0;          // C0/C1 controls
-    if ((cp >= 0x0300 && cp <= 0x036F) ||                        // combining diacriticals
-        (cp >= 0x0483 && cp <= 0x0489) ||
-        (cp >= 0x0591 && cp <= 0x05BD) ||
-        (cp >= 0x0610 && cp <= 0x061A) ||
-        (cp >= 0x064B && cp <= 0x065F) ||
-        (cp == 0x0670) ||
-        (cp >= 0x06D6 && cp <= 0x06DC) ||
-        (cp >= 0x200B && cp <= 0x200F) ||                        // zero-width space..RLM
-        (cp >= 0x202A && cp <= 0x202E) ||                        // bidi embeddings
-        (cp >= 0x2060 && cp <= 0x2064) ||
-        (cp == 0xFEFF))                                          // BOM / ZWNBSP
-        return 0;
-    if ((cp >= 0x1100 && cp <= 0x115F) ||                        // Hangul Jamo
-        (cp >= 0x2E80 && cp <= 0x303E) ||                        // CJK radicals..symbols
-        (cp >= 0x3041 && cp <= 0x33FF) ||                        // Kana..CJK compat
-        (cp >= 0x3400 && cp <= 0x4DBF) ||                        // CJK Ext-A
-        (cp >= 0x4E00 && cp <= 0x9FFF) ||                        // CJK Unified
-        (cp >= 0xA000 && cp <= 0xA4CF) ||                        // Yi
-        (cp >= 0xAC00 && cp <= 0xD7A3) ||                        // Hangul syllables
-        (cp >= 0xF900 && cp <= 0xFAFF) ||                        // CJK compat ideographs
-        (cp >= 0xFE10 && cp <= 0xFE19) ||                        // vertical forms
-        (cp >= 0xFE30 && cp <= 0xFE6F) ||                        // CJK compat / small forms
-        (cp >= 0xFF00 && cp <= 0xFF60) ||                        // fullwidth forms
-        (cp >= 0xFFE0 && cp <= 0xFFE6) ||                        // fullwidth signs
-        (cp >= 0x1F000 && cp <= 0x1F02F) ||                      // mahjong / domino
-        (cp >= 0x1F300 && cp <= 0x1FAFF) ||                      // emoji & pictographs
-        (cp >= 0x20000 && cp <= 0x3FFFD))                        // CJK Ext-B+
-        return 2;
+    if (cp < 32 || (cp >= 0x7F && cp < 0xA0)) return 0;          // NUL and C0/C1 controls
+    if (cp < 0x300) return 1;
+    if (inWidthRanges(kZeroWidth, cp))   return 0;
+    if (inWidthRanges(kDoubleWidth, cp)) return 2;
     return 1;                                                    // includes Nerd Font PUA (1 cell)
 }
 
@@ -477,10 +455,13 @@ inline std::string scrollToWidth(const std::string& s, int cols, int off) {
                                               cps.push_back({a, i - a}); cw.push_back(w); } }
     const int ncp = (int)cps.size();
     if (ncp == 0) return std::string((size_t)cols, ' ');
-    const int start = ((off % ncp) + ncp) % ncp;
+    int start = ((off % ncp) + ncp) % ncp;
+    // A combining mark belongs to the character before it. Starting on one would put
+    // the accent on whatever is drawn to the left of this field.
+    while (cw[(size_t)start] == 0 && start + 1 < ncp) ++start;
     std::string out; int w = 0, idx = start, stepped = 0;
-    while (w < cols && stepped < ncp) {
-        if (w + cw[(size_t)idx] > cols) { out += ' '; ++w; }     // wide glyph on right edge
+    while ((w < cols || cw[(size_t)idx] == 0) && stepped < ncp) {
+        if (w + cw[(size_t)idx] > cols) { out += ' '; ++w; break; }   // wide glyph on right edge
         else { out.append(ring, cps[(size_t)idx].first, cps[(size_t)idx].second); w += cw[(size_t)idx]; }
         idx = (idx + 1) % ncp; ++stepped;
     }

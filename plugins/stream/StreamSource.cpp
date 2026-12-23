@@ -82,6 +82,8 @@ bool StreamSource::open(const std::string& url) {
     ring_write_.store(0);
     ring_read_.store(0);
     { std::lock_guard<std::mutex> lk(now_playing_mtx_); now_playing_.clear(); np_pub_q_.clear(); np_published_.clear(); }
+    id3_hold_.reset();             // producer-thread state; the producer is joined here
+    id3_logged_.clear();
 
     // Codec choice by URL (content-type sniffing is a later refinement).
     std::string lower = url;
@@ -1269,91 +1271,44 @@ void StreamSource::serviceStaging() {
 // target-duration cadence. Recovers a stale token internally by re-resolving the
 // master; returns 0 only on stop or genuine death (the producer's reconnect path
 // is the backstop). Runs on the producer thread only.
-// Decode an ID3v2 text frame body (leading encoding byte + text) to UTF-8.
-// Handles ISO-8859-1, UTF-8, and UTF-16 (with/without BOM). Best-effort; the
-// result is sanitized to ASCII by the caller per the display invariant.
-static std::string decodeId3Text(const uint8_t* d, size_t n) {
-    if (n == 0) return {};
-    uint8_t enc = d[0];
-    const uint8_t* s = d + 1;
-    size_t m = (n > 0) ? n - 1 : 0;
-    std::string out;
-    auto put_cp = [&out](uint32_t u) {
-        if (u < 0x80) out += (char)u;
-        else if (u < 0x800) { out += (char)(0xC0|(u>>6)); out += (char)(0x80|(u&0x3F)); }
-        else { out += (char)(0xE0|(u>>12)); out += (char)(0x80|((u>>6)&0x3F)); out += (char)(0x80|(u&0x3F)); }
-    };
-    switch (enc) {
-        case 0:   // ISO-8859-1 -> UTF-8
-            for (size_t i=0;i<m;i++){ uint8_t c=s[i]; if(c==0) break; put_cp(c); }
-            break;
-        case 3:   // UTF-8 (copy through, stop at NUL)
-            for (size_t i=0;i<m;i++){ if(s[i]==0) break; out += (char)s[i]; }
-            break;
-        case 1: case 2: {   // UTF-16 (BOM or BE) -> UTF-8
-            size_t i = 0; bool le = false;
-            if (m >= 2 && ((s[0]==0xFF&&s[1]==0xFE)||(s[0]==0xFE&&s[1]==0xFF))) { le=(s[0]==0xFF); i=2; }
-            for (; i+1 < m; i+=2){
-                uint16_t u = le ? (uint16_t)(s[i] | (s[i+1]<<8)) : (uint16_t)((s[i]<<8) | s[i+1]);
-                if (u==0) break;
-                put_cp(u);
-            }
-            break;
+// Read the ID3 tags in front of a segment and return the offset behind the last
+// complete one, which is where the decoder starts. Tag selection and the rules for
+// replacing the label are in Id3NowPlaying.h.
+//
+// iHeart streams only LOG what they carry. Their label comes from
+// IHeartNowPlayingSM, which weighs the manifest, trackHistory and currentTrackMeta
+// and holds a label back until its audio is heard. Writing now_playing_ here as well
+// would do two kinds of harm: the SM's next commit finds the text already equal and
+// never queues it, so the screen stays on LIVE (measured), and the station promos
+// that iHeart also sends in these tags would be scrobbled as songs.
+size_t StreamSource::hlsReadId3(const std::vector<uint8_t>& seg) {
+    size_t at = 0;
+    std::vector<id3np::Fields> found;
+    int tags = 0;
+    while (tags < id3np::kMaxTags) {
+        const size_t left = seg.size() - at;
+        const size_t len  = id3np::tagLength(seg.data() + at, left);
+        if (len == 0) break;
+        ++tags;
+        found.push_back(id3np::parseTag(seg.data() + at, left));
+        if (len >= left) break;               // claims more than there is: leave it to the decoder
+        at += len;
+    }
+    const id3np::Pick pick = id3np::choose(found);
+    if (is_iheart_) {
+        const std::string label = pick.label();
+        if (!label.empty() && label != id3_logged_) {
+            slog("hls-id3 (iheart, not shown): %s", label.c_str());
+            id3_logged_ = label;
         }
-        default:
-            for (size_t i=0;i<m;i++){ if(s[i]==0) break; out += (char)s[i]; }
-            break;
+        return at;
     }
-    return out;
-}
-
-// Parse a leading ID3v2 tag for TIT2 (title) + TPE1 (artist) and publish them to
-// the shared now-playing slot (same slot the ICY path fills), so HLS song info
-// flows to the display and scrobbler with no extra plumbing. Defensive: malformed
-// frames bail without disturbing the read path. Logs to [stream] for diagnosis.
-void StreamSource::hlsParseId3(const uint8_t* tag, size_t len) {
-    if (len < 10 || tag[0]!='I' || tag[1]!='D' || tag[2]!='3') return;
-    int     ver   = tag[3];                 // major version: 3 (v2.3) or 4 (v2.4)
-    uint8_t flags = tag[5];
-    uint32_t tagsize = ((uint32_t)(tag[6]&0x7f)<<21) | ((uint32_t)(tag[7]&0x7f)<<14) |
-                       ((uint32_t)(tag[8]&0x7f)<< 7) | ((uint32_t)(tag[9]&0x7f));
-    if (flags & 0x80)                       // unsynchronisation - rare for timed-ID3
-        slog("hls-id3: unsync flag set (parse may be partial)");
-    size_t pos = 10;
-    size_t end = len < (size_t)10 + tagsize ? len : (size_t)10 + tagsize;
-    if (flags & 0x40) {                     // extended header present - skip it
-        if (pos + 4 > end) return;
-        uint32_t extlen = (ver >= 4)
-            ? (((uint32_t)(tag[pos]&0x7f)<<21)|((uint32_t)(tag[pos+1]&0x7f)<<14)|((uint32_t)(tag[pos+2]&0x7f)<<7)|((uint32_t)(tag[pos+3]&0x7f)))
-            : (((uint32_t)tag[pos]<<24)|((uint32_t)tag[pos+1]<<16)|((uint32_t)tag[pos+2]<<8)|((uint32_t)tag[pos+3]));
-        pos += (ver >= 4) ? extlen : (4 + extlen);   // v2.4 extlen counts itself; v2.3 doesn't
+    if (id3_hold_.offer(pick)) {
+        // Raw, matching parseIcyMetadata and the iHeart commit - see the note there.
+        { std::lock_guard<std::mutex> lk(now_playing_mtx_); now_playing_ = id3_hold_.label(); }
+        slog("hls-id3: %s (%d tags)", id3_hold_.label().c_str(), tags);
     }
-    std::string title, artist;
-    while (pos + 10 <= end) {
-        char id[5] = { (char)tag[pos], (char)tag[pos+1], (char)tag[pos+2], (char)tag[pos+3], 0 };
-        if (id[0] == 0) break;              // hit padding
-        uint32_t fsz = (ver >= 4)
-            ? (((uint32_t)(tag[pos+4]&0x7f)<<21)|((uint32_t)(tag[pos+5]&0x7f)<<14)|((uint32_t)(tag[pos+6]&0x7f)<<7)|((uint32_t)(tag[pos+7]&0x7f)))
-            : (((uint32_t)tag[pos+4]<<24)|((uint32_t)tag[pos+5]<<16)|((uint32_t)tag[pos+6]<<8)|((uint32_t)tag[pos+7]));
-        size_t fdata = pos + 10;
-        if (fsz == 0 || fdata + fsz > end) break;     // padding or malformed -> stop
-        if (!std::strcmp(id,"TIT2"))      title  = decodeId3Text(tag + fdata, fsz);
-        else if (!std::strcmp(id,"TPE1")) artist = decodeId3Text(tag + fdata, fsz);
-        pos = fdata + fsz;
-    }
-    if (title.empty() && artist.empty()) {
-        slog("hls-id3: tag found (ver=2.%d size=%u) but no TIT2/TPE1", ver, tagsize);
-        return;
-    }
-    // Raw, matching parseIcyMetadata and the iHeart commit - see the note there.
-    std::string combined = artist.empty() ? title
-                         : (title.empty() ? artist : artist + " - " + title);
-    {
-        std::lock_guard<std::mutex> lk(now_playing_mtx_);
-        if (combined == now_playing_) return;         // unchanged
-        now_playing_ = combined;
-    }
-    slog("hls-id3: %s", combined.c_str());
+    return at;
 }
 
 uint32_t StreamSource::hlsRawRead(void* dst, uint32_t want) {
@@ -1387,20 +1342,9 @@ uint32_t StreamSource::hlsRawRead(void* dst, uint32_t want) {
     hls_.seg.clear(); hls_.seg_pos = 0;
     if (!hlsFetchSegment(next, hls_.seg)) return 0;   // producer reconnect is the backstop
 
-    // 4. Leading ID3v2 tag: parse it for timed now-playing metadata (TIT2/TPE1),
-    //    then skip past it so the byte stream the decoder sees starts on an ADTS
-    //    frame. iHeart .aac is usually bare ADTS, but HLS carries song info as a
-    //    timed-ID3 tag in front of segments when the track changes.
-    if (hls_.seg.size() >= 10 && hls_.seg[0]=='I' && hls_.seg[1]=='D' && hls_.seg[2]=='3') {
-        uint32_t sz = ((uint32_t)(hls_.seg[6] & 0x7f) << 21) |
-                      ((uint32_t)(hls_.seg[7] & 0x7f) << 14) |
-                      ((uint32_t)(hls_.seg[8] & 0x7f) <<  7) |
-                      ((uint32_t)(hls_.seg[9] & 0x7f));
-        size_t skip = 10 + (size_t)sz;
-        size_t avail = (skip <= hls_.seg.size()) ? skip : hls_.seg.size();
-        hlsParseId3(hls_.seg.data(), avail);     // extract now-playing before skipping
-        if (skip < hls_.seg.size()) hls_.seg_pos = skip;
-    }
+    // 4. Leading ID3v2 tags: read them for now-playing text, then start the byte
+    //    stream behind them, so that the decoder sees an ADTS frame first.
+    hls_.seg_pos = hlsReadId3(hls_.seg);
 
     // 5. Recurse once to serve the freshly fetched segment.
     return hlsRawRead(dst, want);

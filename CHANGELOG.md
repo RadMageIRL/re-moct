@@ -51,6 +51,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The `?` help lists every key.** `Ctrl+Q`, shuffle, chapters, podcast, CD, rip and
   equalizer keys were missing and several were under the wrong heading. Keys are now
   grouped by what you are doing, and long lines wrap instead of being cut off.
+- **New application icon**, the pixel-art disc from re-moct.app, drawn sharp at every
+  size Windows uses. The radio artwork logo is unchanged. On Linux, installing now adds
+  a menu entry with the same icon.
 - **miniaudio updated from 0.11.25 to 0.11.26.** On Linux with PulseAudio, sound is now
   handed over in the player's own format and converted by the sound server.
 

@@ -151,6 +151,13 @@ the Linux build - renders with the terminal emulator's font. See the README sect
    PulseAudio/PipewWire (or ALSA) server is needed for audio; a notification daemon for
    toasts.
 
+### The application icon
+
+`icon/remoct.svg` is the artwork. `python tools/make_icons.py` builds
+`icon/remoct.ico` and `icon/hicolor/` from it; the results are checked in, so an ordinary
+build needs neither Python nor any image tool. On Linux, `cmake --install` puts the icons
+and a menu entry under the prefix.
+
 ---
 
 ## Tests

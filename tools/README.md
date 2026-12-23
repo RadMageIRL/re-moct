@@ -13,6 +13,7 @@ iHeart's undocumented API and ICY/HLS streaming behavior.
 
 | Script | What it does |
 |--------|--------------|
+| `make_icons.py` | Builds `icon/remoct.ico` and `icon/hicolor/` from `icon/remoct.svg`; `--check` says whether they are up to date. |
 | `gen_width_table.py` | Builds `include/UnicodeWidth.h`, the character widths, from the Unicode data files. |
 ## The tools (`tools/src/`)
 

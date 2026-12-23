@@ -27,11 +27,14 @@ binary-dev/
 remoct.conf
 theme.conf
 
-# App icon asset (local, not tracked). CMake conditionally embeds icon/remoct.ico
-# as the exe's first icon when present (Explorer/taskbar/shortcut + wingui window).
-# remoct_logo.jpg IS shipped though - it's the app logo, used as the radio-art floor.
+# icon/ holds local working files; only the artwork and what is built from it is tracked
+# (tools/make_icons.py), and the logo used as the radio-art floor.
 icon/*
 !icon/remoct_logo.jpg
+!icon/remoct.svg
+!icon/remoct.ico
+!icon/remoct.desktop
+!icon/hicolor/
 
 # ctest scratch (a stray repo-root ctest run creates this)
 Testing/

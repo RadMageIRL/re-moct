@@ -410,8 +410,8 @@ set_target_properties(remoct PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 # ── App icon (Windows) ─────────────────────────────────────────────────────
-# icon/remoct.ico is a LOCAL, gitignored asset. When present, embed it as the
-# exe's first icon resource: Explorer/taskbar/shortcut use it, and PDCursesMod
+# icon/remoct.ico, built from icon/remoct.svg by tools/make_icons.py. Embedded as the
+# exe's first icon resource: Explorer, taskbar and shortcut use it, and PDCursesMod
 # wingui uses the exe's first icon for its window class (titlebar top-left). A
 # generated .rc (build tree) points windres at the absolute path. Conditional,
 # so a checkout without the asset still builds.
@@ -419,6 +419,8 @@ if(WIN32 AND EXISTS "${CMAKE_SOURCE_DIR}/icon/remoct.ico")
     enable_language(RC)
     set(REMOCT_ICON_RC "${CMAKE_BINARY_DIR}/remoct_icon.rc")
     file(WRITE "${REMOCT_ICON_RC}" "1 ICON \"${CMAKE_SOURCE_DIR}/icon/remoct.ico\"\n")
+    set_source_files_properties("${REMOCT_ICON_RC}" PROPERTIES
+        OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/icon/remoct.ico")   # a new icon relinks
     target_sources(remoct PRIVATE "${REMOCT_ICON_RC}")
     message(STATUS "app icon: embedding icon/remoct.ico")
 endif()
@@ -438,6 +440,17 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/icon/remoct_logo.jpg")
 endif()
 
 install(TARGETS remoct RUNTIME DESTINATION bin)
+
+# ── Desktop entry and icons (Linux) ─────────────────────────────────────────
+if(UNIX AND NOT APPLE)
+    install(FILES "${CMAKE_SOURCE_DIR}/icon/remoct.desktop" DESTINATION share/applications)
+    foreach(_n 16 32 48 64 128 256)
+        install(FILES "${CMAKE_SOURCE_DIR}/icon/hicolor/${_n}x${_n}.png"
+                DESTINATION share/icons/hicolor/${_n}x${_n}/apps RENAME remoct.png)
+    endforeach()
+    install(FILES "${CMAKE_SOURCE_DIR}/icon/remoct.svg"
+            DESTINATION share/icons/hicolor/scalable/apps)
+endif()
 
 # ── Phase 4 slice (c): the streaming source as a loadable plugin ────────────
 # Built AFTER the host target so FDKAAC_LIB/INCLUDE + CURL::libcurl (found above)

@@ -66,6 +66,21 @@ pane that lists every key.
 - **A ready-made Linux download**, for x86_64, built and tested on Debian 13 (Trixie).
   `INSTALL.txt` inside lists the packages it needs.
 
+### Known issues
+
+None of these is new in 1.6.4.
+
+- **Windows: disconnecting the only active sound output while something plays may end
+  the program.** This is a problem in miniaudio
+  ([#1194](https://github.com/mackron/miniaudio/issues/1194)), fixed there but not yet
+  in a release.
+- **Windows: closing the window with its X does not save your settings.** `Ctrl+Q` does.
+- Windows: with `wingui_font` set to MS Gothic, a wide character right after a narrow one
+  can be cut off, and accents stored as separate characters are drawn beside their letter.
+- Seeking in a malformed FLAC file can make miniaudio compute an invalid position
+  ([#1193](https://github.com/mackron/miniaudio/issues/1193)). The report describes no
+  crash. What it means for RE-MOCT has not been assessed.
+
 ## [1.6.3] - 2026-10-17
 
 Two small fixes and a paperwork correction. Radio station search had quietly come to

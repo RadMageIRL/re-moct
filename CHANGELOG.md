@@ -5,6 +5,93 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.5] - 2026-12-24
+
+Internet radio: many more stations play, the display says what is really playing, and a
+connection that drops costs less.
+
+### Added
+
+- **Ogg and FLAC stations play.** Vorbis, Opus, FLAC, and FLAC inside Ogg, also when a
+  station begins a new stream for every song. Titles from these streams are shown. A codec
+  RE-MOCT does not know, such as Speex, is named in the message.
+- **More HLS stations play.** MPEG-TS and fragmented MP4 segments, byte ranges, audio in a
+  rendition of its own, and AES-128 encryption with a key the station gives to every
+  listener. Stations that need a licence are named as protected and not tried.
+- **xHE-AAC and Opus in fragmented MP4 play.** xHE-AAC in mono and stereo, Opus with up to
+  eight channels, with the decoders RE-MOCT already has. They can be recorded as Opus, MP3 or
+  M4A.
+- **A finished HLS recording plays from its beginning to its end.** Until now it was joined
+  near its end, like a live station. After a break it goes on where it stopped.
+- **On Linux, more HTTPS stations open.** Some servers leave out a part of their certificate
+  chain. Windows can often fetch the missing certificate, and RE-MOCT on Linux now does the same.
+  A completed chain is then checked like any other: it has to lead to a root certificate your
+  system trusts, for the right name and within its dates. A certificate that is expired, forged
+  or made out to another name is refused as before. Nothing is written to the certificate store
+  of your system.
+- **The information panel (`i`) shows the station's number** and who gave it: "iHeartRadio
+  4366", or the Radio Browser ID for a station started from the search in the same
+  session.
+- **The radio line shows what is really playing**: protocol, format, sample rate, channels
+  and bitrate. Format, sample rate and channels are read from the audio and not from what the
+  server says. The bitrate is the server's figure as long as the audio agrees with it, and
+  otherwise a measured one, marked with a `~`.
+
+### Changed
+
+- **The format of a station is found by looking at the audio.** Many stations send AAC and
+  call it MP3, or the other way round, and were silent. When a station changes its format,
+  also after a reconnect, RE-MOCT follows.
+- **A station that cannot be played says why** and stops trying, instead of buffering for
+  ever. A refused certificate has its reason, too: expired, made out to another name, without
+  a trusted issuer, its issuer not found, or revoked.
+- **"Copy as broadcast" says when it is not possible.** Ogg and FLAC stations can be recorded
+  as Opus, MP3 or M4A. When a station changes its sample rate or goes from AAC to MP3 or back,
+  a new file begins.
+
+### Fixed
+
+- **Accented letters in the titles of older stations are right.** Titles in the Windows and
+  Latin-1 character sets are converted. A title that cannot be read is not scrobbled.
+- **Stations with a `#` in their address play on Windows.** The part behind it is a note for
+  the reader. RE-MOCT sent it to the server, and many servers then refused.
+- **A change of the sample rate inside an MP3 stream no longer loses about a second of audio.**
+- **After a reconnect no old audio comes back.** The network thread and the audio thread could
+  both move the reading position of the buffer.
+- **A missing piece of an HLS stream is skipped** instead of starting the connection again.
+- **The end of a recording no longer replaces an earlier one.** When a recording stopped in the
+  middle of a song that had been recorded in part before, the new "(partial)" file took the
+  place of the old one.
+- **Three ways a radio station could end the program are gone**: a title that is not valid
+  UTF-8 on its way to ListenBrainz, an empty field in the data of an iHeartRadio station, and
+  an MP3 station that dropped and did not answer the first new connection.
+- **The information panel in a narrow window no longer ends the program.** With `i` open, making
+  the window narrower than about 60 columns closed RE-MOCT.
+- **iHeartRadio stations saved with their plain address** show song titles, not raw lists of
+  attributes.
+- **The last seconds of a stream that ends are played.**
+- **The cover of an iHeartRadio song no longer stays in Discord** when you change to a station
+  without one.
+- **On Linux, the title of an iHeartRadio song changes when you hear the change.** It was meant
+  to wait until its audio leaves the buffer, and did so only on Windows.
+- **Changing stations while an iHeartRadio station opens its second connection for a break** no
+  longer risks a crash.
+- **On Linux, a certificate refused after a redirect is reported as that**, not as an answer that
+  broke off.
+
+### Known limits
+
+- Dolby audio (AC-3, E-AC-3), Speex, and xHE-AAC with more than two channels are named and not
+  played.
+- In a finished HLS recording it is not possible to seek, and a starting point the station asks
+  for (`EXT-X-START`) is not used.
+- Completing a certificate chain on Linux works only where the certificate names a plain web
+  address for its issuer, and not where a proxy is set. A station whose issuer cannot be found is
+  refused.
+- Only Windows notices that a certificate has been revoked.
+- When a station ends its HLS stream and begins it again later, RE-MOCT has stopped and says so.
+  Start the station again.
+
 ## [1.6.4] - 2026-12-23
 
 A maintenance release. Titles from more radio stations, a tag editor that takes any

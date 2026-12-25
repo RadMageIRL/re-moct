@@ -21,9 +21,9 @@ license texts referenced here must accompany the distribution.
 | **PDCursesMod** (Bill Gray) | Terminal UI on Windows (the wingui/GDI port) | Vendored C (`lib/pdcursesmod/`), compiled in (Windows only) | Public domain | https://github.com/Bill-Gray/PDCursesMod |
 | **libFLAC** (Xiph.Org) | FLAC encode (CD ripping) | Static on Windows, dynamic on Linux | BSD-3-Clause | https://xiph.org/flac/ |
 | **libogg** (Xiph.Org) | Ogg container (libFLAC + libopusfile dependency) | Static on Windows, dynamic on Linux (transitive) | BSD-3-Clause | https://xiph.org/ogg/ |
-| **libopus** (Xiph.Org) | Opus decode (`.opus` playback) | Static on Windows, dynamic on Linux | BSD-3-Clause | https://opus-codec.org/ |
+| **libopus** (Xiph.Org) | Opus decode (`.opus` playback, internet radio) | Static on Windows, dynamic on Linux | BSD-3-Clause | https://opus-codec.org/ |
 | **libopusfile** (Xiph.Org) | Ogg Opus demux/seek over libopus | Static on Windows, dynamic on Linux | BSD-3-Clause | https://opus-codec.org/ |
-| **libvorbis / libvorbisfile** (Xiph.Org) | Ogg Vorbis decode (`.ogg` playback) | Static on Windows, dynamic on Linux | BSD-3-Clause | https://xiph.org/vorbis/ |
+| **libvorbis / libvorbisfile** (Xiph.Org) | Ogg Vorbis decode (`.ogg` playback, internet radio) | Static on Windows, dynamic on Linux | BSD-3-Clause | https://xiph.org/vorbis/ |
 | **libopusenc** (Xiph.Org) | Opus encode (CD ripping) | Static on Windows, dynamic on Linux | BSD-3-Clause | https://opus-codec.org/ |
 | **WavPack (libwavpack)** | WavPack decode (`.wv` playback) | Static on Windows, dynamic on Linux | BSD-3-Clause | https://www.wavpack.com/ |
 | ⚠ **LAME / libmp3lame** | MP3 encode (CD ripping) | Static on Windows, dynamic on Linux | LGPL-2.0-or-later | https://lame.sourceforge.io/ |
@@ -35,11 +35,13 @@ license texts referenced here must accompany the distribution.
 | **GCC runtime** (libstdc++, libgcc) | C++ standard library and compiler support | Static on Windows, dynamic on Linux | GPL-3.0-or-later with the GCC Runtime Library Exception 3.1 | https://gcc.gnu.org/ |
 | **mingw-w64 winpthreads** | POSIX threads on Windows | Static (Windows only) | MIT-style, with BSD-3-Clause portions | https://www.mingw-w64.org/ |
 | **libcurl** | HTTP transport on Linux (`core::IHttp`) | Dynamic link (Linux only) | curl License (MIT/X-derivative) | https://curl.se/ |
+| **OpenSSL 3** | Completing and checking certificate chains on Linux; libcurl's TLS library | Dynamic link (Linux only) | Apache-2.0 | https://www.openssl.org/ |
+| **mpg123 / libmpg123** | MP3 decoder inside LAME 4 | Not in the release: it is built with LAME 3.100, which has a decoder of its own. Linked statically only if you build on Windows with LAME 4 | LGPL-2.1 | https://www.mpg123.de/ |
 | **Win32 system libraries** (WinINet, CryptoAPI, Shell, winmm, ws2_32, ole32, advapi32) | HTTP transport, browser launch, timing, sockets, IPC (Windows only) | Dynamic link (Windows only) | Microsoft Windows system APIs - no separate notice required | - |
 
 **Windows and Linux link differently.** The Windows release is one static executable:
-every component marked "static on Windows" is compiled into `remoct.exe`, and the only
-DLLs it loads besides Windows' own are `libfdk-aac-2.dll` and `libebur128.dll`. On Linux
+every component marked "static on Windows" is compiled into `remoct.exe` or, for the radio
+codecs, into `plugins/remoct_stream.dll`, and the only DLLs it loads besides Windows' own are `libfdk-aac-2.dll` and `libebur128.dll`. On Linux
 every library is the distribution's shared library.
 
 Per-component required notice text is in [§ Required attributions](#required-attributions).
@@ -81,7 +83,7 @@ build; there is no configure option that leaves it out.
 
 > **VERIFY before shipping binaries:** copy the exact upstream `NOTICE` / license file
 > from the FDK-AAC build you link and confirm the four obligations above against it.
-> For 1.6.4, `licenses/FDK-AAC-LICENSE` is byte-identical to the file the MSYS2
+> For 1.6.5, `licenses/FDK-AAC-LICENSE` is byte-identical to the file the MSYS2
 > fdk-aac 2.0.3 package installs.
 
 ### ⚠ TagLib - LGPL-2.1-only OR MPL-1.1 (dual)
@@ -199,6 +201,11 @@ redistributions:
 > Copyright (c) 1996-2025 Daniel Stenberg, and many contributors. Permission to use,
 > copy, modify, and distribute … (MIT/X derivative). The copyright notice must appear in
 > supporting documentation.
+
+**OpenSSL (Linux) - Apache-2.0**
+> Copyright (c) 1998-2025 The OpenSSL Project Authors. Copyright (c) 1995-1998 Eric A.
+> Young, Tim J. Hudson. Licensed under the Apache License 2.0. The Linux download uses the
+> system's OpenSSL and does not carry it.
 
 **zlib - Zlib License**
 > Copyright (C) 1995-2024 Jean-loup Gailly and Mark Adler. Provided "as-is"; the origin

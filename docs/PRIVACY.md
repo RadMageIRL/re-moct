@@ -1,6 +1,6 @@
 # Privacy Policy for RE-MOCT
 
-**Last Updated:** June 25, 2026
+**Last Updated:** December 24, 2026
 
 Your privacy is a priority. RE-MOCT is a local-first, terminal-based application: it runs on your machine, plays your files, and stores its data on disk. The developer operates **no servers** and collects **no data** from you.
 
@@ -19,6 +19,8 @@ Configuration - including recent/favorite tracks and the credentials described i
 - **Windows:** `%APPDATA%\RE-MOCT\remoct.conf`
 - **Linux:** `~/.config/RE-MOCT/remoct.conf`
 
+RE-MOCT also keeps a diagnostic log on your machine, one file a day for the last few days: in your temporary folder on Windows (`%TEMP%`), in `~/.local/state/re-moct/` on Linux. It holds the addresses of the stations you open as they are, so an address with a login or a personal key in it appears there. The log is never sent anywhere. Look through it before you share it.
+
 ## 3. Third-Party Network Services
 
 RE-MOCT contacts external services to provide specific features. These requests are made **as a result of actions you take** (identifying a disc, ripping, tuning a station, enabling scrobbling) - they are not background activity. The relevant services are:
@@ -29,8 +31,9 @@ RE-MOCT contacts external services to provide specific features. These requests 
 | Rip verification | AccurateRip, CUETools Database | Disc IDs and per-track checksums |
 | Cover art | Cover Art Archive, iTunes, Deezer | Release IDs and artist/track text |
 | Station discovery | radio-browser.info | Search terms and station requests |
-| Internet radio | iHeart (`api.iheart.com`, `stream.revma.ihrhls.com`) | Station/stream requests and now-playing polling |
+| Internet radio | The server of the station you play, and for iHeart stations also `api.iheart.com` | Station/stream requests and now-playing polling |
 | Scrobbling | Last.fm, ListenBrainz | The artist, track, album, and timestamp of what you play |
+| Incomplete certificate chains (Linux only) | The certificate authority of a server that leaves out a part of its chain, for example `http://ye1.i.lencr.org/` | A plain web request for that public certificate, nothing about you or the station. None if a proxy is set. On Windows the system itself does this |
 | Rich Presence | Discord (local IPC) | Currently-playing artist/track, sent to the Discord client running on your machine |
 
 These services are operated by their respective providers and are governed by **their own privacy policies**, not this one.

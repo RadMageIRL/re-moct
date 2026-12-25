@@ -146,6 +146,23 @@ if(UNIX)
     # finds the system libcurl and still defines CURL::libcurl.
     set(CURL_NO_CURL_CMAKE ON)
     find_package(CURL REQUIRED)
+    # libcurl brings OpenSSL along. Its headers (libssl-dev, which libcurl4-openssl-dev pulls in) let
+    # TlsChain.h finish an incomplete certificate chain. Without them RE-MOCT builds all the same and
+    # such stations are refused.
+    add_library(remoct_curl INTERFACE)
+    target_link_libraries(remoct_curl INTERFACE CURL::libcurl)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(REMOCT_OPENSSL openssl>=3.0)
+    endif()
+    if(REMOCT_OPENSSL_FOUND)
+        target_link_libraries(remoct_curl INTERFACE ${REMOCT_OPENSSL_LDFLAGS})
+        target_include_directories(remoct_curl SYSTEM INTERFACE ${REMOCT_OPENSSL_INCLUDE_DIRS})
+        target_compile_definitions(remoct_curl INTERFACE REMOCT_TLS_CHAIN)
+        message(STATUS "Certificate chains: OpenSSL ${REMOCT_OPENSSL_VERSION}")
+    else()
+        message(WARNING "OpenSSL 3 headers not found: stations that send an incomplete certificate chain will be refused")
+    endif()
     # Standalone compile check for the seam/stub layer (CI builds it by name -
     # proves src/platform/linux/ + the core interface headers stay
     # platform-clean even if the main target is mid-port).
@@ -285,6 +302,9 @@ find_library(VORBISFILE_LIB NAMES vorbisfile PATHS "${MSYS2_PREFIX}/lib" REQUIRE
 # CI grep gate, which already covers vorbisfile.
 find_path(VORBIS_INCLUDE NAMES vorbis/vorbisfile.h PATHS "${MSYS2_PREFIX}/include" REQUIRED)
 message(STATUS "vorbisfile: ${VORBISFILE_LIB}")
+# What StreamSource.cpp needs for radio in Ogg, for the plugin and the tests that build it.
+set(STREAM_CODEC_LIBS ${VORBIS_LIB} ${OPUS_LIB} ${OGG_LIB})
+set(STREAM_CODEC_INCLUDES ${VORBIS_INCLUDE} ${OPUS_INCLUDE} ${OPUS_INCLUDE}/opus)
 
 # Added HERE (after the find_path calls) rather than in the include block at
 # the top: that block interpolates its variables before find_path has set them
@@ -390,7 +410,7 @@ target_link_libraries(remoct PRIVATE
     $<$<PLATFORM_ID:Linux>:systemd>          # osmedia-seam: MPRIS over sd-bus
 )
 if(UNIX)
-    target_link_libraries(remoct PRIVATE CURL::libcurl)
+    target_link_libraries(remoct PRIVATE remoct_curl)
 endif()
 
 # ── Phase 0 static-link probe: static runtime + explicit transitive deps ────

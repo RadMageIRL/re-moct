@@ -77,6 +77,15 @@ void svc_fetch(RemoctHttpSession* s, const RemoctHttpReq* req,
         out->read_error = res.read_error? 1 : 0;
         out->truncated  = res.truncated ? 1 : 0;
         out->status     = res.status;
+        if (!res.ok) switch (res.cert) {
+            case CertFault::None:      break;
+            case CertFault::Date:      out->status = REMOCT_CERT_DATE; break;
+            case CertFault::Name:      out->status = REMOCT_CERT_NAME; break;
+            case CertFault::Untrusted: out->status = REMOCT_CERT_UNTRUSTED; break;
+            case CertFault::Revoked:   out->status = REMOCT_CERT_REVOKED; break;
+            case CertFault::Other:     out->status = REMOCT_CERT_OTHER; break;
+            case CertFault::Issuer:    out->status = REMOCT_CERT_ISSUER; break;
+        }
         // Body is a byte buffer (may contain NULs) - malloc+copy, host-owned,
         // freed by svc_response_free. Empty => leave nullptr/0.
         if (!res.body.empty()) {

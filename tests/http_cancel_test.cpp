@@ -67,19 +67,6 @@ static void sleepMs(unsigned ms) {
     std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
 
-// Stop a LISTENING socket so a thread blocked in accept() on it wakes up.
-// Windows: closesocket() aborts a blocked accept (WSAEINTR) - the baseline
-// shape. Linux: close() does NOT wake a blocked accept() (the fd stays
-// referenced by the sleeping syscall - first Linux run hung forever in
-// server.join()); shutdown() DOES (accept returns EINVAL), so shut down
-// first, then close.
-static void stopListener(SockT s) {
-#ifndef _WIN32
-    ::shutdown(s, SHUT_RDWR);
-#endif
-    closeSock(s);
-}
-
 static int g_fail = 0;
 #define CHECK(c) do{ if(!(c)){ ++g_fail; \
     std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #c);} }while(0)
@@ -107,6 +94,23 @@ struct Listener {
     }
     ~Listener() { if (sock != kBadSock) closeSock(sock); }
 };
+
+// Wake the server thread that is blocked in accept(), wait for it, and only then
+// touch the Listener: the thread reads it until it ends.
+// Windows: closesocket() aborts a blocked accept (WSAEINTR). Linux: close() does NOT
+// wake it (the first Linux run hung forever in server.join()), shutdown() does
+// (accept returns EINVAL), and the number is given back after the thread is gone.
+static void stopServer(Listener& lis, std::thread& server) {
+#ifdef _WIN32
+    closeSock(lis.sock);
+    server.join();
+#else
+    ::shutdown(lis.sock, SHUT_RDWR);
+    server.join();
+    closeSock(lis.sock);
+#endif
+    lis.sock = kBadSock;
+}
 
 // Read from `c` until a blank line terminates the request headers (or the peer dies).
 static bool readRequest(SockT c) {
@@ -228,8 +232,7 @@ int main() {
 
         quit.store(true);
         session.reset();                  // drop the pooled conn -> recv sees EOF
-        stopListener(lis.sock); lis.sock = kBadSock;   // unblock accept()
-        server.join();
+        stopServer(lis, server);
     }
 
     // ---- (C) pre-cancelled fetch: immediate, zero network ------------------
@@ -264,8 +267,7 @@ int main() {
         CHECK(connections.load() == 0);   // the network was never touched
 
         quit.store(true);
-        stopListener(lis.sock); lis.sock = kBadSock;
-        server.join();
+        stopServer(lis, server);
     }
 
     cleanupNet();

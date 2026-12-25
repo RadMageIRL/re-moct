@@ -70,6 +70,58 @@ inline bool httpCancelRequested(const int32_t* cancel) {
                .load(std::memory_order_acquire) != 0;
 }
 
+// Why the server's certificate was refused. The check itself is the platform's and is never
+// relaxed; this only says what it found. Issuer: nobody can tell whether the server left a
+// certificate out or the authority is unknown here. Untrusted: the chain was seen to its end.
+enum class CertFault { None, Date, Name, Untrusted, Revoked, Other, Issuer };
+
+// WinINet: GetLastError() after a failed open or send.
+inline CertFault certFaultFromWinInet(unsigned long err) {
+    switch (err) {
+    case 12037: return CertFault::Date;        // ERROR_INTERNET_SEC_CERT_DATE_INVALID
+    case 12038: return CertFault::Name;        // ERROR_INTERNET_SEC_CERT_CN_INVALID
+    case 12045: return CertFault::Untrusted;   // ERROR_INTERNET_INVALID_CA
+    case 12170: return CertFault::Revoked;     // ERROR_INTERNET_SEC_CERT_REVOKED
+    case 12055:                                // ERROR_INTERNET_SEC_CERT_ERRORS
+    case 12057:                                // ERROR_INTERNET_SEC_CERT_REV_FAILED
+    case 12169: return CertFault::Other;       // ERROR_INTERNET_SEC_INVALID_CERT
+    default:    return CertFault::None;
+    }
+}
+
+// libcurl: only after CURLE_PEER_FAILED_VERIFICATION, with CURLINFO_SSL_VERIFYRESULT. The
+// numbers are OpenSSL's; with another library behind curl they mean something else.
+inline CertFault certFaultFromVerify(long result, bool openssl) {
+    if (!openssl) return CertFault::Other;
+    switch (result) {
+    case 9: case 10: return CertFault::Date;                    // not yet valid, expired
+    // 1 is what libcurl starts with. It looks at the name first and asks for the result of the chain
+    // afterwards, and a bad chain has already ended the handshake with a number of its own.
+    case 0: case 1: case 62: return CertFault::Name;            // the chain is good, the name is not
+    case 18: case 19: case 27: return CertFault::Untrusted;     // ends at a root nobody trusts here
+    case 2: case 20: case 21: return CertFault::Issuer;
+    case 23: return CertFault::Revoked;
+    default: return CertFault::Other;
+    }
+}
+
+// What the listener reads. "" for None.
+inline const char* certFaultText(CertFault f) {
+    switch (f) {
+    case CertFault::Date:      return "the station's certificate has expired or is not valid yet";
+    case CertFault::Name:      return "the station's certificate is made out to another name";
+    case CertFault::Untrusted: return "the station's certificate does not lead to a trusted issuer";
+    case CertFault::Issuer:    return "the issuer of the station's certificate could not be found";
+    case CertFault::Revoked:   return "the station's certificate has been revoked";
+    case CertFault::Other:     return "the station's certificate could not be verified";
+    default:                   return "";
+    }
+}
+
+// The part behind '#' is for the reader of an address and never goes to the server (RFC 3986,
+// 3.5). libcurl leaves it out, WinINet sends it. An encoded %23 belongs to the address and stays.
+inline std::string urlWithoutFragment(const std::string& url) { return url.substr(0, url.find('#')); }
+
 // The response. `body` is a byte buffer (text consumers treat it as a string; binary
 // consumers copy out). `ok` = transport succeeded; `status` = HTTP code (0 if unread).
 // `final_url` is the post-redirect URL (needed by a later site for token propagation).
@@ -90,6 +142,8 @@ struct HttpResponse {
     // this flag exists because hlsHttpGet's baseline is the exception: it FAILS the
     // call on a mid-body read error, so it gates on this to keep parity.
     bool        read_error = false;
+    // Set when ok is false because the certificate was refused.
+    CertFault   cert       = CertFault::None;
 };
 
 // Scheme predicate (pure): true iff the URL is https. The platform transport derives

@@ -41,6 +41,7 @@
 #ifdef __linux__
 
 #include "core/IHttp.h"
+#include "TlsChain.h"       // finishes an incomplete certificate chain, never relaxes the check
 #include "Version.h"        // REMOCT_VERSION (single source) for the canonical UA
 
 #include <curl/curl.h>
@@ -61,6 +62,15 @@ constexpr const char* kDefaultUA =
 std::once_flag g_curl_init_once;
 void ensureGlobalInit() {
     std::call_once(g_curl_init_once, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
+}
+
+core::CertFault certFault(CURL* h, CURLcode rc, const tlschain::Report& chain) {
+    if (rc != CURLE_PEER_FAILED_VERIFICATION) return core::CertFault::None;
+    if (chain.verify) return core::certFaultFromVerify(chain.verify, true);     // found after the handshake
+    long result = 0;
+    curl_easy_getinfo(h, CURLINFO_SSL_VERIFYRESULT, &result);
+    const curl_version_info_data* v = curl_version_info(CURLVERSION_NOW);
+    return core::certFaultFromVerify(result, v && v->ssl_version && std::strstr(v->ssl_version, "OpenSSL"));
 }
 
 bool wasCancelled(const core::HttpRequest& req) {
@@ -186,10 +196,17 @@ core::HttpResponse executeRequest(CURLSH* share, const core::HttpRequest& req,
     curl_slist* hdrs = buildHeaders(req);
     if (hdrs) curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdrs);
 
-    CURLcode rc = curl_easy_perform(h);
+    // Repeated only while no server has the request yet, or if it changes nothing there.
+    tlschain::Report chain;
+    CURLcode rc = tlschain::perform(h, [&] { return wasCancelled(req); }, [&] {
+        long hops = 0; curl_easy_getinfo(h, CURLINFO_REDIRECT_COUNT, &hops);
+        res.body.clear(); return is_get || hops == 0; }, &chain);
 
     long status = 0;
     curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
+    // Refused after a redirect: the number belongs to the redirect. The server itself was never
+    // asked, so this is a failed open, as on Windows, and no answer that broke off.
+    if (rc == CURLE_PEER_FAILED_VERIFICATION) status = 0;
     res.status = status;
 
     auto grabFinalUrl = [&] {
@@ -217,6 +234,7 @@ core::HttpResponse executeRequest(CURLSH* share, const core::HttpRequest& req,
     }
     // else: connect-level failure (no status) -> ok stays false, like a
     // failed InternetOpenUrl.
+    if (!res.ok && !res.cancelled) res.cert = certFault(h, rc, chain);
 
     if (hdrs) curl_slist_free_all(hdrs);
     curl_easy_cleanup(h);
@@ -324,9 +342,11 @@ struct CurlHttp final : core::IHttp {
             curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, (long)((req.timeout_ms + 999) / 1000));
         }
 
-        CURLcode rc = curl_easy_perform(h);
+        tlschain::Report chain;
+        CURLcode rc = tlschain::perform(h, [&] { return wasCancelled(req); }, [&] { return ctx.received == 0; }, &chain);
         long status = 0; curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
         res.status = status;
+        res.cert = certFault(h, rc, chain);
         curl_easy_cleanup(h);
         std::fclose(f);
 

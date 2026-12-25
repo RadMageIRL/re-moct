@@ -46,6 +46,9 @@ owner() {   # owner <library name>: the Debian package it comes from
 }
 needed="$(objdump -p "$pkg/bin/remoct" "$pkg/bin/plugins/remoct_stream.so" |
           awk '$1 == "NEEDED" && $2 !~ /^ld-linux/ { print $2 }' | sort -u)"
+for f in bin/remoct bin/plugins/remoct_stream.so; do      # see "Certificate chains" in CMakeLists.txt
+  objdump -p "$pkg/$f" | grep 'NEEDED.*libssl' > /dev/null || { echo "$f was built without OpenSSL" >&2; exit 1; }
+done
 found=""
 for n in $needed; do found+="$(owner "$n" | head -1 | cut -d: -f1)"$'\n'; done
 install_list="$(printf '%s\n' "$found" libpulse0 libasound2t64 ca-certificates |

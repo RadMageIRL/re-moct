@@ -91,6 +91,15 @@ static std::string strField(const json& e, const char* key) {
     return it != e.end() && it->is_string() ? it->get<std::string>() : std::string();
 }
 
+// A whole number, or 0 when e is no object or the field is absent, some other type or out of any sane range.
+// 0 is what every caller already treats as "not given".
+static long long numField(const json& e, const char* key) {
+    const auto it = e.find(key);
+    if (it == e.end() || !it->is_number()) return 0;
+    const double v = it->get<double>();
+    return v > -1e15 && v < 1e15 ? (long long)v : 0;
+}
+
 bool IHeartRadio::readSidecar(const std::string& zc) {
     json root;
     if (station_cache::loadShared(sidecarPath(), root) != station_cache::Read::Ok) return false;
@@ -222,16 +231,16 @@ std::string IHeartRadio::pollNowPlaying(long* endedSecsAgo, PollDiag* diag) {
     int  best = -1;
     long bestStart = 0;
     for (int i = 0; i < (int)data.size(); ++i) {
-        long s = data[i].value("startTime", 0L);
+        const long long s = numField(data[i], "startTime");
         if (diag && s > now + FUTURE_GRACE) ++diag->futureSkipped;  // count only genuinely-future (s>0 implied)
         if (s <= 0 || s > now + FUTURE_GRACE) continue;          // skip undated / not-yet-aired
-        if (best < 0 || s > bestStart) { best = i; bestStart = s; }
+        if (best < 0 || s > bestStart) { best = i; bestStart = (long)s; }
     }
     if (best < 0) { if (diag) diag->heldBy = "none-aired"; return {}; }  // nothing has aired yet
     if (diag) { diag->chosenIdx = best; diag->newestAiredStart = bestStart; }  // accept path (best final)
 
     if (best != 0)
-        logmsg("iheart: data[0] out-of-order (start=" + std::to_string(data[0].value("startTime", 0L))
+        logmsg("iheart: data[0] out-of-order (start=" + std::to_string(numField(data[0], "startTime"))
              + ") -> using newest idx=" + std::to_string(best) + " start=" + std::to_string(bestStart));
 
     // Monotonic guard: if even the newest available entry is older than the highest
@@ -248,15 +257,15 @@ std::string IHeartRadio::pollNowPlaying(long* endedSecsAgo, PollDiag* diag) {
 
     const json& t0 = data[best];   // the genuine newest aired track
     long startTime = bestStart;
-    long endTime   = t0.value("endTime",   0L);
-    long dur       = t0.value("trackDuration", 0L);
+    long long endTime   = numField(t0, "endTime");
+    const long long dur = numField(t0, "trackDuration");
     if (endTime == 0 && startTime > 0 && dur > 0) endTime = startTime + dur;
 
-    long ended = (endTime > 0) ? (now - endTime) : -1;   // <=0 playing, >0 ended N ago, -1 unknown
+    long ended = (endTime > 0) ? (long)(now - endTime) : -1;   // <=0 playing, >0 ended N ago, -1 unknown
     if (endedSecsAgo) *endedSecsAgo = ended;
 
-    std::string artist = t0.value("artist", std::string());
-    std::string title  = t0.value("title",  std::string());
+    std::string artist = strField(t0, "artist");
+    std::string title  = strField(t0, "title");
     if (artist.empty() && title.empty()) { if (diag) diag->heldBy = "empty-meta"; return {}; }
     std::string combined = artist.empty() ? title
                          : (title.empty() ? artist : artist + " - " + title);
@@ -306,15 +315,15 @@ bool IHeartRadio::pollCurrentTrackMeta(CurrentTrack* out) {
 
     CurrentTrack c;
     c.httpStatus   = st;
-    c.artist       = j.value("artist", std::string());
-    c.title        = j.value("title",  std::string());
-    c.album        = j.value("album",  std::string());
-    c.trackId      = j.value("trackId", 0LL);
-    c.startSec     = toSec(j.value("startTime", 0LL));
-    c.endSec       = toSec(j.value("endTime",   0LL));
-    c.durationSec  = j.value("trackDuration", 0L);
-    c.imagePath    = j.value("imagePath", std::string());
-    c.dataSource   = j.value("dataSource", std::string());
+    c.artist       = strField(j, "artist");
+    c.title        = strField(j, "title");
+    c.album        = strField(j, "album");
+    c.trackId      = numField(j, "trackId");
+    c.startSec     = toSec(numField(j, "startTime"));
+    c.endSec       = toSec(numField(j, "endTime"));
+    c.durationSec  = (long)numField(j, "trackDuration");
+    c.imagePath    = strField(j, "imagePath");
+    c.dataSource   = strField(j, "dataSource");
     if (c.endSec == 0 && c.startSec > 0 && c.durationSec > 0)
         c.endSec = c.startSec + c.durationSec;
 

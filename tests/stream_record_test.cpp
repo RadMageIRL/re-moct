@@ -349,6 +349,31 @@ int main() {
         }
     }
 
+    // ── 2b. the same song at the start and at the end: both are partial, both stay ──
+    {
+        StreamRecorder rec;
+        RecOptions opt;
+        opt.split_offset_ms = 0;
+        opt.formats = { RipFormat::Opus, RipFormat::Mp3 };
+        CHECK(rec.start(opt, "Again FM", root));
+        uint64_t phase = 0;
+        const char* titles[3] = { "Artist One - Song One", "Artist Two - Song Two", "Artist One - Song One" };
+        for (int i = 0; i < 3; ++i) {
+            rec.onTitle(titles[i]);
+            CHECK(waitFor(5000, [&]{ return rec.cutIndex() == (uint32_t)i; }));
+            pushSine(rec, phase, 22050, 440.0, 0.5);
+            CHECK(waitFor(15000, [&]{ return rec.totalFrames() == 22050u * (uint64_t)(i + 1); }));
+        }
+        rec.stop();
+        auto cuts = rec.cuts();
+        CHECK(cuts.size() == 3);
+        std::vector<std::string> all;
+        for (auto& k : cuts) for (auto& p : k.paths) { CHECK(fs::exists(p)); CHECK(std::find(all.begin(), all.end(), p) == all.end()); all.push_back(p); }
+        CHECK(all.size() == 6);
+        if (cuts.size() == 3 && cuts[2].paths.size() == 2)
+            CHECK(fs::path(cuts[2].paths[0]).stem() == fs::path(cuts[2].paths[1]).stem());   // one name for both formats
+    }
+
     // ── 3. split_on_meta off: one continuous file, titles ignored ────────────
     {
         StreamRecorder rec;
@@ -768,6 +793,125 @@ int main() {
                 CHECK(f.tag()->artist().to8Bit(true) == "M4A Artist");
             }
         }
+    }
+    for (int k = 0; k < 2; ++k) {
+        // The station changes its format: one file each, both complete. The second time the
+        // AAC header has the one profile number that an MP3 frame is given as well.
+        StreamRecorder rec;
+        FakePull fp;
+        fp.codec = 2;
+        RecOptions opt = fp.wire(RecOptions{});
+        opt.split_offset_ms = 0;
+        CHECK(rec.start(opt, k ? "Change Main FM" : "Change FM", root));
+        rec.onTitle("Same Artist - Same Song");
+        auto aacf = adtsFrame(0x66);
+        const auto mp3f = mp3Frame(0x55);
+        if (k) aacf[2] &= 0x3F;
+        fp.pushFrames(aacf, 40);
+        CHECK(waitFor(15000, [&]{ return rec.totalFrames() == 40ull * 1024; }));
+        { std::lock_guard<std::mutex> lk(fp.m); fp.codec = 1; }
+        fp.pushFrames(mp3f, 40, 1);
+        CHECK(waitFor(15000, [&]{ return rec.totalFrames() == 40ull * 1024 + 40ull * 1152; }));
+        rec.stop();
+        CHECK(rec.lastError().empty());
+        auto cuts = rec.cuts();
+        CHECK(cuts.size() == 2);
+        if (cuts.size() == 2 && cuts[0].paths.size() == 1 && cuts[1].paths.size() == 1) {
+            CHECK(cuts[0].paths[0].ends_with(".m4a") && cuts[1].paths[0].ends_with(".mp3"));
+            CHECK(cuts[0].frames == 40u * 1024 && cuts[1].frames == 40u * 1152);
+        }
+    }
+    {
+        // The same codec at another sample rate cannot stay in one file: one file each, both complete.
+        for (int k = 0; k < 2; ++k) {
+            StreamRecorder rec;
+            FakePull fp;
+            fp.codec = k == 0 ? 1 : 2;
+            RecOptions opt = fp.wire(RecOptions{});
+            opt.split_offset_ms = 0;
+            CHECK(rec.start(opt, k == 0 ? "Rate FM" : "Rate AM", root));
+            rec.onTitle("Same Artist - Same Song");
+            auto a = k == 0 ? mp3Frame(0x55) : adtsFrame(0x55), b = a;
+            if (k == 0) { b.resize(384); b[2] = 0x94; }                 // 48000 Hz, 384 bytes
+            else b[2] = (uint8_t)((1 << 6) | (3 << 2));                  // sr index 3: 48000 Hz
+            const uint64_t one = k == 0 ? 1152 : 1024;
+            fp.pushFrames(a, 40);
+            CHECK(waitFor(15000, [&]{ return rec.totalFrames() >= 39 * one; }));
+            fp.pushFrames(b, 40, 0);
+            CHECK(waitFor(15000, [&]{ return rec.cuts().size() >= 1; }));
+            rec.stop();
+            CHECK(rec.lastError().empty());
+            auto cuts = rec.cuts();
+            CHECK(cuts.size() == 2);
+            if (cuts.size() == 2 && cuts[0].paths.size() == 1 && cuts[1].paths.size() == 1) {
+                CHECK(cuts[0].paths[0] != cuts[1].paths[0]);
+                CHECK(cuts[0].frames == 40 * one && cuts[1].frames == 40 * one);
+                int rate[2] = {0, 0};
+                for (int i = 0; i < 2; ++i) {
+                    if (k == 0) { TagLib::MPEG::File f(TL_PATH(cuts[i].paths[0])); if (f.audioProperties()) rate[i] = f.audioProperties()->sampleRate(); }
+                    else        { TagLib::MP4::File  f(TL_PATH(cuts[i].paths[0])); if (f.audioProperties()) rate[i] = f.audioProperties()->sampleRate(); }
+                }
+                CHECK(rate[0] == 44100 && rate[1] == 48000);
+                std::vector<uint8_t> wa, wb;
+                const size_t skip = k == 0 ? 0 : 7;
+                for (int i = 0; i < 40; ++i) { wa.insert(wa.end(), a.begin() + skip, a.end()); wb.insert(wb.end(), b.begin() + skip, b.end()); }
+                CHECK((k == 0 ? mp3AudioBytes(cuts[0].paths[0]) : m4aMdatBytes(cuts[0].paths[0])) == wa);
+                CHECK((k == 0 ? mp3AudioBytes(cuts[1].paths[0]) : m4aMdatBytes(cuts[1].paths[0])) == wb);
+            }
+        }
+    }
+    for (int k = 0; k < 2; ++k) {
+        // A new title and, before its hold is over, a new format: the title belongs to the next
+        // file, and no short file comes in between.
+        StreamRecorder rec;
+        FakePull fp;
+        fp.codec = 2;
+        RecOptions opt = fp.wire(RecOptions{});
+        opt.split_offset_ms = 1200;                                      // about 52 frames
+        CHECK(rec.start(opt, k ? "Hold Rate FM" : "Hold Codec FM", root));
+        rec.onTitle("Artist One - Song One");
+        const auto a = adtsFrame(0x66);
+        auto b = k ? a : mp3Frame(0x55);
+        if (k) b[2] = (uint8_t)((1 << 6) | (3 << 2));                    // 48000 Hz
+        fp.pushFrames(a, 100);
+        CHECK(waitFor(15000, [&]{ return rec.totalFrames() >= 99 * 1024; }));
+        rec.onTitle("Artist Two - Song Two");
+        port::sleepMs(150);
+        fp.pushFrames(a, 10);
+        CHECK(waitFor(15000, [&]{ return rec.totalFrames() >= 109 * 1024; }));
+        if (!k) { std::lock_guard<std::mutex> lk(fp.m); fp.codec = 1; }
+        fp.pushFrames(b, 120, k ? 0 : 1);
+        CHECK(waitFor(15000, [&]{ return rec.cuts().size() >= 1; }));
+        port::sleepMs(300);
+        rec.stop();
+        auto cuts = rec.cuts();
+        CHECK(cuts.size() == 2);
+        if (cuts.size() == 2 && cuts[1].paths.size() == 1) {
+            CHECK(cuts[0].frames == 110u * 1024 && cuts[1].frames == 120u * (k ? 1024 : 1152));
+            CHECK(cuts[0].paths[0].find("Song One") != std::string::npos);
+            CHECK(cuts[1].paths[0].find("Song Two") != std::string::npos);
+        }
+    }
+    {
+        // The station goes over to a format that has no copy form: the file so far is kept and
+        // finished, and the recording ends with a reason instead of an empty or broken file.
+        StreamRecorder rec;
+        FakePull fp;
+        RecOptions opt = fp.wire(RecOptions{});
+        opt.split_offset_ms = 0;
+        CHECK(rec.start(opt, "Other FM", root));
+        rec.onTitle("Same Artist - Same Song");
+        const auto f1 = mp3Frame(0x44);
+        fp.pushFrames(f1, 40);
+        CHECK(waitFor(15000, [&]{ return rec.totalFrames() == 40ull * 1152; }));
+        { std::lock_guard<std::mutex> lk(fp.m); fp.codec = 3; }
+        CHECK(waitFor(15000, [&]{ return !rec.lastError().empty(); }));
+        CHECK(waitFor(15000, [&]{ return !rec.recording(); }));
+        CHECK(rec.lastError() == "this format cannot be copied as broadcast, choose Opus, MP3 or M4A");
+        rec.stop();
+        auto cuts = rec.cuts();
+        CHECK(cuts.size() == 1);
+        if (cuts.size() == 1 && cuts[0].paths.size() == 1) CHECK(mp3AudioBytes(cuts[0].paths[0]).size() == 40 * f1.size());
     }
     {
         // Ad-aware composes in copy mode: Discard suppresses (counted, no

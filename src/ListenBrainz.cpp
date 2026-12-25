@@ -44,7 +44,7 @@ std::string ListenBrainz::buildSubmitBody(const std::string& listen_type,
     nlohmann::json body;
     body["listen_type"] = listen_type;
     body["payload"]     = nlohmann::json::array({ listen });
-    return body.dump();
+    return body.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 // ─── HTTP via the core::IHttp seam (WinINet impl) ────────────────────────────

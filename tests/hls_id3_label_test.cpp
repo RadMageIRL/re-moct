@@ -141,7 +141,9 @@ static void iheart(const Bytes& audio) {
     { std::lock_guard<std::mutex> lk(o.in.mtx); o.in.seg_audio = timestampTag() + makeId3("Next Artist", "Next Title") + audio; }
     playUntil("never", 6000);
     CHECK(ss.nowPlaying() == "Fixture FM - LIVE");      // the tags already name the next song, and are ignored
+    const uint32_t t1 = port::tickMs();
     manifest(next);  CHECK(playUntil("Next Artist - Next Title", 25000));
+    CHECK(port::tickMs() - t1 >= 1000);                 // the buffer in front of the listener is seconds long
     ss.close();
     core::setHttp(nullptr);
 }

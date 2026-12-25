@@ -25,6 +25,10 @@
 #include "Config.h"
 #include "StringUtils.h"
 #include "Version.h"
+#ifdef __linux__
+#include "Log.h"
+#include "TlsChain.h"
+#endif
 #ifdef _WIN32
 #include "CDSource.h"
 #endif
@@ -215,6 +219,9 @@ int main(int argc, char* argv[]) {
     }
 
     win32_console_init();
+#ifdef __linux__
+    tlschain::logTo() = +[](const std::string& s) { Log::write("tls", s); };
+#endif
 
     try {
         AudioManager    audio;

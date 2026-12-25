@@ -148,9 +148,9 @@ core::HttpResponse executeRequest(HINTERNET inet, const core::HttpRequest& req,
 
     if (is_get) {
         // ── GET: one-shot InternetOpenUrlW (unchanged since slice 1) ──
-        std::wstring wurl = toWideUtf8(req.url);
+        std::wstring wurl = toWideUtf8(core::urlWithoutFragment(req.url));
         HINTERNET conn = InternetOpenUrlW(inet, wurl.c_str(), hp, hlen, flags, 0);
-        if (!conn) return res;
+        if (!conn) { res.cert = core::certFaultFromWinInet(GetLastError()); return res; }
         res.status = queryStatus(conn);
         readBody(conn, req, res);
         if (!res.cancelled) {     // on cancel the response is already finalized (cleared+failed)
@@ -160,7 +160,7 @@ core::HttpResponse executeRequest(HINTERNET inet, const core::HttpRequest& req,
         InternetCloseHandle(conn);
     } else {
         // ── non-GET (POST/…): InternetConnect + HttpOpenRequest + body ──
-        std::wstring wurl = toWideUtf8(req.url);
+        std::wstring wurl = toWideUtf8(core::urlWithoutFragment(req.url));
         URL_COMPONENTSW uc{};
         wchar_t host[256] = {}, path[4096] = {}, extra[4096] = {};
         uc.dwStructSize     = sizeof(uc);
@@ -191,6 +191,8 @@ core::HttpResponse executeRequest(HINTERNET inet, const core::HttpRequest& req,
                 res.final_url = queryFinalUrl(reqh);
                 core::finalizeBody(res, req);
             }
+        } else {
+            res.cert = core::certFaultFromWinInet(GetLastError());
         }
         InternetCloseHandle(reqh);
         InternetCloseHandle(conn);
@@ -266,9 +268,9 @@ struct WinInetHttp final : core::IHttp {
             InternetSetOptionW(inet, INTERNET_OPTION_RECEIVE_TIMEOUT, &to, sizeof(to));
         }
         const DWORD flags = requestFlags(req, /*keep_alive=*/false);
-        std::wstring wurl = toWideUtf8(req.url);
+        std::wstring wurl = toWideUtf8(core::urlWithoutFragment(req.url));
         HINTERNET conn = InternetOpenUrlW(inet, wurl.c_str(), nullptr, 0, flags, 0);
-        if (!conn) { InternetCloseHandle(inet); return res; }
+        if (!conn) { res.cert = core::certFaultFromWinInet(GetLastError()); InternetCloseHandle(inet); return res; }
         res.status = queryStatus(conn);
 
         // Content-Length (0 if chunked/absent -> total unknown, progress shows bytes).

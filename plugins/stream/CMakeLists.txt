@@ -37,13 +37,14 @@ target_include_directories(remoct_stream PRIVATE
     ${CMAKE_SOURCE_DIR}/include     # core/*.h, PortUtil.h, StringUtils.h, Log.h
     ${CMAKE_SOURCE_DIR}/lib         # miniaudio.h, json.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}     # the plugin's own headers
-    ${FDKAAC_INCLUDE})
+    ${FDKAAC_INCLUDE} ${STREAM_CODEC_INCLUDES})
 
 target_link_libraries(remoct_stream PRIVATE
     ${FDKAAC_LIB}
+    ${STREAM_CODEC_LIBS}            # radio in Ogg: Vorbis, Opus (FLAC comes with miniaudio)
     # Sacred raw ICY transport - StreamSource's private read loop (NOT the seam).
     $<$<PLATFORM_ID:Windows>:wininet>
-    $<$<PLATFORM_ID:Linux>:CURL::libcurl>
+    $<$<PLATFORM_ID:Linux>:remoct_curl>
     # miniaudio decode + std::thread producer + libm.
     $<$<PLATFORM_ID:Linux>:pthread>
     $<$<PLATFORM_ID:Linux>:dl>

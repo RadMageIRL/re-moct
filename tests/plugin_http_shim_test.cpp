@@ -9,6 +9,7 @@
 // locked separately by http_cancel_test, and the end-to-end real crossing by the
 // slice-(c) live gate.
 #include "PluginHostServices.h"
+#include "HostServiceHttp.h"
 #include "core/IHttp.h"
 
 #include <atomic>
@@ -120,6 +121,23 @@ int main() {
               "set cancel -> resp.cancelled, ok=0, body cleared");
         t->http_response_free(&resp);
         fake.poll_cancel = false;
+    }
+
+    // ── a refused certificate crosses the boundary and comes back with its reason ──
+    {
+        plugin::HostServiceHttp back(t);
+        core::HttpRequest rq; rq.url = "https://origin/cert";
+        using F = core::CertFault;
+        for (F f : {F::Date, F::Name, F::Untrusted, F::Revoked, F::Other, F::Issuer}) {
+            fake.next = core::HttpResponse{}; fake.next.cert = f;
+            const core::HttpResponse r = back.fetch(rq);
+            CHECK(!r.ok && r.cert == f && r.status == 0, core::certFaultText(f));
+        }
+        fake.next = core::HttpResponse{};
+        CHECK(back.fetch(rq).cert == F::None, "an ordinary failure is no certificate failure");
+        fake.next.ok = true; fake.next.status = 404;
+        const core::HttpResponse r = back.fetch(rq);
+        CHECK(r.ok && r.status == 404 && r.cert == F::None, "a status is left alone");
     }
 
     t->http_session_close(s);

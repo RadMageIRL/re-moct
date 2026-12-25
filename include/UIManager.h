@@ -844,6 +844,7 @@ private:
     bool        rec_copy_     = false;             // 3rd radio: Copy (as broadcast,
                                                    // no re-encode); wins over rec_fmt_
     bool        rec_split_on_ = true;              // split on title change
+    bool        rec_was_on_   = false;             // to notice a recording that ended by itself
     std::string rec_dir_;                          // "" = recordingsDir() at start
     int         rec_offset_ms_ = 1200;             // split-trim hold (session, [T])
     bool        rec_ads_discard_ = false;          // ad-aware: [A] Save/Discard
@@ -1040,6 +1041,7 @@ private:
     std::uint64_t scrob_play_gen_ = 0;
     void        updateScrobbler();       // called each tick; fires now-playing + scrobble
     std::vector<RadioStation> radio_results_;
+    std::map<std::string, std::string> directory_ids_;   // address -> Radio Browser id, for stations started from a search
     // [Podcasts] level-2 backing store: the episodes of the entered feed. The
     // visible rows in dir_display_ are pre-formatted from these (title, date,
     // duration), mirroring how radio_results_ backs the radio search list.

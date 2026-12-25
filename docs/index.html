@@ -301,7 +301,7 @@
 
 <!-- ── Sidebar ── -->
 <nav>
-  <div class="logo">RE-MOCT<span>v1.6.4</span></div>
+  <div class="logo">RE-MOCT<span>v1.6.5</span></div>
   <div class="nav-section">Overview</div>
   <a href="#intro">Introduction</a>
   <a href="#formats">Formats</a>
@@ -330,12 +330,12 @@
 <!-- ── Main ── -->
 <main>
 
-<h1>RE-MOCT <span class="version">v1.6.4</span></h1>
+<h1>RE-MOCT <span class="version">v1.6.5</span></h1>
 
 <div class="note" style="margin-bottom:24px">
-  <strong>1.6.4 released - titles from more radio stations, a tag editor that takes
-  any letter in any script, a volume that is never cut off, better MP3 seeking, a help pane
-  that lists every key, and a ready-made Linux download.</strong>
+  <strong>1.6.5 released - many more radio stations play: Ogg, FLAC and more kinds of HLS,
+  the format found by looking at the audio, a radio line that shows what is really playing,
+  and reconnects and recordings that keep what they should.</strong>
   RE-MOCT runs on <strong>Windows</strong> and <strong>Linux</strong>. Grab a build from the
   <a href="https://github.com/RadMageIRL/re-moct/releases">GitHub Releases page</a>, or build
   from source - see <a href="#build">Build</a>. Its streaming source ships as a loadable
@@ -354,7 +354,7 @@
 <div class="hero">
   <div class="hero-line">
     <span class="left hl">CD Track 02 [F:]</span>
-    <span class="right">[REPEAT ALL] [SHUFFLE] [CD] [New Miserable Experience (1992)] [EQ] RE-MOCT v1.6.4</span>
+    <span class="right">[REPEAT ALL] [SHUFFLE] [CD] [New Miserable Experience (1992)] [EQ] RE-MOCT v1.6.5</span>
   </div>
   <div class="hero-line" style="margin-top:2px">
     <span class="left dim">Playlist [12]&nbsp;&nbsp;46m 8s</span>
@@ -403,6 +403,9 @@
   <span class="fmt">.aiff</span>
   <span class="fmt">.aif</span>
   <span class="fmt">.m4a</span>
+  <span class="fmt">.m4b</span>
+  <span class="fmt">.aac</span>
+  <span class="fmt">.wv</span>
   <span class="fmt">.wma</span>
   <span class="fmt">.mp4</span>
 </div>
@@ -412,7 +415,7 @@
 <h2 id="layout" class="section-anchor">Interface Layout</h2>
 
 <pre>┌─ RE-MOCT ─────────────────────────────────────────────────────────────────┐
-│  ► Artist - Title        [REPEAT ALL] [SHUFFLE] [CD] Album (Year)  v1.6.4 │
+│  ► Artist - Title        [REPEAT ALL] [SHUFFLE] [CD] Album (Year)  v1.6.5 │
 ├─ File Browser ───────────────────┬─ Playlist ─────────────────────────────┤
 │  [Drives]                        │  Playlist [14]  39m 40s                │
 │  [Recent]                        │  ► Green Day - Burnout           2:08  │
@@ -433,6 +436,8 @@
 <p><strong>Tab</strong> switches keyboard focus between the file browser and playlist. The active pane is highlighted. The right pane content changes based on context - press <code>e</code> for EQ, <code>v</code> for visualizer, <code>i</code> for track info, <code>L</code> for lyrics, <code>Q</code> for queue, <code>?</code> for help, <code>A</code> for about.</p>
 
 <!-- ── Playback ── -->
+<p><img src="screenshots/library.png" alt="RE-MOCT: an album from the library on the left, a playlist with radio stations and local tracks on the right, and the spectrum of the playing track" style="max-width:100%;height:auto"></p>
+
 <h2 id="playback" class="section-anchor">Playback</h2>
 
 <div class="card-grid">
@@ -675,15 +680,28 @@
 <p>RE-MOCT plays internet radio alongside local files. Press <code>Ctrl+U</code> to add and play a stream by URL, or open the <code>[Radio]</code> view to search the <a href="https://www.radio-browser.info/">radio-browser.info</a> directory (press <code>/</code> to search, <code>d</code> to remove a saved station).</p>
 
 <div class="kb">
-  <div class="kb-row"><div class="kb-key">ICY / SHOUTcast</div><div class="kb-desc">MP3/AAC streams with live <code>StreamTitle</code> now-playing metadata</div></div>
+  <div class="kb-row"><div class="kb-key">ICY / SHOUTcast</div><div class="kb-desc">MP3, AAC / HE-AAC, Ogg (Vorbis, Opus, FLAC) and FLAC stations with live titles</div></div>
+  <div class="kb-row"><div class="kb-key">HLS</div><div class="kb-desc">AAC, MP3, MPEG-TS and fragmented MP4 segments (xHE-AAC and Opus included), byte ranges, separate audio renditions, and AES-128 with a key the station gives to every listener. A finished recording plays from its beginning to its end</div></div>
   <div class="kb-row"><div class="kb-key">iHeartRadio</div><div class="kb-desc">HLS playback with now-playing reconciliation and a digital (web-player) rendition path</div></div>
   <div class="kb-row"><div class="kb-key">Ctrl+A</div><div class="kb-desc">Diagnostics: toggle the opt-in iHeart analysis log (NDJSON)</div></div>
   <div class="kb-row"><div class="kb-key">Ctrl+P</div><div class="kb-desc">Diagnostics: iHeart identity probe (experimental, only while the Ctrl+A log is on)</div></div>
 </div>
 
+<h3>What is really playing</h3>
+<p>RE-MOCT finds the format of a station by looking at the audio, because many stations name a wrong one, and follows when a station changes it. The radio line shows the result: protocol, codec, sample rate, channels and bitrate. A bitrate with a <code>~</code> was measured, because the server names none or a wrong one. The Track Info pane (<code>i</code>) adds the station's number and who gave it, for example <code>iHeartRadio 4366</code>. A Radio Browser ID is known only for a station started from the search in the same session.</p>
+
+<h3>Recording</h3>
+<p><code>Ctrl+E</code> records the playing stream as Opus, MP3 or M4A, one file for each song when the station sends titles. MP3 and AAC stations can also be copied as broadcast, without encoding them again.</p>
+
+<h3>When a station does not play</h3>
+<p>RE-MOCT says why and stops trying. Not played are streams that need a licence (DRM), Dolby audio (AC-3, E-AC-3), Speex, and xHE-AAC with more than two channels. In a finished HLS recording it is not possible to seek.</p>
+<p>An HTTPS station needs a valid certificate: a trusted root, the right name, within its dates. Some servers leave out a part of their certificate chain. Windows can often fetch the missing part by itself, and on Linux RE-MOCT does the same, from the address the certificate names, and then checks the whole chain. It does not do so where a proxy is set. Only Windows notices that a certificate has been revoked.</p>
+
 <p>Streaming is decoded and buffered off the UI thread through a lock-free ring, so radio playback never stutters the interface.</p>
 
 <!-- ── Scrobbling & Discord ── -->
+<p><img src="screenshots/radio-info.png" alt="RE-MOCT information panel for a radio station: cover art, stream format, sample rate, measured bitrate and the iHeartRadio station number" style="max-width:100%;height:auto"></p>
+
 <h2 id="scrobble" class="section-anchor">Scrobbling &amp; Presence</h2>
 
 <p>RE-MOCT reports what you play to the services you connect:</p>
@@ -772,7 +790,7 @@
   <div class="kb-row"><div class="kb-key">e</div><div class="kb-desc">10-band EQ pane (or tag edit when in track info)</div></div>
   <div class="kb-row"><div class="kb-key">v</div><div class="kb-desc">Visualizer</div></div>
   <div class="kb-row"><div class="kb-key">L</div><div class="kb-desc">Lyrics pane (requires .lrc file)</div></div>
-  <div class="kb-row"><div class="kb-key">i</div><div class="kb-desc">Track info pane</div></div>
+  <div class="kb-row"><div class="kb-key">i</div><div class="kb-desc">Track info pane; for radio also the station's number or ID</div></div>
   <div class="kb-row"><div class="kb-key">A</div><div class="kb-desc">About screen</div></div>
   <div class="kb-row"><div class="kb-key">X (Shift+X)</div><div class="kb-desc">Audio output device picker / switch output device pane</div></div>
   <div class="kb-row"><div class="kb-key">;</div><div class="kb-desc">Chapter list for the highlighted audiobook - Enter plays that chapter (, / . jump chapters in the playing track)</div></div>
@@ -811,7 +829,7 @@
 <div class="kb-group">Radio</div>
 <div class="kb">
   <div class="kb-row"><div class="kb-key">Ctrl+U</div><div class="kb-desc">Play a stream address</div></div>
-  <div class="kb-row"><div class="kb-key">Ctrl+E</div><div class="kb-desc">Record the playing stream</div></div>
+  <div class="kb-row"><div class="kb-key">Ctrl+E</div><div class="kb-desc">Record the playing stream (Opus, MP3, M4A, or as broadcast)</div></div>
   <div class="kb-row"><div class="kb-key">Ctrl+K</div><div class="kb-desc">iHeart: web player stream / raw broadcast</div></div>
   <div class="kb-row"><div class="kb-key">F6</div><div class="kb-desc">iHeart: when to return to the live edge</div></div>
 </div>
@@ -852,11 +870,11 @@ eq_9=9
 rip_formats=flac,mp3
 flac_level=5
 mp3=V2
-track=C:\Users\david\Music\Cyndi Lauper\She's So Unusual\02 Cyndi Lauper - Girls Just Want to Have Fun.flac
-recent=C:\Users\david\Music\Cornershop\Sleep On The Left Side - Brimful Of Asha\03 Cornershop - Brimful Of Asha (Norman Cook Original Radio Edit Remix).flac
-fav=c:\users\david\Music\re-moct\Charli xcx - BRAT (2024)\11 - Apple.opus
+track=C:\Users\you\Music\Cyndi Lauper\She's So Unusual\02 Cyndi Lauper - Girls Just Want to Have Fun.flac
+recent=C:\Users\you\Music\Cornershop\Sleep On The Left Side - Brimful Of Asha\03 Cornershop - Brimful Of Asha (Norman Cook Original Radio Edit Remix).flac
+fav=c:\users\you\Music\re-moct\Charli xcx - BRAT (2024)\11 - Apple.opus
 bookmark=D:\Music
-stat=c:\users\david\Music\UB40\Labour of Love\06 UB40 - Red, Red Wine.flac|33|1781584506</pre>
+stat=c:\users\you\Music\UB40\Labour of Love\06 UB40 - Red, Red Wine.flac|33|1781584506</pre>
 
 <p><code>volume</code> is a fraction from 0 to 1. <code>repeat_mode</code> is 0 off, 1 one track, 2 all. <code>crossfade</code> is in seconds, 0 being off. The equalizer is ten separate <code>eq_0</code>-<code>eq_9</code> keys rather than one list.</p>
 
@@ -888,7 +906,7 @@ ctest --test-dir build --output-on-failure</pre>
 <p>The single-header dependencies (miniaudio, nlohmann/json) and the vendored MD5 are checked into the repo - no separate download step. Binary output: <code>build/bin/remoct</code> (or <code>remoct.exe</code>), with the streaming plugin beside it in <code>build/bin/plugins/</code>.</p>
 
 <hr>
-<p style="font-size:11px; color:var(--muted); text-align:center">RE-MOCT v1.6.4 &nbsp;·&nbsp; C++20 &nbsp;·&nbsp; Built with PDCursesMod (Windows) / ncursesw (Linux), miniaudio, TagLib &nbsp;·&nbsp; <a href="https://github.com/RadMageIRL/re-moct" style="color:var(--accent)">github.com/RadMageIRL/re-moct</a></p>
+<p style="font-size:11px; color:var(--muted); text-align:center">RE-MOCT v1.6.5 &nbsp;·&nbsp; C++20 &nbsp;·&nbsp; Built with PDCursesMod (Windows) / ncursesw (Linux), miniaudio, TagLib &nbsp;·&nbsp; <a href="https://github.com/RadMageIRL/re-moct" style="color:var(--accent)">github.com/RadMageIRL/re-moct</a></p>
 
 </main>
 </div>

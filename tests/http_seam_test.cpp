@@ -146,6 +146,33 @@ int main() {
     CHECK(core::urlIsSecureScheme("https://itunes.apple.com/search")              == true);
     CHECK(core::urlIsSecureScheme("")                                             == false);
 
+    // ---- (8a) an address goes out without its '#' part, and with everything else ----
+    {
+        const std::string a = "https://me:p%23w@host:8000/a%23b/c.mp3?x=%23&t=q%2B%3D%3D&u=http://z/";
+        CHECK(core::urlWithoutFragment(a) == a);
+        CHECK(core::urlWithoutFragment(a + "#") == a);
+        CHECK(core::urlWithoutFragment(a + "#one?two=3#four") == a);
+        CHECK(core::urlWithoutFragment("http://host/;#.mp3") == "http://host/;");
+        CHECK(core::urlWithoutFragment("").empty() && core::urlWithoutFragment("#x").empty());
+    }
+
+    // ---- (8b) why a certificate was refused, from either library's number ----
+    {
+        using F = core::CertFault;
+        CHECK(core::certFaultFromWinInet(12037) == F::Date);      CHECK(core::certFaultFromWinInet(12038) == F::Name);
+        CHECK(core::certFaultFromWinInet(12045) == F::Untrusted); CHECK(core::certFaultFromWinInet(12170) == F::Revoked);
+        for (unsigned long e : {12055ul, 12057ul, 12169ul}) CHECK(core::certFaultFromWinInet(e) == F::Other);
+        for (unsigned long e : {0ul, 12002ul, 12007ul, 12029ul, 12031ul, 12157ul}) CHECK(core::certFaultFromWinInet(e) == F::None);   // no network error is one
+        for (long v : {9L, 10L}) CHECK(core::certFaultFromVerify(v, true) == F::Date);
+        for (long v : {0L, 1L, 62L}) CHECK(core::certFaultFromVerify(v, true) == F::Name);
+        for (long v : {18L, 19L, 27L}) CHECK(core::certFaultFromVerify(v, true) == F::Untrusted);
+        for (long v : {2L, 20L, 21L}) CHECK(core::certFaultFromVerify(v, true) == F::Issuer);
+        CHECK(core::certFaultFromVerify(23, true) == F::Revoked); CHECK(core::certFaultFromVerify(26, true) == F::Other);
+        for (long v : {0L, 10L, 20L}) CHECK(core::certFaultFromVerify(v, false) == F::Other);   // another TLS library has other numbers
+        CHECK(core::HttpResponse{}.cert == F::None && !*core::certFaultText(F::None));
+        for (F f : {F::Date, F::Name, F::Untrusted, F::Revoked, F::Other, F::Issuer}) CHECK(std::string(core::certFaultText(f)).find("certificate") != std::string::npos);
+    }
+
     // ---- (9) RedirectPolicy default is FollowAll (byte-identical to old follow=true) ----
     {
         core::HttpRequest rq;

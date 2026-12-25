@@ -51,6 +51,14 @@ core::HttpResponse HostServiceSession::fetch(const core::HttpRequest& req) {
     res.read_error = out.read_error != 0;
     res.truncated  = out.truncated  != 0;
     res.status     = out.status;
+    if (!res.ok && out.status < 0) {
+        res.status = 0;
+        res.cert = out.status == REMOCT_CERT_DATE      ? core::CertFault::Date
+                 : out.status == REMOCT_CERT_NAME      ? core::CertFault::Name
+                 : out.status == REMOCT_CERT_UNTRUSTED ? core::CertFault::Untrusted
+                 : out.status == REMOCT_CERT_ISSUER    ? core::CertFault::Issuer
+                 : out.status == REMOCT_CERT_REVOKED   ? core::CertFault::Revoked : core::CertFault::Other;
+    }
     if (out.body && out.body_len) res.body.assign(out.body, out.body_len);
     if (out.final_url)            res.final_url = out.final_url;
 

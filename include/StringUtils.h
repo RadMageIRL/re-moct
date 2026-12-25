@@ -84,13 +84,18 @@ inline bool looksLikeRealTrack(const std::string& artist, const std::string& tra
     if (t == "live") return false;   // "<station> - LIVE" floor (exact match; spares songs like "Live and Let Die")
     static const char* junk[] = {
         "ad|", "ad |", "commercial break", "commercial-break",
-        "advertisement", "station id", "station-id", "spot block", "spotblock"
+        "advertisement", "station id", "station-id", "spot block", "spotblock",
+        "song_spot=", "spotinstanceid=", "text=\""          // iHeart's raw attribute lists
     };
     for (const char* j : junk)
         if (a.find(j) != std::string::npos || t.find(j) != std::string::npos)
             return false;
     return true;
 }
+
+// A title that arrived with bytes nobody could read carries U+FFFD. It is good enough to
+// look at, not to be sent to a listening history.
+inline bool hasDamagedText(const std::string& s) { return s.find("\xEF\xBF\xBD") != std::string::npos; }
 
 // ─── Wide string conversion ───────────────────────────────────────────────────
 // Windows: MultiByteToWideChar (UTF-16, the baseline - astral glyphs become

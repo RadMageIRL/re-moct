@@ -13,6 +13,7 @@
 #include "PluginHostServices.h"
 #include "StreamPluginAdapter.h"
 #include "core/remoct_plugin.h"
+#include "hls_fixture.h"
 
 #include <cstdio>
 #include <cstring>
@@ -158,6 +159,49 @@ int main() {
             CHECK(!ps.supportsEncodedCapture(), "slice-A fixture: Copy unavailable (per-fn null)");
             CHECK(ps.encodedCaps() == 0, "slice-A fixture: encoded_caps -> 0");
             ps.close();
+        }
+        // stream_info (1.6.5): reach, null and size checks, and nothing known before open.
+        {
+            RemoctPlugin old = *d;
+            old.struct_size = (uint32_t)offsetof(RemoctPlugin, stream_info);
+            RemoctPlugin none = *d;
+            none.stream_info = nullptr;
+            RemoctPlugin full = *d;
+            full.stream_info = [](void*, RemoctStreamInfo* o) -> int32_t { o->format = REMOCT_FORMAT_AAC; o->sample_rate = 48000; return 1; };
+            RemoctPlugin oldfull = full;
+            oldfull.struct_size = old.struct_size;
+            CHECK(core::PluginSource(d, svc.table()).streamInfo().format == 0, "stream_info: nothing before open");
+            CHECK(core::PluginSource(&old, svc.table()).streamInfo().format == 0, "stream_info: 1.6.4 plugin");
+            CHECK(core::PluginSource(&none, svc.table()).streamInfo().format == 0, "stream_info: null");
+            CHECK(core::PluginSource(&full, svc.table()).streamInfo().sample_rate == 48000, "stream_info: passed on");
+            CHECK(core::PluginSource(&oldfull, svc.table()).streamInfo().format == 0, "stream_info: not read past struct_size");
+            RemoctStreamInfo small{}; small.struct_size = 8; small.format = 77;
+            void* self = d->create(svc.table(), nullptr);
+            CHECK(d->stream_info(self, &small) == 0 && small.format == 77, "stream_info: a smaller struct is not written");
+            CHECK(d->stream_info(self, nullptr) == 0, "stream_info: null out");
+            // An older host has a struct without the station's number.
+            RemoctStreamInfo older{}; older.struct_size = (uint32_t)offsetof(RemoctStreamInfo, provider); older.format = 77; older.provider = 88; older.station_id = 99;
+            CHECK(d->stream_info(self, &older) == 0 && older.format == 0 && older.provider == 88 && older.station_id == 99, "stream_info: a host without the station's number is not written past its end");
+            d->destroy(self);
+        }
+        // The station's number: iHeart's own, for as long as that station is open.
+        {
+            struct Radio final : core::IHttp {
+                core::HttpResponse fetch(const core::HttpRequest& q) override {
+                    core::HttpResponse r; r.final_url = q.url; r.ok = true; r.status = 404;
+                    if (q.url.find(".m3u8") != std::string::npos) { r.status = 200; r.body = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:7\n#EXTINF:1,\na\n#EXTINF:1,\nb\n"; }
+                    if (q.url.size() > 2 && q.url[q.url.size() - 2] == '/') { r.status = 200; const auto a = encodeAdtsSine(2, 440, 0.3); r.body.assign(a.begin(), a.end()); }
+                    return r;
+                }
+            } radio;
+            core::HostServices rs(radio); core::PluginSource ps(d, rs.table());
+            CHECK(ps.streamInfo().provider == REMOCT_PROVIDER_NONE && ps.streamInfo().station_id == 0, "station id: none before open");
+            CHECK(ps.open("https://stream.revma.ihrhls.com/zc4366/hls.m3u8"), "station id: an iHeart station opens");
+            CHECK(ps.streamInfo().provider == REMOCT_PROVIDER_IHEART && ps.streamInfo().station_id == 4366, "station id: iHeart's own");
+            CHECK(ps.open("https://stream.revma.ihrhls.com/zc1469/hls.m3u8") && ps.streamInfo().station_id == 1469, "station id: follows the station");
+            CHECK(ps.open("http://fake.local/x/other.m3u8") && ps.streamInfo().station_id == 0 && ps.streamInfo().provider == REMOCT_PROVIDER_NONE, "station id: none for another provider");
+            CHECK(ps.open("https://stream.revma.ihrhls.com/zc4366/hls.m3u8"), "station id: and back"); ps.close();
+            CHECK(ps.streamInfo().station_id == 0, "station id: gone when closed");
         }
         // old host + new plugin: not literally runnable here, but pinned by
         // the layout static_asserts above (the v1 prefix an old host reads is

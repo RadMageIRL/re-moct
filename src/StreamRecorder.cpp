@@ -3,6 +3,7 @@
 // file except push() runs on the recorder's own worker thread (or the UI
 // thread for start/stop/onTitle, which never touch audio or files).
 #include "StreamRecorder.h"
+#include "core/remoct_plugin.h"   // REMOCT_CODEC_*
 #include "IEncoder.h"
 #include "FrameSync.h"     // copy mode: frame parse (abi-cluster slice B)
 #include "MuxWriter.h"     // copy mode: MP3 append / ADTS->M4A mux writers
@@ -444,6 +445,20 @@ std::string StreamRecorder::cutBasePath() const {
     return station_dir_ + kSep + sanitizePathComponent(name);
 }
 
+// The name of a cut that ends in the middle of a song. A rename replaces a file of that name
+// without a word, so an earlier cut of the same song gets a number here, as at the opening.
+static std::string partialStem(const std::string& path, const std::string& ext, const std::vector<std::string>& exts) {
+    const std::string base = path.substr(0, path.size() - ext.size()) + " (partial)";
+    std::string stem = base;
+    for (int n = 2; ; ++n) {
+        bool clash = false;
+        std::error_code ec;
+        for (const std::string& e : exts) if (fs::exists(stem + e, ec)) { clash = true; break; }
+        if (!clash) return stem;
+        stem = base + " (" + std::to_string(n) + ")";
+    }
+}
+
 bool StreamRecorder::openCut() {
     ParsedTitle p = parseNowPlaying(cut_raw_);
     cut_artist_ = p.artist; cut_title_ = p.title;
@@ -614,12 +629,16 @@ void StreamRecorder::rollCut(bool partial_tail) {
         // The session-stop cut is partial (stopped mid-song): rename AFTER
         // tagging so the suffix survives. The first cut's suffix was already
         // in the name at open; don't double-mark.
+        std::string stem;                                  // one name for all formats of the cut
+        if (partial_tail && !cut_is_ad_ && !outs_.empty() &&
+            outs_[0].path.find(" (partial)") == std::string::npos) {
+            std::vector<std::string> exts;
+            for (auto& o : outs_) exts.push_back(ripFormatRow(o.fmt)->ext);
+            stem = partialStem(outs_[0].path, exts[0], exts);
+        }
         for (auto& o : outs_) {
-            if (partial_tail && !cut_is_ad_ &&
-                o.path.find(" (partial)") == std::string::npos) {
-                const std::string ext = ripFormatRow(o.fmt)->ext;
-                std::string np = o.path.substr(0, o.path.size() - ext.size())
-                               + " (partial)" + ext;
+            if (!stem.empty()) {
+                const std::string np = stem + ripFormatRow(o.fmt)->ext;
                 std::error_code ec;
                 fs::rename(o.path, np, ec);
                 if (!ec) o.path = np;
@@ -879,8 +898,7 @@ void StreamRecorder::rollCopyCut(bool partial_tail) {
         if (partial_tail && !cut_is_ad_ &&
             copy_path_.find(" (partial)") == std::string::npos) {
             const std::string ext = (copy_codec_ == 2) ? ".m4a" : ".mp3";
-            std::string np = copy_path_.substr(0, copy_path_.size() - ext.size())
-                           + " (partial)" + ext;
+            const std::string np = partialStem(copy_path_, ext, {ext}) + ext;
             std::error_code ec;
             fs::rename(copy_path_, np, ec);
             if (!ec) copy_path_ = np;
@@ -927,6 +945,7 @@ void StreamRecorder::copyLoop() {
     std::vector<uint8_t> chunk(64 * 1024);  // per-pull scratch
     uint64_t skip_left = 0;                 // in-stream ID3v2 remainder to drop
     int32_t  codec = 0;                     // latched from the pull's codec_out
+    uint64_t cut_kind = 0;                  // rate, channels and AAC profile of the open file
     bool     healthy = true;
 
     auto adoptIfCutEmpty = [&]() {
@@ -942,6 +961,13 @@ void StreamRecorder::copyLoop() {
         cut_raw_ = pending_raw_;
         split_pending_.store(false, std::memory_order_release);
         hold_armed_ = false;
+    };
+    // The format changed: this file ends here, in the middle of a song or in the hold after a
+    // title. A title that waited for the end of the hold belongs to the next file.
+    auto rollForFormat = [&]() {
+        rollCopyCut(true);
+        hold_armed_ = false;
+        adoptIfCutEmpty();
     };
 
     while (healthy) {
@@ -959,6 +985,19 @@ void StreamRecorder::copyLoop() {
 
         int32_t c = 0, disc = 0;
         uint32_t got = opt_.pull(chunk.data(), (uint32_t)chunk.size(), &c, &disc);
+        if (c != 0 && codec != 0 && c != codec) {
+            // The station changed its format. A file holds one, so close this one.
+            if (cut_open_) rollForFormat();
+            buf.clear();
+            skip_left = 0;
+        }
+        if (c == REMOCT_CODEC_OTHER) {
+            // Ogg or FLAC. The file so far is whole; there is nothing to copy from here on.
+            if (cut_open_) rollForFormat();
+            std::lock_guard<std::mutex> lk(cuts_mtx_);
+            error_ = "this format cannot be copied as broadcast, choose Opus, MP3 or M4A";
+            break;
+        }
         if (c != 0) codec = c;
         if (disc) {
             // The gap sits at the APPEND point: buffered bytes are pre-gap
@@ -989,7 +1028,21 @@ void StreamRecorder::copyLoop() {
                 ? framesync::adtsParse(buf.data() + pos, avail, fi)
                 : framesync::mp3Parse(buf.data() + pos, avail, fi);
             if (!hdr) { ++pos; continue; }             // resync scan, byte-wise
+            // A file holds one sample rate and one channel count. When they change, believe it
+            // only if the next frame says the same, and go on in a new file.
+            const uint64_t kind = (uint64_t)fi.sample_rate << 16 | fi.channels << 8 | fi.aac_profile;
+            if (cut_open_ && cut_frames_ > 0 && kind != cut_kind) {
+                if (avail < (size_t)fi.frame_len + 10) break;
+                framesync::FrameInfo nx;
+                const uint8_t* q = buf.data() + pos + fi.frame_len;
+                const size_t   m = avail - fi.frame_len;
+                const bool same = (codec == 2 ? framesync::adtsParse(q, m, nx) : framesync::mp3Parse(q, m, nx)) &&
+                    kind == ((uint64_t)nx.sample_rate << 16 | nx.channels << 8 | nx.aac_profile);
+                if (!same && !framesync::id3v2Size(q, m)) { ++pos; continue; }
+                rollForFormat();
+            }
             if (avail < fi.frame_len) break;           // incomplete: await bytes
+            cut_kind = kind;
 
             if (!cut_open_ && !openCopyCut(codec)) {
                 failCopyCut("cannot open output file");
@@ -1005,8 +1058,11 @@ void StreamRecorder::copyLoop() {
             pos += fi.frame_len;
             cut_frames_ += fi.samples;
             total_frames_.fetch_add(fi.samples, std::memory_order_relaxed);
-            if (copy_sr_.load(std::memory_order_relaxed) != fi.sample_rate)
+            if (const uint32_t was = copy_sr_.load(std::memory_order_relaxed); was != fi.sample_rate) {
+                if (was) total_frames_.store(total_frames_.load(std::memory_order_relaxed) * fi.sample_rate / was,
+                                             std::memory_order_relaxed);   // the elapsed time stays right
                 copy_sr_.store(fi.sample_rate, std::memory_order_relaxed);
+            }
 
             if (hold_armed_) {
                 hold_frames_left_ = (hold_frames_left_ > fi.samples)

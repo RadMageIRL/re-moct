@@ -6,6 +6,14 @@
 > **Author:** (RadMageIRL)
 > **Status:** Implemented & verified against live Z100 (WHTZ-FM, iHeart station 1469)
 
+> **Correction, December 2026.** This is a report from June 2026, and I keep it as I wrote it. Read these parts differently today:
+>
+> - **There are four sources, not three.** Timed ID3 is the fourth: the second ID3 tag of a segment carries title and artist on the stations I checked, along with promos and boundary markers (section 1).
+> - **`currentTrackMeta` identifies songs again**, but only while RE-MOCT plays the digital stream. That is the timeline it describes. For the raw stream section 5 still holds.
+> - **The in-band manifest is not always right.** A spot marker can sit on top of a real song, and `song_spot` alone does not separate ads from station promos. The program also reads `spotInstanceId` now, and neither field is a published format.
+> - **The ~85 s lead is what I measured on Z100 in June 2026.** It is not a constant.
+> - **The code excerpts are older than the program.** Do not copy the `j.value("field", default)` calls in section 5: they throw when the field is there and holds `null`, and in RE-MOCT up to 1.6.4 such a call could end the program. Check the type first, as the example in [iheart-metadata.md](../iheart-metadata.md) does.
+
 A field report on how RE-MOCT identifies, plays, and labels iHeartRadio stations - including the two distinct streams iHeart serves, the anonymous handshake that unlocks the ad-reduced "web player" rendition, why the now-playing metadata behaves the way it does, and the diagnostic harness that let us prove all of it. Written to be shared: every claim here came from a probe or a captured log, not from assumption.
 
 ---

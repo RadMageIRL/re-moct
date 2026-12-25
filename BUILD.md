@@ -137,7 +137,10 @@ the Linux build - renders with the terminal emulator's font. See the README sect
      libasound2-dev libpulse-dev libsystemd-dev
    ```
 
-   `libcurl` backs the HTTP seam; `libnotify` backs desktop notifications;
+   `libcurl` backs the HTTP seam. It has to be the OpenSSL variant: with the headers of
+   OpenSSL, which come with `libcurl4-openssl-dev`, RE-MOCT completes certificate chains that a
+   server sent incompletely. CMake says "Certificate chains: OpenSSL" and its version. Without
+   them it warns and builds a player that refuses such servers. `libnotify` backs desktop notifications;
    `libasound2`/`libpulse` are miniaudio's runtime audio backends (loaded via `dlopen`);
    `libsystemd` (sd-bus) backs MPRIS OS media control. The opus/vorbis/wavpack
    `-dev` packages back the extra playback decoders and the Opus/WavPack rip and

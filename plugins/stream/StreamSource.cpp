@@ -1,9 +1,11 @@
 #include "StreamSource.h"
+#include "RadioText.h"
 #include "Log.h"
 #include "Version.h"     // REMOCT_VERSION (single source) for the raw ICY/HLS User-Agent
 #include "StringUtils.h"
 #include "HlsPrime.h"    // hlsFirstMusicBoundary - prime-to-music-boundary scan (clip fix)
 #include "IHeartDeepLog.h"
+#include "core/remoct_plugin.h"   // REMOCT_PROTO_*, REMOCT_FORMAT_*
 #include "PortUtil.h"   // sleepMs/tickMs - expand to the baseline ::Sleep/::GetTickCount on Windows
 #include <cstring>
 #include <algorithm>
@@ -17,6 +19,7 @@
 // seam. curl CONNECT_ONLY gives TCP(+TLS); the ICY request/response and the
 // byte stream are spoken by hand so the pull-read shape stays verbatim.
 #include <curl/curl.h>
+#include "TlsChain.h"
 #include <poll.h>
 #include <mutex>
 #endif
@@ -66,6 +69,26 @@ static constexpr int kHandshakeIoMs    = 8000;  // ICY request send + response-h
 static constexpr int kIcyReadIdleMs    = 8000;  // mid-stream: dry socket -> treat as stream end
 static constexpr int kHlsFetchMs       = 8000;  // manifest / segment GET
 
+static const char* kindName(sniff::Kind k) {
+    switch (k) {
+    case sniff::Kind::AAC:  return "AAC";
+    case sniff::Kind::MPEG: return "MP3";
+    case sniff::Kind::Loas: return "AAC in LOAS";
+    case sniff::Kind::Ogg:  return "Ogg";
+    case sniff::Kind::Flac: return "FLAC";
+    default:                return "?";
+    }
+}
+
+sniff::Kind StreamSource::kindOf(Codec c) {
+    return c == Codec::AAC ? sniff::Kind::AAC : c == Codec::Ogg ? sniff::Kind::Ogg
+         : c == Codec::FLAC ? sniff::Kind::Flac : c == Codec::LOAS ? sniff::Kind::Loas : sniff::Kind::MPEG;
+}
+StreamSource::Codec StreamSource::codecOf(sniff::Kind k) {
+    return k == sniff::Kind::AAC ? Codec::AAC : k == sniff::Kind::Ogg ? Codec::Ogg
+         : k == sniff::Kind::Flac ? Codec::FLAC : k == sniff::Kind::Loas ? Codec::LOAS : Codec::MP3;
+}
+
 // ─── Lifecycle ────────────────────────────────────────────────────────────────
 
 bool StreamSource::open(const std::string& url) {
@@ -79,42 +102,294 @@ bool StreamSource::open(const std::string& url) {
     playing_.store(false);
     position_sec_.store(0);
     frames_drained_.store(0);
-    ring_write_.store(0);
-    ring_read_.store(0);
-    { std::lock_guard<std::mutex> lk(now_playing_mtx_); now_playing_.clear(); np_pub_q_.clear(); np_published_.clear(); }
+    ring_.drop();                  // nothing of the last station; the reader moves itself on
+    { std::lock_guard<std::mutex> lk(now_playing_mtx_); now_playing_.clear(); np_pub_q_.clear(); np_published_.clear(); iheart_art_.clear(); }
     id3_hold_.reset();             // producer-thread state; the producer is joined here
     id3_logged_.clear();
 
-    // Codec choice by URL (content-type sniffing is a later refinement).
-    std::string lower = url;
-    for (char& c : lower) c = (char)std::tolower((unsigned char)c);
-    codec_ = (lower.find(".aac") != std::string::npos || lower.find("aac") != std::string::npos)
-             ? Codec::AAC : Codec::MP3;
-
-    // HLS detection: an .m3u8 is a manifest, not a byte stream. Route it through
-    // the segment pump (mode_=HLS) and force the AAC worker - iHeart segments are
-    // raw ADTS, so the existing FDK decode/resample path handles them unchanged.
-    if (lower.find(".m3u8") != std::string::npos) {
-        mode_  = Mode::HLS;
-        codec_ = Codec::AAC;
-    } else {
-        mode_ = Mode::Continuous;
+    // iHeart gives every station two addresses, .../zc<id> and .../zc<id>/hls.m3u8. The
+    // titles of the first are raw attribute lists, ads and promos included, and they
+    // would be scrobbled. The second has the now-playing ladder behind it, so use that.
+    if (IHeartRadio::isIHeartUrl(url_) && url_.find(".m3u8") == std::string::npos) {
+        url_.erase(std::min(url_.find_first_of("?#"), url_.size()));
+        while (!url_.empty() && url_.back() == '/') url_.pop_back();
+        url_ += "/hls.m3u8";
     }
+    std::string lower = url_;
+    for (char& c : lower) c = (char)std::tolower((unsigned char)c);
+    // The address is only a first guess, for a stream whose bytes and declared type both
+    // say nothing. An .m3u8 is a manifest, so it goes through the segment pump; a manifest
+    // behind any other address is found by its first bytes.
+    mode_  = lower.find(".m3u8") != std::string::npos ? Mode::HLS : Mode::Continuous;
+    codec_ = mode_ == Mode::HLS || lower.find("aac") != std::string::npos ? Codec::AAC : Codec::MP3;
 
-    if (!connect()) {              // initial connection on the caller thread
-        setLastError("connection failed");
-        slog("open: connect FAILED url=%s", url.c_str());
+    station_id_.store(0, std::memory_order_release);
+    hls_first_ = true; hls_finite_ = hls_any_ = false; hls_denied_ = 0;
+    fatal_.clear(); why_.clear();
+    heard_ = tried_other_ = restart_ = quiet_over_ = false;
+    recovers_ = reconnects_ = wrong_ = empty_segs_ = 0;
+    setInfo({});
+
+    if (!connectAndDetect()) {     // initial connection on the caller thread
+        setLastError(!fatal_.empty() ? fatal_ : !why_.empty() ? why_ : "connection failed");
+        slog("open: FAILED (%s) type=\"%s\" url=%s", lastError().c_str(), content_type_.c_str(), url.c_str());
         disconnect();
         return false;
     }
-    slog("open: connect OK codec=%s url=%s",
-         codec_ == Codec::AAC ? "AAC" : "MP3", url.c_str());
-
-    if (codec_ == Codec::AAC)
-        producer_thread_ = std::thread(&StreamSource::producerWorkerAAC, this);
-    else
-        producer_thread_ = std::thread(&StreamSource::producerWorker, this);
+    slog("open: connect OK codec=%s url=%s", kindName(kindOf(codec_)), url.c_str());
+    producer_thread_ = std::thread(&StreamSource::producerMain, this);
     return true;
+}
+
+// ─── What the stream really carries ───────────────────────────────────────────
+// Over half of the AAC stations in the directory have no "aac" in the address, some MP3
+// mounts do, and a few servers declare the wrong type. So:
+//   1. every new connection is read until its frames or its container are certain, and
+//      those bytes are played, not dropped;
+//   2. where they stay unclear, the declared type and then the address pick the decoder;
+//   3. the decoder has to confirm it. When it gives no frame for a while, or the bytes
+//      keep saying something else, the other decoder takes over with the same bytes.
+// All of it is bounded: a stream that cannot be played ends with a reason.
+
+static constexpr size_t   kDetectBytes = 16 * 1024;   // enough for four frames of anything
+static constexpr uint32_t kDetectMs    = 10000;
+static constexpr size_t   kQuietAac    = 32 * 1024;   // about 2 s at 128 kbps
+static constexpr size_t   kQuietMp3    = 80 * 1024;   // dr_mp3 may read 32 KB before its first frame
+static constexpr size_t   kQuietBox    = 64 * 1024;   // Ogg, FLAC: look again this often ...
+static constexpr size_t   kQuietBoxMax = 8u << 20;    // ... and give up here. A header can hold a cover image
+static constexpr uint32_t kQuietMs     = 20000;       // a cover image between songs is no failure
+static constexpr int      kMaxRecovers = 4;
+static constexpr uint32_t kHlsStallMs  = 120000;      // a playlist that no longer moves
+
+bool StreamSource::connectAndDetect() {
+    why_.clear();
+    if (!connect()) return false;
+    // iHeart segments are always ADTS, so that path is left exactly as it was.
+    if (mode_ == Mode::HLS && is_iheart_) return true;
+    if (!detectFormat()) return false;
+    if (mode_ == Mode::Continuous && sniff::container(peek_.data(), peek_.size()) == sniff::Kind::Hls) {
+        slog("format: a manifest behind a plain address, switching to HLS");
+        disconnect();
+        mode_ = Mode::HLS; codec_ = Codec::AAC; is_iheart_ = false;
+        return connect() && detectFormat();
+    }
+    return true;
+}
+
+static std::string oggProblem(const std::string& codec) {
+    return codec.empty() ? "Ogg streams without Vorbis, Opus or FLAC are not supported" : "Ogg " + codec + " streams are not supported";
+}
+
+bool StreamSource::detectFormat() {
+    using sniff::Kind;
+    std::vector<uint8_t> got;
+    Kind k = Kind::Undecided, box = Kind::Undecided;
+    size_t limit = kDetectBytes;
+    bool tagged = false;
+    std::string inside;                                // the codec in an Ogg stream
+    const uint32_t t0 = port::tickMs();
+    detecting_ = true; detect_ms_ = t0;
+    while (got.size() < limit && !stop_.load() && port::tickMs() - t0 < kDetectMs) {
+        const size_t at = got.size();
+        got.resize(at + 1024);
+        const uint32_t n = readNet(got.data() + at, 1024);
+        got.resize(at + n);
+        if (n == 0) break;
+        if (!tagged && got.size() >= 10) {             // a tag with a cover image can be long
+            tagged = true;
+            limit += std::min<size_t>(framesync::id3v2Size(got.data(), got.size()), 4u << 20);
+        }
+        if (limit > kDetectBytes && got.size() < limit - kDetectBytes + 1024) continue;
+        box = sniff::container(got.data(), got.size());
+        if (box == Kind::Playlist && got.size() < 4096) continue;   // it may still turn out to be HLS
+        if (box == Kind::Ogg && got.size() < 8192 && oggc::look(got.data(), got.size(), inside) < 0) continue;
+        if (box != Kind::Undecided) break;
+        const size_t skip = std::min(limit - kDetectBytes, got.size());
+        k = sniff::frames(got.data() + skip, got.size() - skip).kind;
+        if (k != Kind::Undecided) break;
+    }
+    detecting_ = false;
+    peek_ = std::move(got);
+    peek_pos_ = 0;
+    peek_tee_ = true;
+    if (box == Kind::Ogg && oggc::look(peek_.data(), peek_.size(), inside) == 0) why_ = oggProblem(inside);
+    else why_ = sniff::unsupported(box);
+    if (!why_.empty()) {
+        slog("format: %s, type=\"%s\"", why_.c_str(), content_type_.c_str());
+        return false;
+    }
+    if (!fatal_.empty()) return false;
+
+    const Kind said = sniff::contentType(content_type_);
+    const Kind addr = kindOf(codec_);
+    if (box == Kind::Ogg || box == Kind::Flac) k = box;
+    const Kind use  = k != Kind::Undecided ? k : said != Kind::Undecided ? said : addr;
+    if (k != Kind::Undecided && said != Kind::Undecided && said != k)
+        slog("format: MISMATCH, declared \"%s\", the stream is %s; playing it as %s", content_type_.c_str(), kindName(k), kindName(k));
+    slog("format: %s by %s, type=\"%s\", first guess %s", kindName(use),
+         k != Kind::Undecided ? "bytes" : said != Kind::Undecided ? "type" : "address", content_type_.c_str(), kindName(addr));
+    codec_ = codecOf(use);
+    return true;
+}
+
+// Run the producer again as k, starting with the bytes the current decoder made nothing of.
+void StreamSource::useKind(sniff::Kind k, size_t from, const char* how) {
+    const Codec to = codecOf(k);
+    slog("format: %s (%s), decoding %zu bytes again as %s", to == codec_ ? "decoder restarted" : "CHANGED", how,
+         quiet_.size() - from, kindName(k));
+    std::vector<uint8_t> b(quiet_.begin() + (std::ptrdiff_t)from, quiet_.end());
+    b.insert(b.end(), peek_.begin() + (std::ptrdiff_t)peek_pos_, peek_.end());
+    peek_tee_ = to != codec_;                          // the recorder threw them away as the old format
+    peek_ = std::move(b); peek_pos_ = 0;
+    codec_ = to;
+    quiet_.clear(); quiet_total_ = 0;
+    wrong_ = 0;
+    meas_bits_ = meas_secs_ = 0;
+    setInfo({});
+    tee_discont_.store(true, std::memory_order_relaxed);
+    restart_ = true;
+}
+
+// Called when a whole kQuiet... of bytes brought no frame.
+void StreamSource::judgeQuiet() {
+    const bool boxed = codec_ == Codec::Ogg || codec_ == Codec::FLAC || codec_ == Codec::LOAS;
+    const size_t tail = quiet_.size() > kDetectBytes ? quiet_.size() - kDetectBytes : 0;
+    const sniff::Run r = sniff::frames(quiet_.data() + tail, quiet_.size() - tail);
+    sniff::Kind box = sniff::Kind::Undecided;
+    const size_t at = sniff::findBox(quiet_.data(), quiet_.size(), box);
+    if (at < quiet_.size() && box != kindOf(codec_)) {
+        if (++recovers_ <= kMaxRecovers) { useKind(box, at, "a new stream begins"); return; }
+    } else if (r.kind != sniff::Kind::Undecided) {
+        if (++recovers_ <= kMaxRecovers) { useKind(r.kind, tail + r.at, "no audio from the decoder"); return; }
+    } else if (!boxed && !heard_ && !tried_other_) {
+        tried_other_ = true;
+        useKind(codec_ == Codec::AAC ? sniff::Kind::MPEG : sniff::Kind::AAC, 0, "trying the other decoder");
+        return;
+    } else if (port::tickMs() - quiet_ms_ < kQuietMs && (!boxed || quiet_total_ < kQuietBoxMax)) {
+        quiet_.erase(quiet_.begin(), quiet_.begin() + (std::ptrdiff_t)tail);
+        return;
+    }
+    slog("format: no frame in %zu bytes, giving up on this connection", quiet_total_);
+    if (!heard_) {
+        fatal_ = "no playable audio in this stream";
+        if (!content_type_.empty()) fatal_ += " (" + radioText(content_type_) + ")";
+    } else {
+        reconnects_ += 3;                              // a reconnect may help, but not ten times
+        why_ = "the stream carries no playable audio any more";
+        restart_ = false;
+    }
+    quiet_.clear(); quiet_total_ = 0;
+    quiet_over_ = true;
+}
+
+// The decoder gave a frame, so the format is right. format: REMOCT_FORMAT_*, 0 = not known.
+void StreamSource::frameHeard(int format, int rate, int channels, double bits, double secs) {
+    heard_ = true;
+    tried_other_ = false;
+    reconnects_ = recovers_ = empty_segs_ = 0;
+    if (codec_ == Codec::AAC || codec_ == Codec::MP3) {
+        const sniff::Run r = sniff::frames(quiet_.data(), quiet_.size());
+        if (r.kind != sniff::Kind::Undecided && r.kind != kindOf(codec_)) {
+            // A decoder can make a stray frame out of the wrong format. Two reads in a row that
+            // say so are no accident.
+            if (++wrong_ >= 2) { useKind(r.kind, r.at, "the frames say so"); return; }
+        } else if (r.kind != sniff::Kind::Undecided) {
+            wrong_ = 0;
+            if (secs == 0) { bits = r.bits; secs = r.secs; }
+        }
+    }
+    StreamInfo i = streamInfo();
+    meas_bits_ += bits; meas_secs_ += secs;
+    if (secs > 0 && meas_secs_ >= 5) i.kbps_measured = (int)(meas_bits_ / meas_secs_ / 1000 + 0.5);
+    if (meas_secs_ >= 60) { meas_bits_ /= 2; meas_secs_ /= 2; }         // follow a station that changes
+    // The beginning of another kind of stream may have come with the last of this one. It is
+    // needed to decode the new one, so it stays.
+    sniff::Kind box = sniff::Kind::Undecided;
+    const size_t at = sniff::findBox(quiet_.data(), quiet_.size(), box);
+    quiet_.erase(quiet_.begin(), quiet_.begin() + (std::ptrdiff_t)(box == kindOf(codec_) ? quiet_.size() : at));
+    quiet_total_ = quiet_.size();
+    if (format)       i.codec = format;
+    if (rate > 0)     i.rate = rate;
+    if (channels > 0) i.channels = channels;
+    if (!i.codec) return;                              // MPEG audio, and no header seen yet
+    i.protocol = mode_ == Mode::HLS ? REMOCT_PROTO_HLS : icy_ ? REMOCT_PROTO_ICY : REMOCT_PROTO_HTTP;
+    i.kbps_advertised = advertised_kbps_;
+    setInfo(i);
+}
+
+bool StreamSource::nap(uint32_t ms) {
+    for (const uint32_t t0 = port::tickMs(); port::tickMs() - t0 < ms;) {
+        if (stop_.load()) return false;
+        port::sleepMs(20);
+    }
+    return !stop_.load();
+}
+
+// The source gave no bytes. Either another decoder is wanted, or the connection is gone:
+// then connect again, with a growing pause, and look at the format again, because the
+// station may have come back as something else.
+//
+// prebuffered_ is deliberately NOT cleared here. It used to be, and that is what made
+// every drop audible: it gated readFrames into silence the instant the producer decided
+// to reconnect, so the ~6 s already in the ring was never played. readFrames drains the
+// cushion and drops back to buffering by itself when the ring runs dry, which covers a
+// short outage completely.
+StreamSource::Then StreamSource::readEnded() {
+    if (stop_.load()) return Then::Stop;
+    quiet_over_ = false;
+    if (restart_) { restart_ = false; return Then::Restart; }
+    if (fatal_.empty()) {
+        tee_discont_.store(true, std::memory_order_relaxed);   // copy tee resyncs
+        const Codec was = codec_;
+        std::string why = why_;
+        for (;;) {
+            disconnect();
+            setInfo({});
+            if (++reconnects_ > (heard_ ? 10 : 3)) {
+                fatal_ = !why.empty() ? why : heard_ ? "stream lost (max reconnect attempts)" : "the station sent no audio";
+                break;
+            }
+            slog("producer: read ended -> reconnect (attempt %d)", reconnects_);
+            if (!nap(500u * (uint32_t)reconnects_)) return Then::Stop;             // linear backoff
+            if (connectAndDetect()) {
+                quiet_.clear(); quiet_total_ = 0;
+                meas_bits_ = meas_secs_ = 0;
+                // Reconnected: drop whatever the ring still holds from before the drop, so
+                // live audio does not resume behind up to ~6 s of replayed history.
+                //
+                // AT RECONNECT, NOT AT TEARDOWN, and the difference is the whole point.
+                // The ad re-pin path clears at teardown because it has no outage - it
+                // chose to jump, and its buffered audio is the ad being skipped. A network
+                // drop DOES have an outage, and its buffered audio is the last few seconds
+                // of the programme, which the listener has not heard yet and has every
+                // reason to want.
+                //
+                // ringFlush, NOT ringClear: the latter also snaps the now-playing label,
+                // which is an HLS re-pin concern and freezes an ICY title permanently.
+                if (!hls_finite_) ringFlush();                 // a recording goes on where it stopped
+                return codec_ == was ? Then::Go : Then::Restart;
+            }
+            if (stop_.load()) return Then::Stop;
+            if (!fatal_.empty()) break;
+            why = why_;
+        }
+    }
+    // Let the listener hear what is still buffered, also when that is less than it takes to
+    // start: no more will come. readFrames clears prebuffered_ when dry.
+    if (ringAvailable() > 0) prebuffered_.store(true);
+    while (prebuffered_.load() && ringAvailable() > 0) if (!nap(50)) return Then::Stop;
+    slog("producer: stopped (%s)", fatal_.c_str());
+    setLastError(fatal_);
+    return Then::Stop;
+}
+
+void StreamSource::producerMain() {
+    quiet_.clear(); quiet_total_ = 0;
+    meas_bits_ = meas_secs_ = 0;
+    while (codec_ == Codec::AAC || codec_ == Codec::LOAS ? producerWorkerAAC() : codec_ == Codec::MP3 ? producerWorker() : producerWorkerBox()) {}
+    disconnect();
+    setInfo({});
+    playing_.store(false);
 }
 
 void StreamSource::close() {
@@ -124,6 +399,9 @@ void StreamSource::close() {
     // then tears its own resources down. (Promptly interrupting a fully stalled
     // connection is a later hardening item - see note in producerWorker.)
     if (producer_thread_.joinable()) producer_thread_.join();
+    // A second session may still be opening on a thread of its own, and that thread uses this object.
+    while (stg_opening_.load()) { staging_->setStop(true); port::sleepMs(5); }
+    station_id_.store(0, std::memory_order_release);
     playing_.store(false);
     prebuffered_.store(false);
 }
@@ -142,7 +420,10 @@ namespace {
 // TU carries its own (thread-safe since curl 7.84; a second init is refcounted).
 std::once_flag g_icy_curl_init;
 void icyEnsureCurlInit() {
-    std::call_once(g_icy_curl_init, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
+    std::call_once(g_icy_curl_init, [] {
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+        tlschain::logTo() = +[](const std::string& s) { slog("tls: %s", s.c_str()); };
+    });
 }
 
 // Wait one slice for the connection's socket. Timeout/EINTR both mean "try the
@@ -175,6 +456,10 @@ bool icySendAll(CURL* h, const std::string& data, const std::atomic<bool>& stop)
 struct IcyHop {
     CURL*       easy = nullptr;   // owned by the caller on ok
     int         metaint = 0;
+    std::string content_type;
+    int         kbps = 0;         // icy-br
+    bool        icy = false;
+    std::string why;              // what the listener reads when the hop fails
     std::string leftover;         // bytes received PAST the header terminator = body offset 0..n
     std::string redirect;         // raw Location value when the hop 3xx'd
     bool        ok = false;       // 200 reached, easy/metaint/leftover valid
@@ -193,9 +478,17 @@ bool icyHop(const std::string& url, const std::atomic<bool>& stop, IcyHop& out) 
     // connection - the server just closes. Without ALPN it must assume
     // HTTP/1.1. (Probe finding, 2026-07-03 - see the design doc.)
     curl_easy_setopt(h, CURLOPT_SSL_ENABLE_ALPN, 0L);
-    CURLcode rc = curl_easy_perform(h);
+    tlschain::Report chain;
+    CURLcode rc = tlschain::perform(h, [&] { return stop.load(); }, nullptr, &chain);
     if (rc != CURLE_OK) {
         slog("icy connect: %s (%s)", curl_easy_strerror(rc), url.c_str());
+        if (rc == CURLE_PEER_FAILED_VERIFICATION) {
+            long result = 0;
+            curl_easy_getinfo(h, CURLINFO_SSL_VERIFYRESULT, &result);
+            const curl_version_info_data* v = curl_version_info(CURLVERSION_NOW);
+            out.why = core::certFaultText(chain.verify ? core::certFaultFromVerify(chain.verify, true)
+                    : core::certFaultFromVerify(result, v && v->ssl_version && std::strstr(v->ssl_version, "OpenSSL")));
+        }
         curl_easy_cleanup(h);
         return false;
     }
@@ -286,6 +579,9 @@ bool icyHop(const std::string& url, const std::atomic<bool>& stop, IcyHop& out) 
     }
     if (!ok200) {
         slog("icy connect: unexpected status \"%s\"", sl.c_str());
+        const size_t sp = sl.find(' ');
+        if (const int code = sp == std::string::npos ? 0 : std::atoi(sl.c_str() + sp + 1); code >= 400 && code < 600)
+            out.why = "the station answered HTTP " + std::to_string(code);
         curl_easy_cleanup(h);
         return false;
     }
@@ -300,6 +596,9 @@ bool icyHop(const std::string& url, const std::atomic<bool>& stop, IcyHop& out) 
 
     out.easy     = h;
     out.metaint  = std::atoi(hdrval("icy-metaint").c_str());
+    out.content_type = hdrval("content-type");
+    out.kbps     = std::atoi(hdrval("icy-br").c_str());
+    out.icy      = lh.find("\nicy-") != std::string::npos || lh.rfind("icy ", 0) == 0;
     out.leftover = hdr.substr(term + tlen);               // body offset 0..n - MUST be preserved
     out.ok       = true;
     return true;
@@ -333,11 +632,24 @@ bool StreamSource::connect() {
                   INTERNET_FLAG_PRAGMA_NOCACHE | INTERNET_FLAG_KEEP_CONNECTION;
     // Ask the server to interleave Shoutcast/Icecast now-playing metadata.
     const char* icy_hdr = "Icy-MetaData: 1\r\n";
-    hConn_ = InternetOpenUrlA(hInet_, url_.c_str(), icy_hdr, (DWORD)-1L, flags, 0);
+    hConn_ = InternetOpenUrlA(hInet_, core::urlWithoutFragment(url_).c_str(), icy_hdr, (DWORD)-1L, flags, 0);
     if (!hConn_) {
+        const DWORD err = GetLastError();
+        why_ = core::certFaultText(core::certFaultFromWinInet(err));
+        slog("connect: failed, error %lu", (unsigned long)err);
         InternetCloseHandle(hInet_);
         hInet_ = nullptr;
         return false;
+    }
+
+    // An error page is no audio. Shoutcast 1 answers "ICY 200 OK", which has no usable
+    // status here, so only a clear error counts.
+    DWORD status = 0, slen = sizeof(status), sidx = 0;
+    if (HttpQueryInfoA(hConn_, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &slen, &sidx) &&
+        status >= 400 && status < 600) {
+        why_ = "the station answered HTTP " + std::to_string(status);
+        slog("connect: HTTP %lu", (unsigned long)status);
+        return false;                    // disconnect() is the caller's, as for every failure
     }
 
     // icy-metaint = audio bytes between metadata blocks (absent/0 = no metadata).
@@ -346,6 +658,23 @@ bool StreamSource::connect() {
     DWORD qlen = sizeof(qbuf), qidx = 0;
     if (HttpQueryInfoA(hConn_, HTTP_QUERY_CUSTOM, qbuf, &qlen, &qidx))
         icy_metaint_ = atoi(qbuf);
+    icy_ = icy_metaint_ > 0;
+    advertised_kbps_ = 0;
+    for (const char* h : {"icy-br", "icy-name"}) {
+        char  v[64] = "";
+        std::snprintf(v, sizeof(v), "%s", h);
+        DWORD vlen = sizeof(v) - 1, vidx = 0;
+        if (!HttpQueryInfoA(hConn_, HTTP_QUERY_CUSTOM, v, &vlen, &vidx)) {
+            if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) icy_ = true;     // a long name is a name
+            continue;
+        }
+        icy_ = true;
+        if (h[4] == 'b') advertised_kbps_ = std::atoi(v);
+    }
+    char  tbuf[128] = "";
+    DWORD tlen = sizeof(tbuf), tidx = 0;
+    content_type_ = HttpQueryInfoA(hConn_, HTTP_QUERY_CONTENT_TYPE, tbuf, &tlen, &tidx) ? tbuf : "";
+    peek_.clear(); peek_pos_ = 0;
     icy_counter_ = icy_metaint_;
     raw_buf_.clear();
     raw_pos_ = 0;
@@ -359,7 +688,7 @@ bool StreamSource::connect() {
     std::string cur = url_;
     for (int hops = 0; ; ++hops) {
         IcyHop hop;
-        if (!icyHop(cur, stop_, hop)) return false;
+        if (!icyHop(cur, stop_, hop)) { why_ = hop.why; return false; }
         if (!hop.redirect.empty()) {
             if (hops >= 5) { slog("connect: redirect cap exceeded"); return false; }
             cur = hlsResolveUrl(cur, hop.redirect);       // absolute passes through
@@ -370,6 +699,10 @@ bool StreamSource::connect() {
         // guards (rawRead's and onRead's hConn_ null checks) work unmodified.
         hConn_       = hop.easy;                          // hInet_ stays inert on Linux
         icy_metaint_ = hop.metaint;
+        content_type_ = hop.content_type;
+        advertised_kbps_ = hop.kbps;
+        icy_ = hop.icy || hop.metaint > 0;
+        peek_.clear(); peek_pos_ = 0;
         // Post-connect state init, same as the Windows block above - except
         // raw_buf_ is primed with the bytes the header reader received past the
         // terminator: THE offset-0 invariant. The first byte rawRead ever
@@ -393,6 +726,7 @@ void StreamSource::disconnect() {
     // Slice 3: hConn_ holds the ICY twin's CURL easy handle (hInet_ is inert).
     if (hConn_) { curl_easy_cleanup(static_cast<CURL*>(hConn_)); hConn_ = nullptr; }
 #endif
+    hlsForgetKeys();
     hls_session_.reset();   // HLS: drop the keep-alive session (fresh one per
                             // re-handshake/re-pin - the lifetime the raw handle had)
 }
@@ -418,17 +752,25 @@ bool StreamSource::hlsEnsureSession() {
 // stop_ rides in as the request's cancel token - the transport polls it per chunk,
 // preserving the baseline's prompt mid-segment abort on stop.
 bool StreamSource::hlsHttpGet(const std::string& url, std::string* out_text,
-                              std::vector<uint8_t>* out_bytes, std::string* out_final_url) {
+                              std::vector<uint8_t>* out_bytes, std::string* out_final_url,
+                              const hls::Range& range) {
     if (!hls_session_) return false;
     core::HttpRequest req;
     req.url             = url;
     req.pragma_no_cache = true;                 // baseline INTERNET_FLAG_PRAGMA_NOCACHE
-    req.max_body        = 8u * 1024u * 1024u;   // baseline 8 MB cap-and-keep
+    req.max_body        = (is_iheart_ ? 8u : 32u) * 1024u * 1024u;   // cap-and-keep; with pictures a segment can be large
     req.cancel          = &http_cancel_;         // plain int32 flag; ABI cancel type
+    if (range.len)
+        req.headers.push_back({ "Range", "bytes=" + std::to_string(range.from) + "-" + std::to_string(range.from + range.len - 1) });
     core::HttpResponse res = hls_session_->fetch(req);
+    hls_status_ = res.ok ? res.status : 0;
 
     if (res.cancelled) return false;            // our own stop, not a network failure
-    if (!res.ok) { slog("hlsGet: open FAILED url=%s", url.c_str()); return false; }
+    if (!res.ok) {
+        if (res.cert != core::CertFault::None) why_ = core::certFaultText(res.cert);
+        slog("hlsGet: open FAILED%s%s url=%s", why_.empty() ? "" : ", ", why_.c_str(), url.c_str());
+        return false;
+    }
     if (res.read_error) {                       // baseline fails the call on a mid-body error
         slog("hlsGet: read err url=%s", url.c_str());
         return false;
@@ -438,6 +780,10 @@ bool StreamSource::hlsHttpGet(const std::string& url, std::string* out_text,
         return false;
     }
     if (res.truncated) slog("hlsGet: oversized body, abort");   // cap-and-keep, as baseline
+    if (range.len && res.status != 206) {       // the server sent all of it
+        if (range.from >= res.body.size()) { slog("hlsGet: no byte range from this server"); return false; }
+        res.body = res.body.substr((size_t)range.from, (size_t)range.len);
+    }
 
     if (out_final_url)                          // URL after redirects (token lives here)
         *out_final_url = res.final_url.empty() ? url : res.final_url;
@@ -497,7 +843,7 @@ bool StreamSource::hlsResolveMaster() {
         slog("hlsResolveMaster: GET master FAILED"); return false;
     }
     if (body.find("#EXT-X-STREAM-INF") != std::string::npos) {        // master w/ variants
-        std::string variant = hlsFirstUri(body);
+        std::string variant = is_iheart_ ? hlsFirstUri(body) : hls::pickVariant(body);
         if (variant.empty()) { slog("hlsResolveMaster: no variant URI"); return false; }
         hls_.variant_url = hlsResolveUrl(final_url, variant);
         slog("hlsResolveMaster: variant=%s", hls_.variant_url.c_str());
@@ -508,7 +854,7 @@ bool StreamSource::hlsResolveMaster() {
         slog("hlsResolveMaster: unrecognized body (%zu bytes)", body.size());
         return false;
     }
-    hls_.last_seq = 0;                          // fresh session -> reset sequence baseline
+    hls_.last_seq = 0; hls_.any_seq = false;    // fresh session -> reset sequence baseline
     return true;
 }
 
@@ -524,6 +870,7 @@ bool StreamSource::hlsPollMedia() {
     p = body.find("#EXT-X-MEDIA-SEQUENCE:");
     if (p != std::string::npos) { media_seq = strtoull(body.c_str()+p+22, nullptr, 10); have_seq = true; }
 
+    hls_.ended = body.find("#EXT-X-ENDLIST") != std::string::npos;
     bool disc = body.find("#EXT-X-DISCONTINUITY") != std::string::npos;
 
     // Live-edge re-pin (digital only). An iHeart ad pod begins with a
@@ -574,34 +921,32 @@ bool StreamSource::hlsPollMedia() {
             hls_repin_cooldown_until_ = port::tickMs() + 90000;   // ~one ad pod
             slog("hlsPollMedia: AD-ONSET discontinuity -> requesting live-edge re-pin");
         } else if (!hls_repin_armed_ &&
-                   (long)(port::tickMs() - hls_repin_cooldown_until_) >= 0) {
+                   (int32_t)(port::tickMs() - hls_repin_cooldown_until_) >= 0) {
             hls_repin_armed_ = true;
             slog("hlsPollMedia: live-edge re-pin re-armed (cooldown elapsed)");
         }
     }
 
-    uint64_t seq = media_seq;                   // sequence of the first segment listed
-    int total = 0, new_count = 0;
-    size_t i = 0;
-    while (i < body.size()) {
-        size_t e = body.find('\n', i);
-        if (e == std::string::npos) e = body.size();
-        std::string line = body.substr(i, e - i);
-        while (!line.empty() && (line.back()=='\r'||line.back()==' '||line.back()=='\t')) line.pop_back();
-        size_t s = line.find_first_not_of(" \t");
-        std::string uri = (s == std::string::npos) ? "" : line.substr(s);
-        if (!uri.empty() && uri[0] != '#') {
-            total++;
-            if (!have_seq || seq > hls_.last_seq) {
-                hls_.pending.push_back(hlsResolveUrl(final_url, uri));
-                hls_.last_seq = seq;            // advance high-water mark
-                new_count++;
-            }
-            seq++;
-        }
-        i = e + 1;
+    int new_count = 0;
+    bool too_big = false;
+    std::vector<hls::Segment> list = hls::segments(body, media_seq, &too_big);
+    const int total = (int)list.size();
+    size_t taken = 0;
+    for (hls::Segment& g : list) {
+        if (too_big) break;
+        // Without a sequence number the first segment is number 0 (RFC 8216, 4.3.3.2).
+        if (hls_.any_seq && g.seq <= hls_.last_seq) continue;
+        hls_.any_seq = true;
+        hls_.last_seq = g.seq;                  // advance high-water mark
+        new_count++;
+        for (std::string* u : {&g.uri, &g.key.uri, &g.map.uri, &g.map.key.uri})
+            if (!u->empty()) *u = hlsResolveUrl(final_url, *u);
+        too_big = (taken += hls::bytes(g)) > hls::kMaxList;
+        hls_.pending.push_back(std::move(g));
     }
+    if (too_big) { fatal_ = "the playlist of this station is too large"; return false; }
     hls_.last_poll = port::tickMs();
+    if (new_count) hls_.last_new = hls_.last_poll;
     // Prime-to-music-boundary (clip fix): during a re-pin's connect poll only, record
     // where the first in-window ad->music boundary sits so hlsConnect can prime from
     // the song start. Gated on hls_priming_ so normal (non-connect) polls are untouched.
@@ -681,9 +1026,74 @@ bool StreamSource::hlsPollMedia() {
     return true;
 }
 
-bool StreamSource::hlsFetchSegment(const std::string& url, std::vector<uint8_t>& out) {
+void StreamSource::hlsForgetKeys() {
+    for (KeptKey& k : hls_keys_) aes::wipe(k.key.data(), k.key.size());
+    hls_keys_.clear();
+}
+
+// The key of an encrypted segment. Neither the key nor its address is ever logged.
+bool StreamSource::hlsKey(const std::string& url, aes::Block& out) {
+    for (const KeptKey& k : hls_keys_) if (k.url == url) { out = k.key; return true; }
+    if (!hls_session_) return false;
+    core::HttpRequest req;
+    req.url = url; req.pragma_no_cache = true; req.max_body = 1024; req.cancel = &http_cancel_;
+    core::HttpResponse res = hls_session_->fetch(req);
+    if (res.cancelled) return false;
+    const bool ok = res.ok && !res.read_error && res.status < 400 && res.body.size() == out.size();
+    if (ok) {
+        std::memcpy(out.data(), res.body.data(), out.size());
+        if (hls_keys_.size() >= 4) { aes::wipe(hls_keys_.front().key.data(), out.size()); hls_keys_.erase(hls_keys_.begin()); }
+        hls_keys_.push_back({ url, out });
+    } else {
+        why_ = res.status >= 400 ? "the station did not give out the key of this encrypted stream (HTTP " + std::to_string(res.status) + ")"
+             : res.cert != core::CertFault::None ? core::certFaultText(res.cert)
+                                 : "the key of this encrypted stream could not be read";
+    }
+    aes::wipe(res.body.data(), res.body.size());
+    slog("hlsKey: %s, HTTP %ld", ok ? "new key" : "NO key", res.status);
+    return ok;
+}
+
+bool StreamSource::hlsFetch(const std::string& url, const hls::Range& r, const hls::Key& k, const aes::Block& iv, std::vector<uint8_t>& out) {
+    if (!k.aes && !k.locked.empty()) {
+        const std::string how = " (" + radioText(k.locked).substr(0, 40) + ")";
+        fatal_ = k.licence ? "this station is protected" + how + " and plays only in its own player"
+                           : "this station uses an encryption that is not supported" + how;
+        slog("hls: %s", fatal_.c_str());
+        return false;
+    }
+    if (!hlsHttpGet(url, nullptr, &out, nullptr, r)) return false;
+    if (!k.aes) return true;
+    if (sniff::segment(out.data(), out.size())) { slog("hls: not encrypted, whatever the playlist says"); return true; }
+    if (k.bad_iv) slog("hls: the IV in the playlist is damaged, using the number of the segment");
+    aes::Block key{};
+    if (!hlsKey(k.uri, key)) return false;
+    // Padding that fits speaks for the key. Without it the data has to show that it is a segment:
+    // it may only have been cut short. What is in the segment is for hlsUnwrap to judge.
+    const bool fits = aes::cbcDecrypt(out, key, iv), ok = fits || sniff::segment(out.data(), out.size());
+    aes::wipe(key.data(), key.size());
+    if (ok && !fits) slog("hls: an encrypted segment without a proper end, %zu bytes used", out.size());
+    if (!ok) {
+        why_ = "this encrypted stream could not be decrypted with the station's key";
+        slog("hls: %s", why_.c_str());
+        hlsForgetKeys();                        // perhaps only out of date
+    }
+    return ok;
+}
+
+bool StreamSource::hlsFetchSegment(const hls::Segment& g, std::vector<uint8_t>& out) {
     out.clear();
-    if (!hlsHttpGet(url, nullptr, &out, nullptr)) { slog("hlsFetchSegment: FAILED url=%s", url.c_str()); return false; }
+    if (g.fresh || hls_.jump) mp4_.newTimeline();
+    hls_.jump = false;
+    if (!g.map.uri.empty() && (g.map.uri != hls_.map_uri || !(g.map.range == hls_.map_range))) {
+        std::vector<uint8_t> init, tags;
+        if (!hlsFetch(g.map.uri, g.map.range, g.map.key, hls::ivFor(g.map.key, g.seq), init)) { slog("hlsFetchSegment: no initialization section"); return false; }
+        if (sniff::isMp4(init.data(), init.size())) { mp4_lead_.clear(); mp4_.feed(init.data(), init.size(), mp4_lead_, tags); }
+        else { std::vector<uint8_t> none; ts_.feed(init.data(), init.size(), none, tags); }
+        hls_.map_uri = g.map.uri; hls_.map_range = g.map.range;
+        slog("hlsFetchSegment: initialization section, %zu bytes", init.size());
+    }
+    if (!hlsFetch(g.uri, g.range, g.key, hls::ivFor(g.key, g.seq), out)) { slog("hlsFetchSegment: FAILED url=%s", g.uri.c_str()); return false; }
     slog("hlsFetchSegment: %zu bytes", out.size());
     return true;
 }
@@ -735,7 +1145,11 @@ std::string StreamSource::hlsBuildDigitalUrl(const std::string& base, const std:
 bool StreamSource::hlsConnect() {
     if (!hlsEnsureSession()) { slog("hlsConnect: session FAILED"); return false; }
     std::string master = url_;          // the canonical zc####/hls.m3u8 the user pasted
+    content_type_.clear(); peek_.clear(); peek_pos_ = 0;
+    advertised_kbps_ = 0; icy_ = false;
+    ts_.reset(); mp4_.reset(); mp4_lead_.clear();
     hls_ = HlsState{};
+    hls_.last_new = port::tickMs();
     // Stream mode: try the digital (web-player, ad-reduced) rendition first when the
     // user prefers it on an iHeart URL; otherwise the raw broadcast. The actual
     // fallback decision is made after resolve+poll below.
@@ -777,6 +1191,7 @@ bool StreamSource::hlsConnect() {
     if (is_iheart_) {
         iheart_.setLogger([](const std::string& s){ slog("%s", s.c_str()); });
         iheart_.resolve(url_);   // sidecar-first; cheap; gives us stationName() for the ad label
+        station_id_.store(iheart_.stationId(), std::memory_order_release);
     }
     // Resolve + initial poll. If a requested DIGITAL attempt fails at any step, fall
     // back to the raw broadcast URL once, so a changed/blocked handshake degrades to
@@ -792,7 +1207,7 @@ bool StreamSource::hlsConnect() {
         hls_.master_url = master;
         hls_.variant_url.clear();
         hls_.pending.clear();
-        hls_.last_seq = 0;
+        hls_.last_seq = 0; hls_.any_seq = false;
         if (!hlsResolveMaster() || !hlsPollMedia()) {
             slog("hlsConnect: raw fallback also FAILED");
             return false;
@@ -820,7 +1235,14 @@ bool StreamSource::hlsConnect() {
         slog("hlsConnect: re-pin primed to music boundary (idx=%d) pending=%zu",
              hls_prime_boundary_, hls_.pending.size());
     }
-    if (!primed_boundary && hls_.pending.size() > 2)   // unchanged live-edge fallback
+    // A recording has its end and its beginning. An end tag on a later piece of a station is only
+    // what is left of a live window, and its older pieces are often gone.
+    if (hls_first_) hls_finite_ = hls_.ended && !is_iheart_ && !hls_.pending.empty() && hls_.pending.front().seq <= 1;
+    hls_first_ = false;
+    if (hls_finite_) {
+        if (hls_any_) std::erase_if(hls_.pending, [&](const hls::Segment& g) { return g.seq <= hls_got_; });
+        slog("hlsConnect: a finished recording, %zu segments to play", hls_.pending.size());
+    } else if (!primed_boundary && hls_.pending.size() > 2)   // unchanged live-edge fallback
         hls_.pending.erase(hls_.pending.begin(), hls_.pending.end() - 2);
     hls_priming_ = false;
     icy_metaint_ = 0;                   // HLS metadata isn't ICY - readAudio passes straight through
@@ -1168,7 +1590,7 @@ void StreamSource::updateIHeartNowPlaying(const std::string& body) {
     // differently depending on which transport carried the title. All three agree
     // now. The host folds at its draw sites (drawProgress, drawRecPanel).
     if (d.committed) {
-        std::string disp = d.newDisp;
+        std::string disp = radioText(d.newDisp);
         std::lock_guard<std::mutex> lk(now_playing_mtx_);
         if (disp != now_playing_) {
             now_playing_ = disp;
@@ -1214,7 +1636,7 @@ void StreamSource::serviceStaging() {
         // Arm while a commercial is airing on the primary (LIVE floor in digital
         // mode) and the cooldown has elapsed. One staging session per break.
         if (digital_active_.load() && ih_sm_.state() == IHNow::Live &&
-            (long)(now - stg_cooldown_until_) >= 0 &&
+            (int32_t)(now - stg_cooldown_until_) >= 0 &&
             !stg_opening_.load() && !staging_) {
             staging_ = std::make_unique<StreamSource>(true, *http_);  // is_lane_ = true; same injected transport
             staging_->setPreferDigital(true);
@@ -1312,42 +1734,115 @@ size_t StreamSource::hlsReadId3(const std::vector<uint8_t>& seg) {
 }
 
 uint32_t StreamSource::hlsRawRead(void* dst, uint32_t want) {
-    // 1. Serve from the current segment if bytes remain.
-    if (hls_.seg_pos < hls_.seg.size()) {
-        uint32_t avail = (uint32_t)(hls_.seg.size() - hls_.seg_pos);
-        uint32_t n = (want < avail) ? want : avail;
-        std::memcpy(dst, hls_.seg.data() + hls_.seg_pos, n);
-        hls_.seg_pos += n;
-        return n;
-    }
-    // 2. Current segment drained - make sure we have a pending segment to fetch.
-    int repoll_fail = 0;
-    while (hls_.pending.empty()) {
-        if (stop_.load()) return 0;
-        uint32_t since = port::tickMs() - hls_.last_poll;
-        if (since < (uint32_t)hls_.target_dur_ms) { port::sleepMs(50); continue; }   // pace polling
-        if (!hlsPollMedia()) {
-            // Variant GET failed - session token likely expired. Refresh via master.
-            if (!hlsResolveMaster() || !hlsPollMedia()) {
-                if (++repoll_fail >= 3) { slog("hlsRawRead: giving up after repoll failures"); return 0; }
-                if (stop_.load()) return 0;
-                port::sleepMs(300);
-            }
+    for (;;) {
+        // 1. Serve from the current segment if bytes remain.
+        if (hls_.seg_pos < hls_.seg.size()) {
+            uint32_t avail = (uint32_t)(hls_.seg.size() - hls_.seg_pos);
+            uint32_t n = (want < avail) ? want : avail;
+            std::memcpy(dst, hls_.seg.data() + hls_.seg_pos, n);
+            hls_.seg_pos += n;
+            return n;
         }
-        // If still empty, the live edge hasn't advanced yet - loop and wait.
+        // 2. Current segment drained - make sure we have a pending segment to fetch.
+        int repoll_fail = 0;
+        while (hls_.pending.empty()) {
+            if (stop_.load()) return 0;
+            if (hls_.ended) { fatal_ = "the stream has ended"; return 0; }
+            // Opening a station must not wait for a playlist that stands still.
+            if (detecting_ && port::tickMs() - detect_ms_ >= kDetectMs) return 0;
+            uint32_t since = port::tickMs() - hls_.last_poll;
+            if (since < (uint32_t)hls_.target_dur_ms) { port::sleepMs(50); continue; }   // pace polling
+            if (!hlsPollMedia()) {
+                // Variant GET failed - session token likely expired. Refresh via master.
+                if (!fatal_.empty()) return 0;
+                if (!hlsResolveMaster() || !hlsPollMedia()) {
+                    if (++repoll_fail >= 3 || !fatal_.empty()) { slog("hlsRawRead: giving up after repoll failures"); return 0; }
+                    if (stop_.load()) return 0;
+                    port::sleepMs(300);
+                }
+            } else if (hls_.pending.empty() && port::tickMs() - hls_.last_new > kHlsStallMs) {
+                fatal_ = "the station stopped sending new audio";
+                return 0;
+            }
+            // If still empty, the live edge hasn't advanced yet - loop and wait.
+        }
+        // 3. Fetch the next pending segment.
+        const hls::Segment next = std::move(hls_.pending.front());
+        hls_.pending.erase(hls_.pending.begin());
+        hls_.seg.clear(); hls_.seg_pos = 0;
+        // Each segment has its key, its number and its map from the playlist, so leaving one out
+        // changes nothing for the others.
+        if (next.gap) { hls_.jump = true; continue; }     // the station says itself that nothing is there
+        hls_status_ = 0;
+        if (!hlsFetchSegment(next, hls_.seg)) {
+            // The server answered, but does not have it (yet). Ask once more, then go on without it.
+            // Anything else, and three in a row, is for the reconnect.
+            const bool absent = !is_iheart_ && hls_status_ >= 400 && fatal_.empty() && why_.empty();
+            if (absent && !stop_.load() && nap(700) && !hlsFetchSegment(next, hls_.seg)) {
+                if (hls_status_ < 400 || !why_.empty() || !fatal_.empty()) return 0;
+                // For a recording: what is gone is not asked for again after a reconnect. A refusal may
+                // only mean that the address is too old, and a new playlist brings a new one: once.
+                if (hls_status_ == 404 || hls_status_ == 410 || (hls_status_ == 403 && hls_denied_ && next.seq <= hls_denied_)) { hls_any_ = true; hls_got_ = next.seq; }
+                else if (hls_status_ == 403) hls_denied_ = std::max(hls_denied_, next.seq);
+                if (++hls_.missed >= 3) return 0;
+                slog("hls: segment %llu is missing (HTTP %ld), going on with the next", (unsigned long long)next.seq, hls_status_);
+                hls_.seg.clear(); hls_.jump = true;
+                tee_discont_.store(true, std::memory_order_relaxed);
+                continue;
+            }
+            if (!absent || stop_.load()) return 0;
+        }
+        hls_.missed = 0;
+        hls_any_ = true; hls_got_ = next.seq;
+
+        // 4. Take the audio out of its container, if there is one. Then the leading ID3v2
+        //    tags: read them for now-playing text and start the byte stream behind them,
+        //    so that the decoder sees an audio frame first.
+        if (!hlsUnwrap()) return 0;
+        hls_.seg_pos = hlsReadId3(hls_.seg);
+        if (hls_.seg_pos >= hls_.seg.size() && ++empty_segs_ >= 5) {
+            slog("hlsRawRead: %d segments without audio", empty_segs_);
+            empty_segs_ = 0;
+            return 0;
+        }
     }
-    // 3. Fetch the next pending segment.
-    std::string next = hls_.pending.front();
-    hls_.pending.erase(hls_.pending.begin());
-    hls_.seg.clear(); hls_.seg_pos = 0;
-    if (!hlsFetchSegment(next, hls_.seg)) return 0;   // producer reconnect is the backstop
+}
 
-    // 4. Leading ID3v2 tags: read them for now-playing text, then start the byte
-    //    stream behind them, so that the decoder sees an ADTS frame first.
-    hls_.seg_pos = hlsReadId3(hls_.seg);
-
-    // 5. Recurse once to serve the freshly fetched segment.
-    return hlsRawRead(dst, want);
+// Packed audio (ADTS, MP3) passes through. MPEG-TS and fMP4 give their audio track, with the
+// station's ID3 tags in front, which is the shape of a packed segment.
+bool StreamSource::hlsUnwrap() {
+    std::vector<uint8_t>& s = hls_.seg;
+    if (sniff::isMp4(s.data(), s.size())) {
+        std::vector<uint8_t> audio = std::move(mp4_lead_), tags;
+        mp4_lead_.clear();
+        const int bad = mp4_.damaged(), jump = mp4_.jumps(), rep = mp4_.repeats();
+        mp4_.feed(s.data(), s.size(), audio, tags);
+        if (!mp4_.ready()) {
+            fatal_ = mp4_.encrypted() ? "this station is protected and plays only in its own player"
+                   : mp4_.cannot().empty() ? "HLS with fMP4 segments, but without their initialization section"
+                                           : "HLS with " + mp4_.cannot() + " is not supported";
+            slog("hlsUnwrap: %s", fatal_.c_str());
+            return false;
+        }
+        slog("hlsUnwrap: fMP4 %zu bytes -> audio %zu, tags %zu, damaged %d, time jumps %d, repeats %d", s.size(), audio.size(),
+             tags.size(), mp4_.damaged() - bad, mp4_.jumps() - jump, mp4_.repeats() - rep);
+        if (framesync::id3v2Size(tags.data(), tags.size())) audio.insert(audio.begin(), tags.begin(), tags.end());
+        s = std::move(audio);
+        return true;
+    }
+    if (s.empty() || (s[0] != 0x47 && ts::findSync(s.data(), s.size()) >= s.size())) return true;
+    std::vector<uint8_t> audio, tags;
+    if (!ts_.feed(s.data(), s.size(), audio, tags)) return true;
+    if (ts_.scrambled() || ts_.unsupported()) {
+        fatal_ = ts_.scrambled() ? "this station is protected and plays only in its own player"
+                                 : "HLS without an AAC or MP3 track is not supported";
+        slog("hlsUnwrap: %s", fatal_.c_str());
+        return false;
+    }
+    slog("hlsUnwrap: MPEG-TS %zu bytes -> audio %zu, tags %zu", s.size(), audio.size(), tags.size());
+    if (framesync::id3v2Size(tags.data(), tags.size())) audio.insert(audio.begin(), tags.begin(), tags.end());
+    s = std::move(audio);
+    return true;
 }
 
 bool StreamSource::hlsProbeTest(const std::string& master_url) {
@@ -1379,8 +1874,15 @@ uint32_t StreamSource::rawRead(void* dst, uint32_t want) {
     //    the IHttp seam. Baseline, verbatim. Linux twin = Phase 3 slice 3. ──
     if (raw_pos_ >= raw_buf_.size()) {
         if (stop_.load() || hConn_ == nullptr) return 0;
-        raw_buf_.assign(8192, 0);
-        DWORD got = 0;
+        // WinINet waits until the block is full, and at its time limit what came is lost. With
+        // 8 KB a slow station started late, and speech at 16 kbit/s came in lumps of four seconds.
+        DWORD size = 2048, got = 0;
+        if (detecting_) {                              // opening must not wait for a server that sends a few bytes a second
+            DWORD there = 0;
+            if (!InternetQueryDataAvailable(hConn_, &there, 0, 0) || there == 0) return 0;
+            size = std::min(size, there);
+        }
+        raw_buf_.assign(size, 0);
         if (!InternetReadFile(hConn_, raw_buf_.data(), (DWORD)raw_buf_.size(), &got) || got == 0) {
             raw_buf_.clear(); raw_pos_ = 0;
             return 0;
@@ -1436,6 +1938,7 @@ uint32_t StreamSource::rawRead(void* dst, uint32_t want) {
 bool StreamSource::rawReadExact(void* dst, uint32_t n) {
     uint8_t* p = static_cast<uint8_t*>(dst);
     while (n > 0) {
+        if (detecting_ && port::tickMs() - detect_ms_ >= 2 * kDetectMs) return false;
         uint32_t got = rawRead(p, n);
         if (got == 0) return false;   // stream ended mid-block
         p += got; n -= got;
@@ -1444,13 +1947,32 @@ bool StreamSource::rawReadExact(void* dst, uint32_t n) {
 }
 
 uint32_t StreamSource::readAudio(void* out, uint32_t want) {
+    if (restart_ || quiet_over_ || !fatal_.empty()) return 0;
+    uint32_t got;
+    if (peek_pos_ < peek_.size()) {
+        got = (uint32_t)std::min<size_t>(want, peek_.size() - peek_pos_);
+        std::memcpy(out, peek_.data() + peek_pos_, got);
+        peek_pos_ += got;
+        if (peek_tee_ && copyable()) teeWrite(out, got);
+    } else {
+        got = readNet(out, want);
+        if (copyable()) teeWrite(out, got);   // copy/remux tee: post-transport bytes, metaint stripped
+    }
+    if (got == 0) return 0;
+    if (quiet_total_ == 0) quiet_ms_ = port::tickMs();
+    const uint8_t* b = static_cast<const uint8_t*>(out);
+    quiet_.insert(quiet_.end(), b, b + got);
+    quiet_total_ += got;
+    if (quiet_.size() >= (codec_ == Codec::AAC ? kQuietAac : codec_ == Codec::MP3 ? kQuietMp3 : kQuietBox)) judgeQuiet();
+    return restart_ || quiet_over_ || !fatal_.empty() ? 0 : got;   // those bytes come again
+}
+
+uint32_t StreamSource::readNet(void* out, uint32_t want) {
     if (icy_metaint_ <= 0) {
         // No inline metadata - straight passthrough. HLS also lands here
         // (metaint 0): hlsRawRead already served post-ID3-strip bytes, so the
         // tee sees pure elementary stream on every path.
-        uint32_t got = rawRead(out, want);
-        teeWrite(out, got);            // copy/remux tee: post-transport bytes
-        return got;
+        return rawRead(out, want);
     }
 
     uint8_t* dst = static_cast<uint8_t*>(out);
@@ -1474,8 +1996,8 @@ uint32_t StreamSource::readAudio(void* out, uint32_t want) {
         if (got == 0) break;
         produced     += got;
         icy_counter_ -= (int)got;
+        if (detecting_ && port::tickMs() - detect_ms_ >= kDetectMs) break;
     }
-    teeWrite(out, produced);           // copy/remux tee: metaint already stripped
     return produced;
 }
 
@@ -1484,7 +2006,7 @@ uint32_t StreamSource::readAudio(void* out, uint32_t want) {
 // the reader detects being lapped and resyncs to the live tail.
 
 void StreamSource::teeWrite(const void* src, uint32_t n) {
-    if (n == 0 || !tee_armed_.load(std::memory_order_relaxed)) return;
+    if (n == 0 || !tee_armed_.load(std::memory_order_acquire)) return;   // pairs with setEncodedCapture
     const uint8_t* s = static_cast<const uint8_t*>(src);
     uint64_t w   = tee_w_.load(std::memory_order_relaxed);
     uint32_t off = (uint32_t)(w & (TEE_RING_BYTES - 1));
@@ -1543,10 +2065,8 @@ uint32_t StreamSource::readEncoded(uint8_t* dst, uint32_t cap,
 }
 
 int32_t StreamSource::encodedCaps() const {
-    // 1=REMOCT_CODEC_MP3, 2=REMOCT_CODEC_AAC_ADTS (remoct_plugin.h; the
-    // adapter is the ABI boundary - these values are pinned by contract).
     if (!producer_thread_.joinable()) return 0;   // what connect decided, 0 before
-    return codec_ == Codec::AAC ? 2 : 1;
+    return codec_ == Codec::AAC ? REMOCT_CODEC_AAC_ADTS : codec_ == Codec::MP3 ? REMOCT_CODEC_MP3 : REMOCT_CODEC_OTHER;
 }
 
 void StreamSource::parseIcyMetadata(const std::string& block) {
@@ -1556,19 +2076,23 @@ void StreamSource::parseIcyMetadata(const std::string& block) {
     auto e = block.find("';", p);
     if (e == std::string::npos) e = block.find('\'', p);
     if (e == std::string::npos) return;
-    std::string title = block.substr(p, e - p);
+    setTitle(block.substr(p, e - p), "icy");
+}
+
+void StreamSource::setTitle(const std::string& raw, const char* from) {
+    const std::string title = radioText(raw);
     {
         std::lock_guard<std::mutex> lk(now_playing_mtx_);
         if (title == now_playing_) return;    // unchanged
         now_playing_ = title;
     }
-    slog("icy: %s", title.c_str());
+    slog("%s: %s", from, title.c_str());
 }
 
 std::string StreamSource::nowPlaying() const {
     std::lock_guard<std::mutex> lk(now_playing_mtx_);
     uint32_t now = port::tickMs();
-    while (!np_pub_q_.empty() && (long)(now - np_pub_q_.front().releaseTick) >= 0) {
+    while (!np_pub_q_.empty() && (int32_t)(now - np_pub_q_.front().releaseTick) >= 0) {
         np_published_ = np_pub_q_.front().disp;
         np_pub_q_.pop_front();
     }
@@ -1612,16 +2136,65 @@ ma_result StreamSource::onRead(ma_decoder* dec, void* out, size_t toRead, size_t
     auto* self = static_cast<StreamSource*>(dec->pUserData);
     *bytesRead = 0;
 
-    if (self->stop_.load() || self->hConn_ == nullptr)
+    if (self->stop_.load() || (self->mode_ == Mode::Continuous && self->hConn_ == nullptr))
         return MA_AT_END;
 
-    uint32_t got = self->readAudio(out, (uint32_t)toRead);   // ICY metadata stripped here
-
-    *bytesRead = (size_t)got;
-    if (got == 0)
-        return MA_AT_END;           // server closed the stream - producer reconnects
-
+    while (self->mp3_ok_ == 0) {
+        if (self->mp3_turn_) return MA_AT_END;               // play out what is there; see mp3Scan
+        uint8_t in[8192];
+        const uint32_t got = self->readAudio(in, sizeof in); // ICY metadata stripped here
+        if (got == 0) return MA_AT_END;                      // server closed the stream - producer reconnects
+        self->mp3_in_.insert(self->mp3_in_.end(), in, in + got);
+        self->mp3Scan();
+    }
+    const size_t n = std::min(toRead, self->mp3_ok_);
+    std::memcpy(out, self->mp3_in_.data(), n);
+    self->mp3_in_.erase(self->mp3_in_.begin(), self->mp3_in_.begin() + (std::ptrdiff_t)n);
+    self->mp3_ok_ -= n;
+    *bytesRead = n;
     return MA_SUCCESS;
+}
+
+// Whole frames of one format go to the decoder, everything between them is left out. Where
+// the sample rate, the channels or the layer change, the bytes stop for this decoder.
+void StreamSource::mp3Scan() {
+    auto sig = [](const framesync::FrameInfo& f, const uint8_t* p) {
+        return f.sample_rate * 8 + f.channels * 2 + (((p[1] >> 1) & 3) == 2 ? 1 : 0);
+    };
+    std::vector<uint8_t>& b = mp3_in_;
+    auto leave = [&](size_t n) { b.erase(b.begin() + (std::ptrdiff_t)mp3_ok_, b.begin() + (std::ptrdiff_t)(mp3_ok_ + n)); };
+    while (!mp3_turn_) {
+        if (!mp3_sig_ && mp3_junk_ >= kDetectBytes) { mp3_ok_ = b.size(); return; }   // a kind we cannot parse: let the decoder try
+        const size_t left = b.size() - mp3_ok_;
+        const uint8_t* p = b.data() + mp3_ok_;
+        if (mp3_skip_) {
+            const size_t n = (size_t)std::min<uint64_t>(mp3_skip_, left);
+            leave(n); mp3_skip_ -= n;
+            if (mp3_skip_ || n == left) return;
+            continue;
+        }
+        if (left < 10) return;
+        if (const uint32_t tag = framesync::id3v2Size(p, left)) { mp3_skip_ = tag; continue; }
+        framesync::FrameInfo f, g;
+        bool ok = framesync::mp3Parse(p, left, f);
+        const uint32_t s = ok ? sig(f, p) : 0;
+        if (ok && (s != mp3_sig_ || mp3_junk_)) {      // believe it when another one like it follows
+            if (left < f.frame_len + 10) return;
+            const uint8_t* q = p + f.frame_len;
+            ok = framesync::id3v2Size(q, left - f.frame_len) || (framesync::mp3Parse(q, left - f.frame_len, g) && sig(g, q) == s);
+        }
+        if (!ok) {
+            size_t n = 1;
+            while (n < left && p[n] != 0xFF && p[n] != 'I') ++n;
+            leave(n); mp3_junk_ += n;
+            continue;
+        }
+        if (left < f.frame_len) return;
+        if (mp3_sig_ && s != mp3_sig_) { mp3_turn_ = true; mp3_next_ = s; return; }
+        mp3_sig_ = s; mp3_junk_ = 0;
+        mp3_bits_ += 8.0 * f.frame_len; mp3_secs_ += (double)f.samples / f.sample_rate;
+        mp3_ok_ += f.frame_len;
+    }
 }
 
 ma_result StreamSource::onSeek(ma_decoder* /*dec*/, ma_int64 /*offset*/, ma_seek_origin /*origin*/) {
@@ -1634,20 +2207,11 @@ ma_result StreamSource::onSeek(ma_decoder* /*dec*/, ma_int64 /*offset*/, ma_seek
 
 // ─── Producer thread ──────────────────────────────────────────────────────────
 
-void StreamSource::producerWorker() {
-    if (!initDecoder()) {
-        setLastError("decoder init failed");
-        slog("producer: initDecoder FAILED");
-        disconnect();
-        playing_.store(false);
-        return;
-    }
-    slog("producer: initDecoder OK");
-
+bool StreamSource::producerWorker() {
     constexpr ma_uint32 CHUNK = 4096;                  // frames per decode call
     std::vector<int16_t> pcm(CHUNK * CHANNELS);
-    int reconnect_attempts = 0;
-    bool logged_first = false;
+    bool again = false;
+    mp3Reset();
 
     while (!stop_.load()) {
         // abi-cluster keep-draining: while a recording is active the network
@@ -1659,99 +2223,71 @@ void StreamSource::producerWorker() {
             slog("producer: ad-onset live-edge re-pin -> re-handshake");
             tee_discont_.store(true, std::memory_order_relaxed);   // copy tee resyncs
             uninitDecoder();
+            mp3Reset();
             disconnect();
             prebuffered_.store(false);
             ringClear();                      // drop stale buffered audio: jump to live + avoid backpressure deadlock
             if (stop_.load()) break;
-            if (!connect() || !initDecoder()) { port::sleepMs(500); continue; }
+            if (!connect()) port::sleepMs(500);
             continue;
         }
 
-        // Backpressure: mirror CDSource - if the ring is over half full, let the
-        // consumer drain before decoding more.
-        if (ringAvailable() > RING_SIZE / 2) { port::sleepMs(10); continue; }
+        if (ringFull()) { port::sleepMs(10); continue; }
 
+        // The decoder exists only between a good connection and its end. Reading from one
+        // that a failed reconnect had already freed was a use after free until 1.6.4.
         ma_uint64 framesRead = 0;
-        ma_decoder_read_pcm_frames(&decoder_, pcm.data(), CHUNK, &framesRead);
-
-        if (!logged_first) { slog("producer: first read framesRead=%llu",
-                                  (unsigned long long)framesRead); logged_first = true; }
+        if (decoder_ready_ || initDecoder())
+            ma_decoder_read_pcm_frames(&decoder_, pcm.data(), CHUNK, &framesRead);
 
         if (framesRead > 0) {
             ringWrite(pcm.data(), (int)framesRead * CHANNELS);
             playing_.store(true);
-            if (!prebuffered_.load() && ringAvailable() >= PREBUFFER_SAMPLES) {
-                prebuffered_.store(true);
-                slog("producer: prebuffered (ring=%d)", ringAvailable());
-            }
-            reconnect_attempts = 0;
+            const double bits = mp3_bits_, secs = mp3_secs_;
+            mp3_bits_ = mp3_secs_ = 0;
+            frameHeard(!mp3_sig_ ? 0 : mp3_sig_ & 1 ? REMOCT_FORMAT_MP2 : REMOCT_FORMAT_MP3,
+                       (int)(mp3_sig_ / 8), (int)(mp3_sig_ >> 1 & 3), bits, secs);
+            if (!restart_) continue;
+        }
+
+        uninitDecoder();
+        if (mp3_turn_ && !restart_ && !quiet_over_ && fatal_.empty() && !stop_.load()) {
+            slog("producer: the frames change from %u to %u Hz, %u to %u channels", mp3_sig_ / 8, mp3_next_ / 8, mp3_sig_ >> 1 & 3, mp3_next_ >> 1 & 3);
+            mp3_turn_ = false; mp3_sig_ = mp3_next_;
+            mp3Scan();
             continue;
         }
-
-        // framesRead == 0 → stream ended or dropped. Tear down and reconnect.
-        slog("producer: framesRead=0 -> reconnect (attempt %d)", reconnect_attempts + 1);
-        if (stop_.load()) break;
-        tee_discont_.store(true, std::memory_order_relaxed);   // copy tee resyncs
-        uninitDecoder();
-        disconnect();
-
-        if (++reconnect_attempts > 10) {
-            setLastError("stream lost (max reconnect attempts)");
-            playing_.store(false);
-            break;
-        }
-        // prebuffered_ is deliberately NOT cleared here. It used to be, and that
-        // is what made every drop audible: it gated readFrames into silence the
-        // instant the producer decided to reconnect, so the ~6 s already in the
-        // ring was never played. readFrames ALREADY handles this correctly on its
-        // own - its underrun arm drops back to buffering when the ring genuinely
-        // runs dry. Letting it do that drains the cushion first, which covers a
-        // short outage completely: the retry starts at 500 ms and the ring holds
-        // seconds, so the listener never learns it happened.
-        port::sleepMs(500 * reconnect_attempts);               // linear backoff
-        if (stop_.load()) break;
-        if (!connect() || !initDecoder()) continue;    // keep retrying until cap
-        // Reconnected: drop whatever the ring still holds from before the drop,
-        // so live audio does not resume behind up to ~6 s of replayed history.
-        //
-        // AT RECONNECT, NOT AT TEARDOWN, and the difference is the whole point.
-        // The ad re-pin path above clears at teardown because it has no outage -
-        // it chose to jump, and its buffered audio is the ad being skipped. A
-        // network drop DOES have an outage, and its buffered audio is the last
-        // few seconds of the programme, which the listener has not heard yet and
-        // has every reason to want. Same invariant in both places (the ring never
-        // carries audio across a discontinuity into live playback); different
-        // moment, because the events differ in exactly that way.
-        //
-        // ringFlush, NOT ringClear: the latter also snaps the now-playing label,
-        // which is an HLS re-pin concern and freezes an ICY title permanently.
-        ringFlush();
+        const Then t = readEnded();
+        if (t == Then::Go) { mp3Reset(); continue; }
+        again = t == Then::Restart;
+        break;
     }
-
     uninitDecoder();
-    disconnect();
-    playing_.store(false);
+    return again;
 }
 
 // ─── AAC producer (FDK-AAC, ADTS transport) ───────────────────────────────────
 
-void StreamSource::producerWorkerAAC() {
-    aac_dec_ = aacDecoder_Open(TT_MP4_ADTS, 1);
+bool StreamSource::producerWorkerAAC() {
+    const bool loas = codec_ == Codec::LOAS;
+    aac_dec_ = aacDecoder_Open(loas ? TT_MP4_LOAS : TT_MP4_ADTS, 1);
     if (!aac_dec_) {
         setLastError("aacDecoder_Open failed");
         slog("producerAAC: aacDecoder_Open FAILED");
-        disconnect();
-        playing_.store(false);
-        return;
+        return false;
     }
+    bool again = false;
+    // xHE-AAC brings its loudness along, and the library would turn it down to the level of
+    // television. The other stations are played as they come, so this one is, too.
+    if (loas) aacDecoder_SetParam(aac_dec_, AAC_DRC_REFERENCE_LEVEL, -1);
+    double bits = 0, secs = 0;                       // for LOAS, whose frames nobody else counts
     slog("producerAAC: decoder open OK");
 
     static constexpr int NETBUF  = 8192;
     static constexpr int OUT_MAX = 8 * 2048 * 2;     // >> one HE-AAC frame (2048) * 2ch
-    std::vector<uint8_t> net(NETBUF);
+    std::vector<uint8_t> net(loas ? NETBUF + 3 : NETBUF);   // the longest unit has 8194 bytes
     std::vector<INT_PCM> out(OUT_MAX);
     UINT bytes_in_buf       = 0;
-    int  reconnect_attempts = 0;
     bool logged_first       = false;
 
     while (!stop_.load()) {
@@ -1771,45 +2307,44 @@ void StreamSource::producerWorkerAAC() {
             bytes_in_buf = 0;                 // fresh session - drop stale partial frame
             continue;
         }
-        if (ringAvailable() > RING_SIZE / 2) { port::sleepMs(10); continue; }   // backpressure
+        if (ringFull()) { port::sleepMs(10); continue; }   // backpressure
+
+        // LOAS goes to the library in whole units: it loses frames when a unit comes in pieces.
+        UINT unit = 0;
+        if (loas) {
+            UINT skip = 0;
+            while (skip < bytes_in_buf && (net[skip] != 0x56 || (skip + 1 < bytes_in_buf && (net[skip + 1] & 0xE0) != 0xE0))) ++skip;
+            if (skip) { bytes_in_buf -= skip; std::memmove(net.data(), net.data() + skip, bytes_in_buf); }
+            if (bytes_in_buf >= 3) unit = ((net[1] & 0x1Fu) << 8 | net[2]) + 3;
+            if (unit > bytes_in_buf) unit = 0;
+        }
 
         // Top up the network buffer (append after any carried-over leftover).
-        if (bytes_in_buf < NETBUF) {
-            uint32_t got = readAudio(net.data() + bytes_in_buf, NETBUF - bytes_in_buf);
+        if (bytes_in_buf < net.size() && !unit) {
+            uint32_t got = readAudio(net.data() + bytes_in_buf, (uint32_t)net.size() - bytes_in_buf);
             if (got == 0) {
-                slog("producerAAC: read ended -> reconnect (attempt %d)", reconnect_attempts + 1);
-                if (stop_.load()) break;
-                tee_discont_.store(true, std::memory_order_relaxed);   // copy tee resyncs
-                disconnect();
-                if (++reconnect_attempts > 10) {
-                    setLastError("stream lost (max reconnect attempts)");
-                    playing_.store(false);
-                    break;
-                }
-                // Not cleared here either - see producerWorker: readFrames drains
-                // the cushion and drops to buffering on real underrun by itself.
-                port::sleepMs(500 * reconnect_attempts);
-                if (stop_.load()) break;
-                if (!connect()) continue;
-                bytes_in_buf = 0;            // fresh connection - drop stale partial frame
-                ringFlush();                 // and drop pre-drop audio: see producerWorker
-                continue;
+                const Then t = readEnded();
+                if (t == Then::Go) { bytes_in_buf = 0; continue; }   // fresh connection - drop stale partial frame
+                again = t == Then::Restart;
+                break;
             }
-            bytes_in_buf += (UINT)got;
-            reconnect_attempts = 0;
+            bytes_in_buf += (UINT)got; bits += 8.0 * got;
+            if (loas) continue;
         }
 
         // Feed FDK; it copies what it can and reports the unconsumed remainder.
         UCHAR* p     = net.data();
-        UINT   size  = bytes_in_buf;
-        UINT   valid = bytes_in_buf;
+        UINT   size  = loas ? unit : bytes_in_buf;
+        UINT   valid = size;
         aacDecoder_Fill(aac_dec_, &p, &size, &valid);
+        if (loas) valid = bytes_in_buf - unit;
         UINT consumed = bytes_in_buf - valid;
         if (consumed > 0 && valid > 0)
             std::memmove(net.data(), net.data() + consumed, valid);   // carry leftover
         bytes_in_buf = valid;
 
         // Decode every complete frame currently buffered.
+        int profile = 0, rate = 0, chans = 0;
         for (;;) {
             AAC_DECODER_ERROR e = aacDecoder_DecodeFrame(aac_dec_, out.data(), OUT_MAX, 0);
             if (e == AAC_DEC_NOT_ENOUGH_BITS) break;          // need more network bytes
@@ -1818,61 +2353,127 @@ void StreamSource::producerWorkerAAC() {
             CStreamInfo* si = aacDecoder_GetStreamInfo(aac_dec_);
             if (!si || si->numChannels <= 0 || si->frameSize <= 0) continue;
 
+            // From the decoder's flags: with implicit signalling, which is what radio uses,
+            // the header still says LC and extAot stays 0.
+            profile = si->aot == AOT_USAC          ? REMOCT_FORMAT_XHE_AAC
+                    : (si->flags & AC_PS_PRESENT)  ? REMOCT_FORMAT_HE_AAC_V2
+                    : (si->flags & AC_SBR_PRESENT) ? REMOCT_FORMAT_HE_AAC : REMOCT_FORMAT_AAC;
+            rate = si->sampleRate; chans = si->numChannels; secs += (double)si->frameSize / si->sampleRate;
+
             if (!logged_first) {
                 slog("producerAAC: first frame sr=%d ch=%d frameSize=%d",
                      si->sampleRate, si->numChannels, si->frameSize);
                 logged_first = true;
             }
 
-            if (si->sampleRate == SAMPLE_RATE && si->numChannels == CHANNELS) {
-                // Common HE-AAC case: already 44100/stereo - copy straight in.
-                ringWrite(reinterpret_cast<int16_t*>(out.data()), si->frameSize * CHANNELS);
-            } else {
-                // Off-rate / mono station - convert to 44100/stereo via miniaudio.
-                if (!conv_ready_ || conv_in_rate_ != si->sampleRate
-                                 || conv_in_ch_ != si->numChannels) {
-                    if (conv_ready_) { ma_data_converter_uninit(&conv_, nullptr); conv_ready_ = false; }
-                    ma_data_converter_config c = ma_data_converter_config_init(
-                        ma_format_s16, ma_format_s16,
-                        (ma_uint32)si->numChannels, (ma_uint32)CHANNELS,
-                        (ma_uint32)si->sampleRate,  (ma_uint32)SAMPLE_RATE);
-                    if (ma_data_converter_init(&c, nullptr, &conv_) == MA_SUCCESS) {
-                        conv_ready_   = true;
-                        conv_in_rate_ = si->sampleRate;
-                        conv_in_ch_   = si->numChannels;
-                        slog("producerAAC: resampler %d/%dch -> %d/%dch",
-                             si->sampleRate, si->numChannels, SAMPLE_RATE, CHANNELS);
-                    }
-                }
-                if (conv_ready_) {
-                    ma_uint64 inFrames  = (ma_uint64)si->frameSize;
-                    ma_uint64 outCap    = inFrames * SAMPLE_RATE / (ma_uint64)si->sampleRate + 32;
-                    std::vector<int16_t> tmp((size_t)outCap * CHANNELS);
-                    ma_uint64 outFrames = outCap;
-                    if (ma_data_converter_process_pcm_frames(
-                            &conv_, out.data(), &inFrames, tmp.data(), &outFrames) == MA_SUCCESS)
-                        ringWrite(tmp.data(), (int)outFrames * CHANNELS);
-                }
-            }
-
+            writePcm(reinterpret_cast<int16_t*>(out.data()), (uint32_t)si->frameSize, si->sampleRate, si->numChannels);
             playing_.store(true);
-            if (!prebuffered_.load() && ringAvailable() >= PREBUFFER_SAMPLES) {
-                prebuffered_.store(true);
-                slog("producerAAC: prebuffered (ring=%d)", ringAvailable());
-            }
         }
+        if (profile && loas) { frameHeard(profile, rate, chans, bits, secs); bits = secs = 0; }
+        else if (profile) frameHeard(profile, rate, chans);
     }
 
-    if (conv_ready_) { ma_data_converter_uninit(&conv_, nullptr); conv_ready_ = false; }
+    endConverter();
     if (aac_dec_)    { aacDecoder_Close(aac_dec_); aac_dec_ = nullptr; }
-    disconnect();
-    playing_.store(false);
+    return again;
+}
+
+// ─── Ogg and FLAC producer ────────────────────────────────────────────────────
+
+bool StreamSource::producerWorkerBox() {
+    struct Sink {
+        StreamSource& s;
+        std::vector<int16_t> buf;
+        int format = 0, rate = 0, channels = 0;
+        double secs = 0;
+        void pcm(const int16_t* p, uint32_t n, int r, int c, int f) {
+            s.writePcm(p, n, r, c, f != REMOCT_FORMAT_FLAC);
+            s.playing_.store(true);
+            format = f; rate = r; channels = c; secs += (double)n / r;
+        }
+        void frame(const uint8_t* p, size_t n, const flac::Head& h) {
+            if (flac::decode(p, n, h, buf)) pcm(buf.data(), h.block, (int)h.rate, (int)h.channels, REMOCT_FORMAT_FLAC);
+        }
+        void title(const std::string& t) { if (!t.empty() || (s.icy_metaint_ <= 0 && s.mode_ != Mode::HLS)) s.setTitle(t, "stream"); }
+    } sink{ *this, {} };
+    const bool is_ogg = codec_ == Codec::Ogg;
+    auto ogg = std::make_unique<oggc::Player>();
+    flac::Splitter split;
+    std::vector<uint8_t> in(4096);
+    double bits = 0;
+    bool again = false;
+    slog("producer: %s", is_ogg ? "Ogg" : "FLAC");
+
+    while (!stop_.load()) {
+        if (paused_.load() && !record_active_.load()) { port::sleepMs(20); continue; }   // as in the loops above
+        if (ringFull()) { port::sleepMs(10); continue; }
+        const uint32_t got = readAudio(in.data(), (uint32_t)in.size());
+        if (got == 0) {
+            if (!is_ogg && !restart_) split.finish(sink);
+            const Then t = readEnded();
+            if (t == Then::Go) { ogg = std::make_unique<oggc::Player>(); split = flac::Splitter(); bits = sink.secs = 0; continue; }
+            again = t == Then::Restart;
+            break;
+        }
+        bits += 8.0 * got;
+        if (is_ogg) ogg->feed(in.data(), got, sink); else split.feed(in.data(), got, sink);
+        if (sink.secs > 0) {
+            frameHeard(sink.format, sink.rate, sink.channels, bits, sink.secs);
+            bits = sink.secs = 0;
+        }
+        if (ogg->cannot()) fatal_ = oggProblem(ogg->found());
+    }
+    endConverter();
+    return again;
+}
+
+// ─── Into the ring ────────────────────────────────────────────────────────────
+
+void StreamSource::writePcm(const int16_t* pcm, uint32_t frames, int rate, int channels, bool vorbis_order) {
+    if (rate <= 0 || channels <= 0) return;
+    if (rate < 4000 || rate > 768000) { fatal_ = "an unusual sample rate"; return; }   // 1 Hz would become gigabytes
+    if (conv_ready_ && (conv_in_rate_ != rate || conv_in_ch_ != channels || conv_in_order_ != (int)vorbis_order)) endConverter();
+    if (rate == SAMPLE_RATE && channels == CHANNELS) { ringWrite(pcm, (int)frames * CHANNELS); return; }
+    if (!conv_ready_) {                                // off-rate or mono: to 44100/stereo via miniaudio
+        ma_data_converter_config c = ma_data_converter_config_init(
+            ma_format_s16, ma_format_s16, (ma_uint32)channels, (ma_uint32)CHANNELS, (ma_uint32)rate, (ma_uint32)SAMPLE_RATE);
+        ma_channel map[MA_MAX_CHANNELS];
+        if (vorbis_order && channels > 2) {
+            ma_channel_map_init_standard(ma_standard_channel_map_vorbis, map, MA_MAX_CHANNELS, (ma_uint32)channels);
+            c.pChannelMapIn = map;
+        }
+        if (ma_data_converter_init(&c, nullptr, &conv_) != MA_SUCCESS) return;
+        conv_ready_ = true;
+        conv_in_rate_ = rate; conv_in_ch_ = channels; conv_in_order_ = vorbis_order;
+        slog("resampler %d/%dch -> %d/%dch", rate, channels, SAMPLE_RATE, CHANNELS);
+    }
+    while (frames > 0) {
+        ma_uint64 in = frames, out = (ma_uint64)frames * SAMPLE_RATE / (ma_uint64)rate + 32;
+        conv_out_.resize((size_t)out * CHANNELS);
+        if (ma_data_converter_process_pcm_frames(&conv_, pcm, &in, conv_out_.data(), &out) != MA_SUCCESS || in == 0) return;
+        ringWrite(conv_out_.data(), (int)out * CHANNELS);
+        pcm += in * (ma_uint64)channels; frames -= (uint32_t)in;
+    }
+}
+
+void StreamSource::endConverter() {
+    if (!conv_ready_) return;
+    // The last samples are still inside the filter. A few zeros push them out.
+    ma_uint64 in = ma_data_converter_get_input_latency(&conv_), out = in * SAMPLE_RATE / (ma_uint64)conv_in_rate_ + 1;
+    std::vector<int16_t> zeros((size_t)in * (size_t)conv_in_ch_, 0);
+    conv_out_.resize((size_t)out * CHANNELS);
+    if (in && ma_data_converter_process_pcm_frames(&conv_, zeros.data(), &in, conv_out_.data(), &out) == MA_SUCCESS)
+        ringWrite(conv_out_.data(), (int)out * CHANNELS);
+    ma_data_converter_uninit(&conv_, nullptr);
+    conv_ready_ = false;
 }
 
 // ─── Audio-callback contract (identical shape to CDSource::readFrames) ─────────
 
 uint32_t StreamSource::readFrames(float* dst, uint32_t frame_count) {
     int samples_needed = (int)frame_count * CHANNELS;
+
+    ring_.settle();                    // let go of dropped audio, also while nothing plays
 
     // abi-cluster keep-draining: while a recording is active, a playback pause
     // does NOT silence this read - the ring drains REAL frames (the host mutes
@@ -1883,16 +2484,13 @@ uint32_t StreamSource::readFrames(float* dst, uint32_t frame_count) {
         return frame_count;
     }
 
-    std::vector<int16_t> tmp(samples_needed, 0);
-    int got = ringRead(tmp.data(), samples_needed);
-
     // Underrun: ring couldn't satisfy the request. Drop back to buffering so we
     // refill instead of dribbling broken audio; the unfilled tail stays silent.
-    if (got < samples_needed)
+    const int got = (int)ring_.read(dst, (size_t)samples_needed);
+    if (got < samples_needed) {
+        std::memset(dst + got, 0, (size_t)(samples_needed - got) * sizeof(float));
         prebuffered_.store(false);
-
-    for (int i = 0; i < samples_needed; ++i)
-        dst[i] = (float)tmp[i] / 32768.0f;
+    }
 
     uint64_t drained = frames_drained_.fetch_add(frame_count, std::memory_order_relaxed)
                        + frame_count;
@@ -1900,45 +2498,32 @@ uint32_t StreamSource::readFrames(float* dst, uint32_t frame_count) {
     return frame_count;
 }
 
-// ─── int16 SPSC ring (mirrors CDSource exactly) ───────────────────────────────
+// ─── The ring's producer side (PcmRing.h has the ring) ─────────────────────────
 
-int StreamSource::ringAvailable() const {
-    int w = ring_write_.load(std::memory_order_acquire);
-    int r = ring_read_.load(std::memory_order_acquire);
-    return (w >= r) ? (w - r) : (RING_SIZE - r + w);
+// Over half full: let the listener drain it before decoding more.
+bool StreamSource::ringFull() {
+    const int have = ringAvailable();
+    if (have >= PREBUFFER_SAMPLES && !prebuffered_.exchange(true)) slog("producer: prebuffered (ring=%d)", have);
+    return have > RING_SIZE / 2;
 }
 
 void StreamSource::ringWrite(const int16_t* data, int samples) {
-    // Producer thread only - single writer.
-    int w = ring_write_.load(std::memory_order_relaxed);
-    for (int i = 0; i < samples; ++i) {
-        ring_[w] = data[i];
-        w = (w + 1) % RING_SIZE;
+    while (samples > 0) {
+        const int n = (int)std::min<size_t>((size_t)samples, ring_.room());
+        if (n == 0) {                  // the listener has not let go of dropped audio yet
+            if (stop_.load()) return;
+            port::sleepMs(5);
+            continue;
+        }
+        ring_.write(data, (size_t)n);
+        data += n; samples -= n;
+        ringFull();                    // enough to start playing?
     }
-    ring_write_.store(w, std::memory_order_release);
 }
 
-int StreamSource::ringRead(int16_t* dst, int samples) {
-    // Audio callback only - single reader, lock-free.
-    int avail = ringAvailable();
-    int n = std::min(samples, avail);
-    int r = ring_read_.load(std::memory_order_relaxed);
-    for (int i = 0; i < n; ++i) {
-        dst[i] = ring_[r];
-        r = (r + 1) % RING_SIZE;
-    }
-    ring_read_.store(r, std::memory_order_release);
-    return n;
-}
-
-void StreamSource::ringFlush() {
-    // The RING half, and nothing else. Producer-side; safe because the consumer is
-    // gated off (prebuffered_=false) at every call site, so it isn't touching
-    // ring_read_ concurrently. Snapping read up to write makes the ring read as
-    // empty, which clears the producer's backpressure wait and avoids the
-    // full-ring / not-prebuffered deadlock that silenced playback.
-    ring_read_.store(ring_write_.load(std::memory_order_acquire), std::memory_order_release);
-}
+// Drops the audio that is buffered, and nothing else. The listener's callback may be reading
+// it right now; it finishes that read and then goes on behind it.
+void StreamSource::ringFlush() { ring_.drop(); }
 
 void StreamSource::ringClear() {
     // Flush + the LABEL half. Used on a live-edge re-pin: the buffer jumped to the

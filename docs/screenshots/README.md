@@ -1,10 +1,31 @@
 # Screenshots
 
-- `visualizer.png` - Awesome mode (Ctrl+T) sub-cell block visualizer on a **Linux**
-  256-color terminal. The Windows console (ncursesw) build has 8 colors, so capture this
-  one on Linux or with the Windows release build.
-- `playlist.png` - the two-pane browser + playlist view during playback.
-- `ripping.png` - the CD rip panel / AccurateRip status (optional third shot).
+RE-MOCT 1.6.5 on Windows, in Awesome mode (`Ctrl+T`), with a real library and real stations.
+
+**Library.** An album from `[Library]` on the left, a playlist that mixes radio stations and
+local tracks on the right.
+
+![Library, playlist and spectrum](library.png)
+
+**Playback.** A track from the file browser. The line at the bottom shows bitrate, sample rate
+of the file and of the output, channels and tempo.
+
+![Playing a local track](playback.png)
+
+**Radio.** The song on the left, and on the right what is really playing: protocol, format,
+sample rate, channels and bitrate. A `~` means that the bitrate was measured.
+
+![Playing a radio station](radio.png)
+
+**Station details.** `i` on a radio station shows its stream and its number.
+
+![Information panel for a radio station](radio-info.png)
+
+**Track details.** `i` on a track shows its tags, its cover and how often it was played.
+
+![Information panel for a local track](track-info.png)
+
+## Earlier versions
 
 <img width="1913" height="1080" alt="image" src="https://github.com/user-attachments/assets/a11b25ce-dd10-4633-af74-a762443f0786" />
 <br><br>

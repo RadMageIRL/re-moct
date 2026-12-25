@@ -106,12 +106,17 @@ typedef struct RemoctHttpReq {
 /* One HTTP response. HOST-allocated and HOST-freed (via http_response_free):
  * the plugin copies out what it needs, then frees. `body`/`final_url` are
  * BORROWED - valid only until http_response_free. */
+/* When ok is 0 because the server's certificate was refused, status holds one of
+ * these. The struct has no size field and cannot grow; no HTTP code is negative. */
+enum { REMOCT_CERT_DATE = -1, REMOCT_CERT_NAME = -2, REMOCT_CERT_UNTRUSTED = -3,
+       REMOCT_CERT_REVOKED = -4, REMOCT_CERT_OTHER = -5, REMOCT_CERT_ISSUER = -6 };
+
 typedef struct RemoctHttpResp {
     int32_t     ok;          /* transport succeeded                            */
     int32_t     cancelled;   /* aborted via req.cancel (body cleared)          */
     int32_t     read_error;  /* mid-body transport error (NOT EOF, NOT cap)    */
     int32_t     truncated;   /* hit max_body before EOF                        */
-    long        status;      /* HTTP code (0 if unread)                        */
+    long        status;      /* HTTP code (0 if unread, REMOCT_CERT_* below 0) */
     const char* body;        /* byte buffer (borrowed)                         */
     size_t      body_len;
     const char* final_url;   /* post-redirect URL (borrowed)                   */
@@ -152,6 +157,8 @@ typedef struct RemoctHostServices {
  * a host calls an optional pointer only after null-checking it AND confirming
  * struct_size reaches it (the "declare divergence, never fake" stance at the
  * ABI). The v1 sine plugin and the real stream plugin provide all of them. */
+struct RemoctStreamInfo;
+
 typedef struct RemoctPlugin {
     uint32_t    abi_version;    /* == REMOCT_ABI_VERSION the plugin built against */
     uint32_t    struct_size;    /* sizeof(RemoctPlugin) at plugin build time      */
@@ -225,10 +232,35 @@ typedef struct RemoctPlugin {
     void     (*set_encoded_capture)(void* self, int32_t on);
     uint32_t (*read_encoded)(void* self, uint8_t* dst, uint32_t cap,
                              int32_t* codec_out, int32_t* discont_out);
+
+    /* What the stream really carries (host/UI thread; appended in 1.6.5). The caller
+     * sets out->struct_size; the plugin fills no more than that. Returns 1 when the
+     * decoder has confirmed a format or the station has a number, 0 when nothing is
+     * known: not open, connecting, or between two stations. A field that is 0 is unknown and must not be shown. */
+    int32_t  (*stream_info)(void* self, struct RemoctStreamInfo* out);
 } RemoctPlugin;
 
+typedef struct RemoctStreamInfo {
+    uint32_t struct_size;
+    int32_t  protocol;         /* REMOCT_PROTO_* */
+    int32_t  format;           /* REMOCT_FORMAT_* */
+    int32_t  sample_rate;      /* Hz as the codec delivers it, before the player resamples */
+    int32_t  channels;
+    int32_t  kbps_measured;    /* averaged over the frames that were played */
+    int32_t  kbps_advertised;  /* what the server says */
+    int32_t  provider;         /* REMOCT_PROVIDER_*: whose number station_id is */
+    int64_t  station_id;       /* 0 = none. Known from the station's address on, before any format */
+} RemoctStreamInfo;
+
+enum { REMOCT_PROVIDER_NONE = 0, REMOCT_PROVIDER_IHEART = 1 };
+enum { REMOCT_PROTO_NONE = 0, REMOCT_PROTO_HTTP = 1, REMOCT_PROTO_ICY = 2, REMOCT_PROTO_HLS = 3 };
+enum { REMOCT_FORMAT_NONE = 0, REMOCT_FORMAT_MP3 = 1, REMOCT_FORMAT_MP2 = 2,
+       REMOCT_FORMAT_AAC = 3, REMOCT_FORMAT_HE_AAC = 4, REMOCT_FORMAT_HE_AAC_V2 = 5,
+       REMOCT_FORMAT_FLAC = 6, REMOCT_FORMAT_VORBIS = 7, REMOCT_FORMAT_OPUS = 8, REMOCT_FORMAT_XHE_AAC = 9 };
+
 /* Compressed-stream codec tags for the copy/remux tee. */
-enum { REMOCT_CODEC_NONE = 0, REMOCT_CODEC_MP3 = 1, REMOCT_CODEC_AAC_ADTS = 2 };
+enum { REMOCT_CODEC_NONE = 0, REMOCT_CODEC_MP3 = 1, REMOCT_CODEC_AAC_ADTS = 2,
+       REMOCT_CODEC_OTHER = 3 };  /* audio is flowing, but read_encoded has no frames of it */
 
 /* ── The ONE exported symbol ─────────────────────────────────────────────────
  * A plugin exports exactly this (C linkage, undecorated name), returning a

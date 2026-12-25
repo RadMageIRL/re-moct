@@ -26,6 +26,7 @@
 #include <taglib/mp4tag.h>
 #include <taglib/mp4coverart.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -120,10 +121,13 @@ int main() {
         RecOptions opt;
         opt.copy_mode = true;
         opt.split_offset_ms = 0;
+        // Nothing arrives before the title is set: the recorder runs from start() on, and what
+        // it gets without a title belongs to a cut of its own.
+        std::atomic<bool> titled{false};
         opt.pull = [&](uint8_t* dst, uint32_t cap, int32_t* c, int32_t* d) -> uint32_t {
             std::lock_guard<std::mutex> lk(m);
             *c = 2; *d = 0;                            // AAC ADTS
-            if (q.empty()) return 0;
+            if (q.empty() || !titled) return 0;
             auto& b = q.front();
             uint32_t n = (uint32_t)std::min<size_t>(cap, b.size());
             std::memcpy(dst, b.data(), n);
@@ -136,6 +140,7 @@ int main() {
         std::vector<uint8_t> jpeg = { 0xFF, 0xD8, 0xFF, 0xE0 };
         jpeg.resize(200, 0x37);
         rec.onArt("RT Artist - RT Song", jpeg);
+        titled = true;
         CHECK(waitFor(15000, [&]{ return rec.totalFrames() == (uint64_t)n_aus * 1024; }));
         rec.stop();
         CHECK(rec.lastError().empty());

@@ -14,7 +14,7 @@ if(WIN32)
     set(HTTP_LIBS wininet)
 else()
     set(HTTP_IMPL ${CMAKE_SOURCE_DIR}/src/platform/linux/HttpCurl.cpp)
-    set(HTTP_LIBS CURL::libcurl pthread)
+    set(HTTP_LIBS remoct_curl pthread)
 endif()
 
 # Per-platform IPC transport (slice 4) - same idea: one test file drives the
@@ -496,8 +496,8 @@ add_executable(hls_pipeline_test
     ${HTTP_IMPL}
 )
 target_include_directories(hls_pipeline_test PRIVATE
-    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/plugins/stream ${FDKAAC_INCLUDE})
-target_link_libraries(hls_pipeline_test PRIVATE ${FDKAAC_LIB} ${HTTP_LIBS}
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/plugins/stream ${FDKAAC_INCLUDE} ${STREAM_CODEC_INCLUDES})
+target_link_libraries(hls_pipeline_test PRIVATE ${FDKAAC_LIB} ${STREAM_CODEC_LIBS} ${HTTP_LIBS}
     $<$<PLATFORM_ID:Linux>:dl> $<$<PLATFORM_ID:Linux>:m>)
 add_test(NAME hls_pipeline_test COMMAND hls_pipeline_test)
 set_tests_properties(hls_pipeline_test PROPERTIES TIMEOUT 120)
@@ -516,8 +516,8 @@ add_executable(hls_id3_label_test
     ${HTTP_IMPL}
 )
 target_include_directories(hls_id3_label_test PRIVATE
-    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/plugins/stream ${FDKAAC_INCLUDE})
-target_link_libraries(hls_id3_label_test PRIVATE ${FDKAAC_LIB} ${HTTP_LIBS}
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/plugins/stream ${FDKAAC_INCLUDE} ${STREAM_CODEC_INCLUDES})
+target_link_libraries(hls_id3_label_test PRIVATE ${FDKAAC_LIB} ${STREAM_CODEC_LIBS} ${HTTP_LIBS}
     $<$<PLATFORM_ID:Linux>:dl> $<$<PLATFORM_ID:Linux>:m>)
 add_test(NAME hls_id3_label_test COMMAND hls_id3_label_test)
 set_tests_properties(hls_id3_label_test PROPERTIES TIMEOUT 180)
@@ -553,8 +553,8 @@ add_executable(icy_pipeline_test
     ${HTTP_IMPL}
 )
 target_include_directories(icy_pipeline_test PRIVATE
-    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/plugins/stream ${FDKAAC_INCLUDE})
-target_link_libraries(icy_pipeline_test PRIVATE ${FDKAAC_LIB} ${HTTP_LIBS}
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/plugins/stream ${FDKAAC_INCLUDE} ${STREAM_CODEC_INCLUDES})
+target_link_libraries(icy_pipeline_test PRIVATE ${FDKAAC_LIB} ${STREAM_CODEC_LIBS} ${HTTP_LIBS}
     $<$<PLATFORM_ID:Windows>:ws2_32>
     $<$<PLATFORM_ID:Linux>:dl> $<$<PLATFORM_ID:Linux>:m>)
 add_test(NAME icy_pipeline_test COMMAND icy_pipeline_test)
@@ -724,10 +724,11 @@ set_tests_properties(plugin_loader_test PROPERTIES TIMEOUT 60)
 add_executable(plugin_http_shim_test
     plugin_http_shim_test.cpp
     ${CMAKE_SOURCE_DIR}/src/PluginHostServices.cpp
+    ${CMAKE_SOURCE_DIR}/plugins/stream/HostServiceHttp.cpp
     ${CMAKE_SOURCE_DIR}/src/Log.cpp
 )
 target_include_directories(plugin_http_shim_test PRIVATE
-    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib)
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/plugins/stream)
 add_test(NAME plugin_http_shim_test COMMAND plugin_http_shim_test)
 set_tests_properties(plugin_http_shim_test PROPERTIES TIMEOUT 60)
 
@@ -755,8 +756,8 @@ add_executable(plugin_stream_test
     ${HTTP_IMPL}
 )
 target_include_directories(plugin_stream_test PRIVATE
-    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/plugins/stream ${FDKAAC_INCLUDE})
-target_link_libraries(plugin_stream_test PRIVATE ${FDKAAC_LIB} ${HTTP_LIBS}
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/plugins/stream ${FDKAAC_INCLUDE} ${STREAM_CODEC_INCLUDES})
+target_link_libraries(plugin_stream_test PRIVATE ${FDKAAC_LIB} ${STREAM_CODEC_LIBS} ${HTTP_LIBS}
     $<$<PLATFORM_ID:Linux>:dl> $<$<PLATFORM_ID:Linux>:m>)
 add_test(NAME plugin_stream_test COMMAND plugin_stream_test)
 set_tests_properties(plugin_stream_test PROPERTIES TIMEOUT 60)
@@ -785,13 +786,13 @@ add_executable(plugin_hls_parity_test
     ${CMAKE_SOURCE_DIR}/src/Log.cpp
 )
 target_include_directories(plugin_hls_parity_test PRIVATE
-    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/plugins/stream ${FDKAAC_INCLUDE})
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/plugins/stream ${FDKAAC_INCLUDE} ${STREAM_CODEC_INCLUDES})
 # StreamSource's SACRED raw ICY loop (compiled-in here) needs its private raw
 # transport - wininet / libcurl - NOT the core::IHttp seam (which stays out: HTTP
 # crosses via the FakeHttp->HostServices table). Same libs the plugin target links.
-target_link_libraries(plugin_hls_parity_test PRIVATE ${FDKAAC_LIB} ${PLUGINLOADER_LIBS}
+target_link_libraries(plugin_hls_parity_test PRIVATE ${FDKAAC_LIB} ${STREAM_CODEC_LIBS} ${PLUGINLOADER_LIBS}
     $<$<PLATFORM_ID:Windows>:wininet>
-    $<$<PLATFORM_ID:Linux>:CURL::libcurl>
+    $<$<PLATFORM_ID:Linux>:remoct_curl>
     $<$<PLATFORM_ID:Linux>:dl> $<$<PLATFORM_ID:Linux>:m> $<$<PLATFORM_ID:Linux>:pthread>)
 target_compile_definitions(plugin_hls_parity_test PRIVATE
     REMOCT_STREAM_PATH="$<TARGET_FILE:remoct_stream>")
@@ -1271,3 +1272,62 @@ endforeach()
 get_property(_remoct_test_targets DIRECTORY . PROPERTY BUILDSYSTEM_TARGETS)
 add_custom_target(remoct_tests)
 add_dependencies(remoct_tests ${_remoct_test_targets})
+
+# 1.6.5: what a stream really carries, answers with wrong types, titles without an encoding.
+foreach(_t audio_sniff_test ts_audio_test radio_text_test radio_row_test pcm_ring_test hls_playlist_test)
+    add_executable(${_t} ${_t}.cpp)
+    target_include_directories(${_t} PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/plugins/stream)
+    add_test(NAME ${_t} COMMAND ${_t})
+endforeach()
+target_link_libraries(pcm_ring_test PRIVATE $<$<PLATFORM_ID:Linux>:pthread>)
+# Radio in FLAC, Ogg, fMP4 and encrypted HLS. audio_fixtures.h makes the audio with the real encoders.
+find_library(VORBISENC_LIB NAMES vorbisenc PATHS "${MSYS2_PREFIX}/lib" REQUIRED)
+set(_radio_tests ogg_flac_test mp4_audio_test stream_formats_test stream_compat_test)
+if(REMOCT_OPENSSL_FOUND)                                     # Linux: incomplete certificate chains
+    list(APPEND _radio_tests tls_chain_test)
+    add_executable(tls_chain_shipped_test tls_chain_shipped_test.cpp)
+    target_include_directories(tls_chain_shipped_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_link_libraries(tls_chain_shipped_test PRIVATE ${HTTP_LIBS})
+    add_test(NAME tls_chain_shipped_test COMMAND tls_chain_shipped_test)
+endif()
+foreach(_t ${_radio_tests})
+    set(_src ${_t}.cpp)
+    if(_t MATCHES "^(stream|tls)_")
+        list(APPEND _src ${CMAKE_SOURCE_DIR}/plugins/stream/StreamSource.cpp ${CMAKE_SOURCE_DIR}/plugins/stream/IHeartRadio.cpp
+            ${CMAKE_SOURCE_DIR}/plugins/stream/IHeartIdentity.cpp ${CMAKE_SOURCE_DIR}/plugins/stream/IHeartNowPlayingSM.cpp
+            ${CMAKE_SOURCE_DIR}/plugins/stream/IHeartDeepLog.cpp ${CMAKE_SOURCE_DIR}/src/Log.cpp ${HTTP_IMPL})
+    endif()
+    add_executable(${_t} ${_src})
+    target_include_directories(${_t} PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/plugins/stream
+        ${FDKAAC_INCLUDE} ${STREAM_CODEC_INCLUDES} ${FLAC_INCLUDE} ${LAME_INCLUDE})
+    target_link_libraries(${_t} PRIVATE ${FLAC_LIB} ${LAME_LIB} ${VORBISENC_LIB} ${STREAM_CODEC_LIBS} ${FDKAAC_LIB} ${HTTP_LIBS}
+        $<$<PLATFORM_ID:Windows>:ws2_32> $<$<PLATFORM_ID:Linux>:dl> $<$<PLATFORM_ID:Linux>:pthread> $<$<PLATFORM_ID:Linux>:m>)
+    if(WIN32 AND REMOCT_STATIC_PROBE)
+        target_compile_definitions(${_t} PRIVATE FLAC__NO_DLL)
+    endif()
+    if(_t STREQUAL "tls_chain_test")
+        target_compile_definitions(${_t} PRIVATE REMOCT_TLS_CHAIN_TEST)   # lets it use servers on 127.0.0.1
+    endif()
+    add_test(NAME ${_t} COMMAND ${_t})
+    set_tests_properties(${_t} PROPERTIES TIMEOUT 900)
+endforeach()
+foreach(_t icy_codec_test icy_recovery_test)
+    add_executable(${_t} ${_t}.cpp
+        ${CMAKE_SOURCE_DIR}/plugins/stream/StreamSource.cpp ${CMAKE_SOURCE_DIR}/plugins/stream/IHeartRadio.cpp
+        ${CMAKE_SOURCE_DIR}/plugins/stream/IHeartIdentity.cpp ${CMAKE_SOURCE_DIR}/plugins/stream/IHeartNowPlayingSM.cpp
+        ${CMAKE_SOURCE_DIR}/plugins/stream/IHeartDeepLog.cpp ${CMAKE_SOURCE_DIR}/src/Log.cpp ${HTTP_IMPL})
+    target_include_directories(${_t} PRIVATE
+        ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/plugins/stream ${FDKAAC_INCLUDE} ${STREAM_CODEC_INCLUDES})
+    target_link_libraries(${_t} PRIVATE ${FDKAAC_LIB} ${STREAM_CODEC_LIBS} ${HTTP_LIBS}
+        $<$<PLATFORM_ID:Windows>:ws2_32> $<$<PLATFORM_ID:Linux>:dl> $<$<PLATFORM_ID:Linux>:m>)
+    add_test(NAME ${_t} COMMAND ${_t})
+    set_tests_properties(${_t} PROPERTIES TIMEOUT 600)
+endforeach()
+add_executable(iheart_answers_test iheart_answers_test.cpp ${CMAKE_SOURCE_DIR}/plugins/stream/IHeartRadio.cpp ${HTTP_IMPL})
+target_include_directories(iheart_answers_test PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/plugins/stream)
+target_link_libraries(iheart_answers_test PRIVATE ${HTTP_LIBS})
+add_test(NAME iheart_answers_test COMMAND iheart_answers_test)
+add_executable(listenbrainz_text_test listenbrainz_text_test.cpp ${CMAKE_SOURCE_DIR}/src/ListenBrainz.cpp ${CMAKE_SOURCE_DIR}/src/Log.cpp ${HTTP_IMPL})
+target_include_directories(listenbrainz_text_test PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib)
+target_link_libraries(listenbrainz_text_test PRIVATE ${HTTP_LIBS})
+add_test(NAME listenbrainz_text_test COMMAND listenbrainz_text_test)

@@ -10,16 +10,15 @@ It is a homage to [MOC](http://moc.daper.net/) (Music On Console) with a twist. 
 it becomes *RE-MOCT* - the remix: a comet progress bar, a sub-cell block visualizer, and
 breathing animations. The mode toggle is the whole point.
 
-<br>
-<img width="1913" height="1057" alt="image" src="https://github.com/user-attachments/assets/2d133216-930e-4d65-9fce-bee538153927" />
-<br><br>
-<img width="1919" height="1077" alt="image" src="https://github.com/user-attachments/assets/336ef899-7e2e-4cf3-bf34-0fbf4e4ce6e6" />
-<br>
+![RE-MOCT 1.6.5 on Windows: an album from the library on the left, a playlist with radio stations and local tracks on the right, and the spectrum of the playing track](docs/screenshots/library.png)
+
+![RE-MOCT playing a radio station: the song title on the left of the bottom line, and HLS, HE-AACv2, 48 kHz, stereo and the measured bitrate on the right](docs/screenshots/radio.png)
 
 ## Screenshots
 
-See [`docs/screenshots/`](docs/screenshots/) - the 256-color visualizer (Awesome mode)
-and a playlist/rip view. The public feature guide is [`docs/index.html`](docs/index.html).
+More in [`docs/screenshots/`](docs/screenshots/): local playback, the information panel for a
+track and for a radio station, and images from earlier versions. The public feature guide is
+[`docs/index.html`](docs/index.html).
 
 ## Features
 
@@ -107,8 +106,22 @@ and a playlist/rip view. The public feature guide is [`docs/index.html`](docs/in
 
 **Internet radio & streaming**
 - RadioBrowser (radio-browser.info) station search (Ctrl+U to add by URL)
-- ICY/SHOUTcast streaming with live StreamTitle metadata
+- ICY/SHOUTcast and plain HTTP stations in MP3, AAC / HE-AAC, Ogg (Vorbis, Opus, FLAC) and
+  FLAC, with live titles from the stream
+- HLS stations: AAC, MP3, MPEG-TS and fragmented MP4 segments (xHE-AAC and Opus included),
+  byte ranges, audio renditions of their own, and AES-128 with a key the station gives to
+  every listener. A finished HLS recording plays from its beginning to its end
+- The format is found by looking at the audio, not by believing the server, and followed when
+  a station changes it. The radio line shows what is really playing: protocol, codec, sample
+  rate, channels, bitrate (`~` marks a measured one)
+- A station that cannot be played says why: a protected stream, a codec RE-MOCT does not
+  know, a refused certificate with its reason
 - iHeartRadio via HLS, with now-playing reconciliation and a digital (web-player) path
+- The Track Info pane (`i`) shows the station's number and who gave it, iHeartRadio or
+  Radio Browser
+- On Linux, a certificate chain that a server sent incompletely is completed from the
+  authority's public address and then checked like any other. Expired, forged and wrongly
+  named certificates stay refused (on Windows the system does this)
 - iHeart ad re-pin control (`F6`, iHeart streams only): `off` never re-pins,
   `ad-escape` re-pins only on hard ad evidence (a paid spot id or spot churn),
   `hybrid` (default) re-pins on that evidence or when the stalled window actually
@@ -120,7 +133,8 @@ and a playlist/rip view. The public feature guide is [`docs/index.html`](docs/in
   toggle (web-player vs raw broadcast); pressing either confirms the new mode
   in yellow on the bottom status row for a few seconds
 - Record the playing stream to disk (`Ctrl+E`): re-encode to Opus, MP3, or M4A, or
-  an as-broadcast copy mode (no re-encode - the better choice for an AAC broadcast);
+  an as-broadcast copy mode for MP3 and AAC stations (no re-encode - the better choice for
+  an AAC broadcast);
   per-song split from the station's metadata, a pulsing `[REC]` badge, cover-art per
   cut, a split-hold that keeps outros, and ad-aware routing; recording continues
   gaplessly through a playback pause
@@ -267,7 +281,7 @@ opus_bitrate=128000
 aac_vbr=1
 aac_vbr_level=4
 bookmark=D:\Music
-fav=c:\users\david\Music\re-moct\Charli xcx - BRAT (2024)\11 - Apple.opus
+fav=c:\users\you\Music\re-moct\Charli xcx - BRAT (2024)\11 - Apple.opus
 ```
 
 The values that are not obvious: `volume` is a fraction from 0 to 1, not a percentage

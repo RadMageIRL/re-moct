@@ -13,6 +13,7 @@
 #include "BrowserPins.h" // the one pinned-row order, shared by refreshDir and the sort
 #include "BrowserSections.h" // slice 17: the one virtual-section flag set
 #include "ProgressRow.h"
+#include "RadioRow.h"
 #include "HelpKeys.h"
 #include "PaneScroll.h"  // the one cursor/scroll rule, shared by both list panes
 #ifdef _WIN32
@@ -1629,8 +1630,16 @@ void UIManager::run() {
             std::string t = stationLabel(audio_.streamUrl());
             showTrackToast("Streaming", t, "");
         }
+        // The reason also goes to the message line: a notification may be turned off.
+        auto radioProblem = [&](const char* what, const std::string& why) {
+            showTrackToast(what, why, "");
+            status_msg_ = foldForDisplay(why.empty() ? std::string(what) : what + (": " + why));
+            status_msg_ticks_ = 0;
+            status_msg_yellow_ = true;
+            redraw_needed_.store(true);
+        };
         if (audio_.takeStreamFailed())
-            showTrackToast("Radio stream connect FAILED", "", "");
+            radioProblem("Radio stream connect FAILED", audio_.streamLastError());
 
         // A stream that was playing and has now died for good. The producer
         // exhausts its reconnect budget and returns; nothing else moved, so the
@@ -1646,7 +1655,17 @@ void UIManager::run() {
         if (audio_.streamLost()) {
             const std::string why = audio_.streamLastError();
             audio_.stop();                       // clears stream mode -> this cannot re-fire
-            showTrackToast("Stream lost", why, "");
+            // A recording that was played to its end is not a loss.
+            radioProblem(why == "the stream has ended" ? "Radio" : "Stream lost", why);
+        }
+
+        // A recording that ended by itself (disk full, or a format that cannot be copied)
+        // says so, also when its panel is closed.
+        if (audio_.streamRecorder().recording()) rec_was_on_ = true;
+        else if (rec_was_on_) {
+            rec_was_on_ = false;
+            const std::string why = audio_.streamRecorder().lastError();
+            if (!why.empty()) { audio_.endRecording(); radioProblem("Recording stopped", why); }
         }
 
         // Windows-console size poll + forced ~80ms repaint. This whole heartbeat is
@@ -2719,7 +2738,8 @@ void UIManager::drawRecPanel() {
                 q = "unavailable (plugin lacks copy)";
             } else {
                 int32_t caps = audio_.streamEncodedCaps();
-                q = caps == 2 ? "AAC as broadcast (no re-encode)"
+                q = caps == REMOCT_CODEC_OTHER ? "not possible with this station's format"
+                  : caps == 2 ? "AAC as broadcast (no re-encode)"
                   : caps == 1 ? "MP3 as broadcast (no re-encode)"
                               : "as broadcast (no re-encode)";
             }
@@ -5736,6 +5756,17 @@ void UIManager::drawTrackInfo() {
         addInt("Bitrate",     ct.bitrate_kbps,  " kbps");
         addInt("Sample Rate", ct.sample_rate,    " Hz");
         addInt("Channels",    ct.channels);
+        if (audio_.streamMode() && path == audio_.streamUrl()) {      // the station that is playing
+            const RemoctStreamInfo si = audio_.streamInfo();
+            std::string f = streamFormatName(si.format);
+            if (!f.empty()) add("Stream", streamProtocolName(si.protocol) + ", " + f);
+            addInt("Sample Rate", si.sample_rate, " Hz");
+            addInt("Channels",    si.channels);
+            addInt("Measured",   si.kbps_measured,   " kbps");
+            addInt("Advertised", si.kbps_advertised, " kbps");
+            const auto known = directory_ids_.find(path);         // only when it was found there in this session
+            add("Station ID", stationIdText(si, known == directory_ids_.end() ? std::string() : known->second));
+        }
 
         // BPM - from live detection if this is the current track
         {
@@ -5797,8 +5828,10 @@ void UIManager::drawTrackInfo() {
         // metadata keeps room beside it; skipped on a too-small pane or in tag-edit
         // mode. Rendered + colour-allocated once per (track, box) - cached.
         const int art_x = 1, art_y = 2;
-        const int box_cols = std::clamp(22, 4, cols - 26);
-        const int box_rows = std::clamp(11, 2, rows - 4);
+        // Below 4 x 2 there is no art. std::clamp is wrong here: in a pane of less than 30
+        // columns its limits cross, and the checked library ends the program for that.
+        const int box_cols = std::min(22, cols - 26);
+        const int box_rows = std::min(11, rows - 4);
         // Live-stream item shown while it's the playing stream: resolve radio art
         // (station cover / song lookup / logo floor). Everything else: local-file
         // embedded art. Both feed the same half-block box below.
@@ -6045,11 +6078,10 @@ void UIManager::drawProgress() {
         std::string left = title.empty() ? "(live stream)" : title;
 
         const int title_x = 1;
-        const int right_w = (int)right.size();          // ASCII -> byte width == display width
-        const int right_x = cols - right_w - 1;         // first col of the right block
-        int left_cap = right_x - 1 - title_x;           // keep >=1 blank col before the right block
-        if (left_cap < 0) left_cap = 0;
-        if (dispWidth(left) > left_cap) left = truncateToWidth(left, left_cap);   // keep the head
+        const RadioRow rr = layoutRadioRow(cols, dispWidth(left), streamDetails(audio_.streamInfo()),
+                                           (int)right.size());   // ASCII -> byte width == display width
+        const int right_x = rr.right_x;                 // first col of the right block
+        if (dispWidth(left) > rr.title) left = truncateToWidth(left, rr.title);   // keep the head
         const int left_w   = dispWidth(left);
         const int left_end = title_x + left_w;          // first free col past the title
 
@@ -6060,16 +6092,17 @@ void UIManager::drawProgress() {
         }
         if (right_x >= left_end)
             mvwaddstr(win_progress_, 0, right_x, right.c_str());
+        if (!rr.tech.empty())
+            mvwaddstr(win_progress_, 0, rr.tech_x, rr.tech.c_str());
         wattroff(win_progress_, COLOR_PAIR(CP_TITLE));
 
-        // Scanner track = free cells between the title and the right block, 1-col
-        // padded each side so the bright head never touches text. If the title
-        // fills the gap (long song, narrow window) there's no room -> draw nothing,
-        // exactly the graceful-collapse the spectrum strip uses.
-        const int track_x0 = left_end + 1;
-        const int track_x1 = right_x - 2;               // inclusive
-        const int track_w  = track_x1 - track_x0 + 1;
-        if (track_w >= 4) {
+        // Scanner track = free cells between the title and the stream details (or the
+        // right block), 1-col padded each side so the bright head never touches text. If
+        // the title fills the gap (long song, narrow window) there's no room -> draw
+        // nothing, exactly the graceful-collapse the spectrum strip uses.
+        const int track_x0 = rr.scan_x;
+        const int track_w  = rr.scan_w;
+        if (track_w > 0) {
             // Advance on a wall-clock step so the sweep speed is independent of the
             // draw cadence / keypress jitter (rides the ~80ms heartbeat; ~1 cell/tick).
             using namespace std::chrono;
@@ -6863,7 +6896,7 @@ void UIManager::updateScrobbler() {
         scrob_normid_ = normid;
         scrob_start_  = (long)std::time(nullptr);
         scrob_done_   = false;
-        if (!looksLikeRealTrack(artist, track)) {   // ad/station junk -> skip both services
+        if (!looksLikeRealTrack(artist, track) || (is_radio && (hasDamagedText(artist) || hasDamagedText(track)))) {   // ad/station junk -> skip both services
             sclog("skip now-playing (junk): %s - %s", artist.c_str(), track.c_str());
             return;
         }
@@ -6892,7 +6925,7 @@ void UIManager::updateScrobbler() {
     }
     if (ready) {
         scrob_done_ = true;
-        if (!looksLikeRealTrack(artist, track)) {   // ad/station junk -> skip both services
+        if (!looksLikeRealTrack(artist, track) || (is_radio && (hasDamagedText(artist) || hasDamagedText(track)))) {   // ad/station junk -> skip both services
             sclog("skip scrobble (junk): %s - %s", artist.c_str(), track.c_str());
             return;
         }
@@ -7209,6 +7242,11 @@ void UIManager::handleInput(int ch) {
             if (!audio_.streamMode()) {         // stream died while the panel was open
                 ui_overlay_ = UIOverlay::None;
                 showTrackToast("Stream recording", "Start a stream first (Ctrl+U)", "");
+                redraw_needed_.store(true);
+                return;
+            }
+            if (rec_copy_ && audio_.recordingCopySupported() && audio_.streamEncodedCaps() == REMOCT_CODEC_OTHER) {
+                showTrackToast("Recording", "Copy is not possible with this station's format, choose Opus, MP3 or M4A", "");
                 redraw_needed_.store(true);
                 return;
             }
@@ -10137,6 +10175,7 @@ void UIManager::activateSelection() {
                 if (ri < 0 || ri >= (int)radio_results_.size()) return;
                 url   = radio_results_[(size_t)ri].url;
                 uuid  = radio_results_[(size_t)ri].uuid;
+                if (!uuid.empty()) directory_ids_[url] = uuid;
                 config_.addRadioStation(url, radio_results_[(size_t)ri].name);  // persist real name
             } else {
                 url   = name;

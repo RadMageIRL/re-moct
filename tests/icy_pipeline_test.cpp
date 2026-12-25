@@ -325,8 +325,11 @@ template <typename Pred>
 static bool drainWaitFor(StreamSource& ss, int timeout_ms, Pred pred) {
     uint32_t t0 = port::tickMs();
     float buf[512 * 2];
+    // At least at real speed. One read per sleep is slower than that wherever a sleep
+    // lasts a whole 15.6 ms timer tick, and then the ring never gets the room it needs.
+    uint32_t read = 0;
     while ((long)(port::tickMs() - t0) < timeout_ms) {
-        ss.readFrames(buf, 512);
+        do { ss.readFrames(buf, 512); read += 512; } while (read / 44 < (port::tickMs() - t0) * 2);
         if (pred()) return true;
         port::sleepMs(5);
     }
@@ -385,7 +388,9 @@ int main() {
         // Must keep draining: the producer only revisits the network (and thus
         // notices the drop) while the ring has room.
         srv.drop.store(true);
+        const uint32_t dropped = port::tickMs();
         CHECK(drainWaitFor(ss, 15000, [&] { return srv.connections.load() >= 2; }));
+        std::printf("  reconnect: after %u ms\n", (unsigned)(port::tickMs() - dropped));
         srv.setTitle("Delta Four");
         CHECK(waitTitle(ss, "Delta Four", 25000));       // metadata resumed
         // Titles parse producer-side and can land BEFORE the post-reconnect

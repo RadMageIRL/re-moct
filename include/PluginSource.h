@@ -68,6 +68,9 @@ public:
     void    setEncodedCapture(bool on);
     uint32_t readEncoded(uint8_t* dst, uint32_t cap,
                          int32_t* codec_out, int32_t* discont_out);
+    // What the decoder confirmed (1.6.5). All zero when nothing is known yet, and for a
+    // plugin from before the field existed.
+    RemoctStreamInfo streamInfo() const;
 
 private:
     const RemoctPlugin* plugin_ = nullptr;

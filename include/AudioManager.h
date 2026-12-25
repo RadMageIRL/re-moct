@@ -177,6 +177,7 @@ public:
     std::string streamNowPlaying() const { return stream_plugin_.nowPlaying(); }
     std::string streamArtUrl()     const { return stream_plugin_.currentArtUrl(); } // iHeart digital cover ("" -> use logo)
     std::string streamUrl()      const { return stream_plugin_.url(); }   // URL actually streaming
+    RemoctStreamInfo streamInfo()  const { return stream_plugin_.streamInfo(); }   // format of the live stream; 0 = unknown
     int      streamPositionSec() const { return (int)stream_plugin_.positionSec(); }
 
     // Stream capture (stream-record R1). The engine is host-side and headless

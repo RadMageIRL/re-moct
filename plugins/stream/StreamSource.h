@@ -31,6 +31,13 @@
 
 #include "miniaudio.h"   // declarations only - MINIAUDIO_IMPLEMENTATION lives in AudioManager.cpp
 #include <fdk-aac/aacdecoder_lib.h>
+#include "AudioSniff.h"   // what the bytes are
+#include "TsAudio.h"      // audio out of MPEG-TS segments
+#include "Mp4Audio.h"     // audio out of fragmented MP4 segments
+#include "HlsPlaylist.h"  // the segments of a playlist, with their keys and maps
+#include "OggAudio.h"     // Ogg: Vorbis, Opus, FLAC
+#include "FlacFrames.h"
+#include "PcmRing.h"
 #include "IHeartRadio.h"  // isolated iHeart now-playing service (HLS streams only)
 #include "IHeartIdentity.h"  // probe-only minted anonymous profileId (A/B handshake identity)
 #include "Id3NowPlaying.h"       // pure ID3 tag selection for plain HLS now-playing
@@ -65,12 +72,12 @@ public:
     // core::http(). No default arg - an explicit ref keeps `grep core::http()
     // plugins/stream/ = 0`. iheart_ + the staging lane get the same transport.
     explicit StreamSource(core::IHttp& http)
-        : http_(&http), iheart_(http), ring_(RING_SIZE, 0) {}
+        : http_(&http), iheart_(http) {}
     // Staging-lane constructor: a second instance the coordinator owns to prebuffer
     // a parallel session. is_lane_ stops it recursing (no staging-of-staging) and
     // suppresses the one global side-effect it would otherwise touch (the deep log).
     StreamSource(bool lane, core::IHttp& http)
-        : http_(&http), iheart_(http), ring_(RING_SIZE, 0) { is_lane_ = lane; }
+        : http_(&http), iheart_(http) { is_lane_ = lane; }
     ~StreamSource() { close(); }
 
     StreamSource(const StreamSource&)            = delete;
@@ -141,9 +148,24 @@ public:
     // disarmed). Never blocks.
     uint32_t readEncoded(uint8_t* dst, uint32_t cap,
                          int32_t* codec_out, int32_t* discont_out);
-    // REMOCT_CODEC_* of the stream currently flowing; 0 before open()/after
+    // REMOCT_CODEC_* of the stream currently flowing (OTHER: Ogg and FLAC, which
+    // cannot be copied frame by frame into a file); 0 before open()/after
     // close() (the fn reports what connect decided).
     int32_t encodedCaps() const;
+
+    // What is being decoded right now. Everything is 0 until the decoder has given its
+    // first frame, and again after a stop, a drop or a station change.
+    struct StreamInfo {
+        int protocol = 0;          // REMOCT_PROTO_*
+        int codec    = 0;          // REMOCT_FORMAT_*
+        int rate     = 0;          // Hz, as the codec delivers it, before our resampling
+        int channels = 0;
+        int kbps_measured = 0;     // from the frames
+        int kbps_advertised = 0;   // from the server
+    };
+    // iHeart's number for the open station, 0 for every other. Any thread.
+    long stationId() const { return station_id_.load(std::memory_order_acquire); }
+    StreamInfo streamInfo() const { std::lock_guard<std::mutex> lk(info_mtx_); return info_; }
 
     // Seconds of wall-clock playback since the first sample left the ring.
     // (double per core::ISource; the stored value is whole seconds.)
@@ -177,8 +199,53 @@ public:
     uint32_t readFrames(float* dst, uint32_t frame_count) override;
 
 private:
-    enum class Codec { MP3, AAC };
-    Codec                   codec_ = Codec::MP3;   // chosen in open() from the URL
+    enum class Codec { MP3, AAC, FLAC, Ogg, LOAS };         // LOAS: AAC that brings its configuration along
+    static sniff::Kind kindOf(Codec c);
+    static Codec       codecOf(sniff::Kind k);
+    bool               copyable() const { return codec_ == Codec::MP3 || codec_ == Codec::AAC; }
+    // The decoder in use. Written by the thread that owns the connection, read by the
+    // recorder. The bytes decide; the declared type and the address are only hints.
+    std::atomic<Codec>      codec_{ Codec::MP3 };
+
+    // ── What the stream really carries ───────────────────────────────────────
+    // All of this belongs to the thread that owns the connection: open() until the
+    // producer starts, the producer after that.
+    std::string             content_type_;         // as the server declared it
+    std::string             why_;                  // why the last connect or detection failed
+    std::string             fatal_;                // set: stop, and say this
+    std::vector<uint8_t>    peek_;                 // read to find the format, played first
+    size_t                  peek_pos_ = 0;
+    bool                    peek_tee_ = true;      // the recorder has not had these bytes yet
+    std::vector<uint8_t>    quiet_;                // read since the decoder last gave a frame
+    size_t                  quiet_total_ = 0;
+    uint32_t                quiet_ms_  = 0;
+    bool                    quiet_over_ = false;   // this connection is given up
+    bool                    heard_ = false;        // at least one frame since open()
+    bool                    tried_other_ = false;
+    bool                    restart_ = false;      // run the producer again with codec_
+    int                     recovers_ = 0, reconnects_ = 0, wrong_ = 0, empty_segs_ = 0;
+    int                     advertised_kbps_ = 0;
+    bool                    icy_ = false;          // the server speaks ICY, not just HTTP
+    double                  meas_bits_ = 0, meas_secs_ = 0;
+    ts::Demux               ts_;
+    mp4::Demux              mp4_;
+    std::vector<uint8_t>    mp4_lead_;             // from the initialization section, goes in front of the first segment
+
+    enum class Then { Go, Restart, Stop };
+    bool connectAndDetect();
+    bool detectFormat();
+    void useKind(sniff::Kind k, size_t from, const char* how);  // decode quiet_ from there again, as k
+    void judgeQuiet();
+    // The decoder confirmed the format. bits and secs: what the frames held, 0 = count them.
+    void frameHeard(int format, int rate, int channels, double bits = 0, double secs = 0);
+    Then readEnded();
+    void producerMain();
+    bool nap(uint32_t ms);                         // false when stopped
+
+    mutable std::mutex      info_mtx_;
+    StreamInfo              info_;                 // what the UI shows; guarded
+    std::atomic<long>       station_id_{0};
+    void setInfo(const StreamInfo& i) { std::lock_guard<std::mutex> lk(info_mtx_); info_ = i; }
 
     // ── HLS state (increment 1: populated only by the probe; increment 2 wires
     //    it into the live producer via a rawRead() branch). Additive - none of
@@ -189,24 +256,49 @@ private:
     struct HlsState {
         std::string master_url;               // canonical zc####/hls.m3u8 (persisted)
         std::string variant_url;              // tokenized media-playlist URL (session token lives here)
+        bool        any_seq       = false;
         uint64_t    last_seq      = 0;        // highest EXT-X-MEDIA-SEQUENCE consumed
         int         target_dur_ms = 10000;    // from EXT-X-TARGETDURATION
-        std::vector<std::string> pending;     // segment URLs not yet fetched
+        std::vector<hls::Segment> pending;    // not yet fetched; addresses resolved
         std::vector<uint8_t>     seg;         // current segment bytes (increment 2)
         size_t                   seg_pos = 0;
         uint32_t                 last_poll = 0;// port::tickMs of last media poll
+        uint32_t                 last_new  = 0;// port::tickMs of the last poll that brought a segment
+        bool                     ended     = false;  // #EXT-X-ENDLIST: nothing more will come
+        std::string              map_uri;     // the initialization section the demuxer has
+        hls::Range               map_range;
+        bool                     jump     = false;  // segments were left out: the next one starts a new time line
+        int                      missed   = 0;      // in a row, that the server did not have
     };
     HlsState                hls_;
+    // A finished recording (an end tag when the station was opened) plays from its start, and
+    // after a break in the connection it goes on behind the last segment that arrived.
+    bool                    hls_first_   = true;   // no connection yet since open()
+    bool                    hls_finite_  = false;
+    bool                    hls_any_     = false;
+    uint64_t                hls_got_     = 0;      // number of the last segment that arrived
+    uint64_t                hls_denied_  = 0;      // highest one that was refused with HTTP 403
 
     bool hlsEnsureSession();                  // open hls_session_ (UA + timeouts) if needed
     bool hlsHttpGet(const std::string& url, std::string* out_text,
-                    std::vector<uint8_t>* out_bytes, std::string* out_final_url);
+                    std::vector<uint8_t>* out_bytes, std::string* out_final_url,
+                    const hls::Range& range = {});
     bool hlsResolveMaster();                  // GET master -> variant_url
     std::string hlsBuildDigitalUrl(const std::string& base, const std::string& minted_profile = "");  // append web-player params -> digital rendition URL (minted_profile "" == anon arm, byte-identical to shipped)
     bool hlsPollMedia();                      // GET variant -> append new segments to pending
-    bool hlsFetchSegment(const std::string& url, std::vector<uint8_t>& out);
+    bool hlsFetchSegment(const hls::Segment& s, std::vector<uint8_t>& out);
+    // One resource, or a part of one, decrypted. False: why_ or fatal_ may say more.
+    bool hlsFetch(const std::string& url, const hls::Range& r, const hls::Key& k, const aes::Block& iv, std::vector<uint8_t>& out);
+    bool hlsKey(const std::string& url, aes::Block& out);
+    struct KeptKey { std::string url; aes::Block key{}; };
+    std::vector<KeptKey> hls_keys_;           // the last few; wiped in disconnect(), never logged
+    void hlsForgetKeys();
+    bool     detecting_ = false;              // detectFormat is reading, since detect_ms_
+    uint32_t detect_ms_ = 0;
+    long hls_status_ = 0;                     // HTTP status of the last answer, 0 = none came
     bool hlsConnect();                        // HLS branch of connect(): resolve + prime near live edge
     uint32_t hlsRawRead(void* dst, uint32_t want);  // HLS branch of rawRead(): the segment pump
+    bool hlsUnwrap();                         // MPEG-TS or fMP4 -> audio; false: a format we cannot play
     size_t hlsReadId3(const std::vector<uint8_t>& seg);  // leading ID3 tags -> now_playing_; returns the audio offset
     id3np::LabelHold id3_hold_;               // producer thread; reset in open()
     std::string      id3_logged_;             // last iHeart ID3 label written to the log
@@ -313,6 +405,7 @@ private:
 
     // ICY de-interleaving state (producer thread)
     int                     icy_metaint_ = 0;   // bytes between metadata blocks (0 = none)
+    uint32_t readNet(void* out, uint32_t want);  // readAudio without the peeked bytes
     int                     icy_counter_ = 0;   // audio bytes until next metadata block
     std::vector<uint8_t>    raw_buf_;           // buffered raw network bytes
     size_t                  raw_pos_     = 0;
@@ -355,6 +448,19 @@ private:
     // MP3 decoder (driven on the producer thread only)
     ma_decoder              decoder_{};
     bool                    decoder_ready_ = false;
+    // What the MP3 decoder gets: whole frames of one format. miniaudio fixes the rate and the
+    // channels with its first frame, so the bytes stop where they change (mp3_turn_), the
+    // decoder plays out what it has, and the next one starts with the next byte.
+    std::vector<uint8_t>    mp3_in_;
+    size_t                  mp3_ok_   = 0;         // this much of mp3_in_ is ready for the decoder
+    uint32_t                mp3_sig_  = 0;         // rate, channels and layer; 0 = none yet
+    uint32_t                mp3_next_ = 0;         // the same, behind the turn
+    bool                    mp3_turn_ = false;
+    uint64_t                mp3_skip_ = 0;         // rest of a tag
+    size_t                  mp3_junk_ = 0;         // bytes without a frame
+    double                  mp3_bits_ = 0, mp3_secs_ = 0;
+    void                    mp3Scan();
+    void                    mp3Reset() { mp3_in_.clear(); mp3_ok_ = 0; mp3_sig_ = mp3_next_ = 0; mp3_turn_ = false; mp3_skip_ = 0; mp3_junk_ = 0; mp3_bits_ = mp3_secs_ = 0; }
 
     // AAC (FDK) decoder + optional resampler - driven on the AAC producer thread only
     HANDLE_AACDECODER       aac_dec_   = nullptr;
@@ -362,6 +468,11 @@ private:
     bool                    conv_ready_   = false;
     int                     conv_in_rate_ = 0;
     int                     conv_in_ch_   = 0;
+    int                     conv_in_order_ = 0;
+    std::vector<int16_t>    conv_out_;
+    // Any rate and channel count into the ring. vorbis_order: how more than two channels lie.
+    void writePcm(const int16_t* pcm, uint32_t frames, int rate, int channels, bool vorbis_order = false);
+    void endConverter();     // plays out what the resampler still holds
 
     // State
     std::atomic<bool>       playing_     { false };
@@ -386,10 +497,8 @@ private:
     std::atomic<uint64_t>   frames_drained_{ 0 };  // for position; advanced by readFrames
     std::atomic<uint32_t>   fade_in_remaining_{ 0 };// frames of re-pin fade-in left (set by ringClear, consumed by readFrames)
 
-    // int16 SPSC ring (single producer thread, single audio-callback consumer)
-    std::vector<int16_t>    ring_;
-    std::atomic<int>        ring_write_  { 0 };
-    std::atomic<int>        ring_read_   { 0 };
+    // Single producer thread, single audio-callback consumer; see PcmRing.h.
+    PcmRing                 ring_{ (size_t)RING_SIZE };
 
     // ── copy/remux tee state (slice B; see the public section's contract) ────
     // Monotonic uint64 cursors (the recorder-ring discipline applied to bytes)
@@ -408,14 +517,17 @@ private:
     std::thread             producer_thread_;
 
     // ── producer / connection ──
-    void producerWorker();      // MP3 path (miniaudio)
-    void producerWorkerAAC();   // AAC path (FDK-AAC + optional resample)
+    bool producerWorker();      // both: true = run again, codec_ has changed      // MP3 path (miniaudio)
+    bool producerWorkerAAC();   // AAC path (FDK-AAC + optional resample)
+    bool producerWorkerBox();   // Ogg (Vorbis, Opus, FLAC) and FLAC
+    bool ringFull();            // over half full: let the listener drain it first
 
     // ── ICY (Shoutcast/Icecast) inline metadata ──
     uint32_t readAudio(void* out, uint32_t want); // ICY-aware read both decoders pull from
     uint32_t rawRead(void* dst, uint32_t want);   // buffered raw network bytes
     bool  rawReadExact(void* dst, uint32_t n);
     void  parseIcyMetadata(const std::string& block);
+    void  setTitle(const std::string& raw, const char* from);
     bool connect();          // (re)open WinINet handles for url_
     void disconnect();       // close WinINet handles
     bool initDecoder();      // ma_decoder_init over the read/seek callbacks
@@ -425,10 +537,9 @@ private:
     static ma_result onRead(ma_decoder* dec, void* out, size_t toRead, size_t* bytesRead);
     static ma_result onSeek(ma_decoder* dec, ma_int64 offset, ma_seek_origin origin);
 
-    // ── ring helpers (mirror CDSource semantics exactly) ──
-    int  ringAvailable() const;
-    void ringWrite(const int16_t* data, int samples);
-    int  ringRead(int16_t* dst, int samples);
+    // ── ring helpers ──
+    int  ringAvailable() const { return (int)ring_.size(); }
+    void ringWrite(const int16_t* data, int samples);   // waits for room, but not when stopped
     void ringFlush();   // producer-side: drop buffered audio ONLY. Safe on any transport
     void ringClear();   // ringFlush + the HLS-only label snap (re-pin). NOT for ICY - see impl
 };

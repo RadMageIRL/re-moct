@@ -17,6 +17,7 @@
 #include "HostServiceHttp.h"   // core::IHttp over the injected host services (slice c)
 #include "IHeartDeepLog.h"     // set_config("deeplog", ...) - deep-log toggle across the ABI
 
+#include <cstddef>   // offsetof
 #include <cstring>
 #include <cstdlib>   // std::atoi (repin_mode config passthrough)
 #include <string>
@@ -138,6 +139,21 @@ uint32_t sp_read_encoded(void* self, uint8_t* dst, uint32_t cap,
     return inst(self)->src.readEncoded(dst, cap, codec_out, discont_out);
 }
 
+int32_t sp_stream_info(void* self, RemoctStreamInfo* out) noexcept {
+    if (!out || out->struct_size < offsetof(RemoctStreamInfo, provider)) return 0;
+    const StreamSource::StreamInfo i = inst(self)->src.streamInfo();
+    out->protocol = i.protocol;     out->format   = i.codec;
+    out->sample_rate = i.rate;      out->channels = i.channels;
+    out->kbps_measured = i.kbps_measured;
+    out->kbps_advertised = i.kbps_advertised;
+    const long id = inst(self)->src.stationId();
+    if (out->struct_size >= sizeof(RemoctStreamInfo)) {
+        out->provider   = id > 0 ? REMOCT_PROVIDER_IHEART : REMOCT_PROVIDER_NONE;
+        out->station_id = id > 0 ? id : 0;
+    }
+    return i.codec != 0 || id > 0;
+}
+
 const RemoctPlugin STREAM_PLUGIN = {
     /* abi_version  */ REMOCT_ABI_VERSION,
     /* struct_size  */ static_cast<uint32_t>(sizeof(RemoctPlugin)),
@@ -166,6 +182,7 @@ const RemoctPlugin STREAM_PLUGIN = {
     /* encoded_caps        */ sp_encoded_caps,
     /* set_encoded_capture */ sp_set_encoded_capture,
     /* read_encoded        */ sp_read_encoded,
+    /* stream_info         */ sp_stream_info,
 };
 
 } // namespace

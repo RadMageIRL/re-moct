@@ -115,6 +115,15 @@ uint32_t PluginSource::readEncoded(uint8_t* dst, uint32_t cap,
     return plugin_->read_encoded(self_, dst, cap, codec_out, discont_out);
 }
 
+RemoctStreamInfo PluginSource::streamInfo() const {
+    RemoctStreamInfo i{};
+    i.struct_size = sizeof i;
+    const bool reaches = plugin_ && plugin_->struct_size >= offsetof(RemoctPlugin, stream_info)
+                                                            + sizeof(plugin_->stream_info);
+    if (!self_ || !reaches || !plugin_->stream_info || !plugin_->stream_info(self_, &i)) i = {};
+    return i;
+}
+
 void PluginSource::setPreferDigital(bool b) {
     if (self_ && plugin_->set_config) plugin_->set_config(self_, "prefer_digital", b ? "1" : "0");
 }

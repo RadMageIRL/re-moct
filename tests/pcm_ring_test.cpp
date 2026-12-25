@@ -13,7 +13,7 @@ struct OldRing {
     void drop() { r.store(w.load()); } void settle() {}
     size_t read(float* d, size_t k) { int x = r.load(); k = std::min(k, (size_t)((w.load() - x + n) % n)); for (size_t i = 0; i < k; ++i) { d[i] = (float)b[(size_t)x] / 32768.0f; x = (x + 1) % n; } r.store(x); return k; }
 };
-struct Result { long old = 0, back = 0, reads = 0; };
+struct Result { long long old = 0, back = 0, reads = 0; };   // billions of reads: more than a long holds on Windows
 // Every sample carries the number of its epoch; a drop starts the next epoch.
 template <class Ring> static Result stress(int epochs) {
     Ring ring(4096); std::atomic<int> now{0}; std::atomic<bool> done{false}; Result res;
@@ -33,10 +33,10 @@ int main() {
     r.write(in, 3); r.drop(); r.write(in + 5, 2); CHECK(r.size() == 2); CHECK(r.read(out, 16) == 2 && out[0] == 500 / 32768.0f && out[1] == 600 / 32768.0f);
     r.drop(); r.drop(); r.settle(); CHECK(r.size() == 0 && r.room() == 10 && r.read(out, 16) == 0);
     r.write(in, 2); r.settle(); CHECK(r.size() == 2);                                // an old drop does not take new audio
-    const Result n = stress<PcmRing>(20000); std::printf("  new ring: %ld reads, %ld samples from before a drop, %ld out of order\n", n.reads, n.old, n.back); CHECK(n.old == 0 && n.back == 0 && n.reads > 0);
+    const Result n = stress<PcmRing>(20000); std::printf("  new ring: %lld reads, %lld samples from before a drop, %lld out of order\n", n.reads, n.old, n.back); CHECK(n.old == 0 && n.back == 0 && n.reads > 0);
 #ifndef __SANITIZE_THREAD__   // which reports the old ring, and rightly so
     // Whether the fault shows depends on the timing, so this is told and not checked.
-    const Result o = stress<OldRing>(20000); std::printf("  old ring: %ld reads, %ld samples from before a drop, %ld out of order\n", o.reads, o.old, o.back);
+    const Result o = stress<OldRing>(20000); std::printf("  old ring: %lld reads, %lld samples from before a drop, %lld out of order\n", o.reads, o.old, o.back);
 #endif
     std::printf(g_fail ? "pcm_ring_test: %d FAILURE(S)\n" : "pcm_ring_test: ALL PASS\n", g_fail); return g_fail != 0;
 }

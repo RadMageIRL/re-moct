@@ -28,6 +28,9 @@
 
 #include <windows.h>
 
+#include <atomic>
+#include <ctime>
+#include <thread>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -425,6 +428,138 @@ int main() {
         CHECK(saw_paused && saw_b && saw_queue && saw_vol);
         for (std::size_t i = 1; i < ev.size(); ++i) CHECK(!engineproto::sameSituation(ev[i - 1], ev[i]));   // only changes are announced
         CHECK(engine.ticks() == engine.clockTicks());   // this thread never ticked
+        CHECK(engine.services().steps() == 0);          // no store was given: the rule never ran
+    }
+
+    // ── 6. The services: one scrobble, however many clients come and go ──────
+    // The scrobble rule is the engine's (PlaybackServices.h). Here it runs on
+    // the engine's clock with NO UI, which is "the UI is absent"; and a thread
+    // plays the part of a client that attaches and detaches all the time,
+    // setting and taking away everything a client sets on the engine and reading
+    // what a client reads. What the rule sends is counted. Two tracks of 34
+    // seconds; the positions are reached by seeking.
+    {
+        const std::string LIMG = "eng_long.wav", LSHEET = "eng_long.cue";
+        CHECK(writeWav(LIMG, 68.0, 330.0));
+        {
+            FILE* f = std::fopen(LSHEET.c_str(), "wb");
+            CHECK(f != nullptr);
+            if (f) {
+                std::fputs("PERFORMER \"Long P\"\r\nTITLE \"Long Album\"\r\nFILE \"eng_long.wav\" WAVE\r\n"
+                           "  TRACK 01 AUDIO\r\n    TITLE \"L1\"\r\n    INDEX 01 00:00:00\r\n"
+                           "  TRACK 02 AUDIO\r\n    TITLE \"L2\"\r\n    INDEX 01 00:34:00\r\n", f);
+                std::fclose(f);
+            }
+        }
+        struct WantedStore : services::Store {
+            bool servicesWanted() const override { return true; }
+            services::Accounts accounts() const override { return {}; }
+        } store;
+        using What = scrobble::Decision::What;
+        using engineproto::Cmd;
+        AudioManager am;
+        am.setVolume(0.0f);
+        am.toggleMute();
+        am.crossfade_secs = 0.0f;
+        PlaylistManager pl;
+        pl.addCueAlbum(LSHEET);
+        Engine engine(am, pl);
+        engine.installAdvancePolicy();
+        std::mutex mx;
+        std::vector<scrobble::Decision> sent;
+        engine.services().attachStore(&store);
+        engine.services().send = [&](const scrobble::Decision& d) { std::lock_guard<std::mutex> lk(mx); sent.push_back(d); };
+        engine.startClock();
+        auto count = [&](What w, const char* title) {
+            std::lock_guard<std::mutex> lk(mx);
+            int n = 0;
+            for (const auto& d : sent) n += (d.what == w && d.title == title);
+            return n;
+        };
+        auto until = [&](auto pred, int ms) { const DWORD t0 = GetTickCount(); while ((long)(GetTickCount() - t0) < ms) { if (pred()) return true; Sleep(10); } return pred(); };
+        auto cmd = [&](engineproto::Command c) { Engine::Guard g(engine); return engine.execute(c); };
+
+        // The client that never stays.
+        std::atomic<bool> churn { true };
+        std::atomic<int>  cycles { 0 };
+        std::thread client([&] {
+            while (churn.load()) {
+                {
+                    Engine::Guard g(engine);                         // attach: everything a client sets
+                    engine.on_status         = [](const engineproto::Status&) {};
+                    engine.on_reply          = [](const engineproto::Reply&) {};
+                    engine.on_track_replayed = [] {};
+                    engine.arming_blocked    = [] { return false; };
+                    engine.cd_reopen         = [](const std::string&) { return false; };
+                    (void)engine.status();                           // and everything it reads
+                    (void)engine.services().nowPlaying();
+                    (void)engine.services().takeNotices();
+                }
+                Sleep(3);
+                {
+                    Engine::Guard g(engine);                         // detach: all of it taken away again
+                    engine.on_status = nullptr; engine.on_reply = nullptr; engine.on_track_replayed = nullptr;
+                    engine.arming_blocked = nullptr; engine.cd_reopen = nullptr;
+                }
+                Sleep(2);
+                cycles.fetch_add(1);
+            }
+        });
+
+        const long began = (long)std::time(nullptr);
+        CHECK(cmd({ Cmd::PlayRow, "", 0.0, 0 }).started);
+        CHECK(until([&] { return count(What::NowPlaying, "L1") == 1; }, 3000));
+        Sleep(700);
+        CHECK(count(What::NowPlaying, "L1") == 1 && count(What::Scrobble, "L1") == 0);      // told once, nothing counted yet
+        CHECK(cmd({ Cmd::SeekTo, "", 16.0 }).result == engineproto::Result::Ok);
+        Sleep(400);
+        CHECK(count(What::Scrobble, "L1") == 0);                                            // 16 of 34: not half
+        CHECK(cmd({ Cmd::SeekTo, "", 20.0 }).result == engineproto::Result::Ok);
+        CHECK(until([&] { return count(What::Scrobble, "L1") == 1; }, 3000));               // past half: one listen
+        {
+            std::lock_guard<std::mutex> lk(mx);
+            for (const auto& d : sent) if (d.what == What::Scrobble) {
+                CHECK(d.artist == "Long P" && d.album == "Long Album" && d.chosen);
+                CHECK(d.started >= began - 1 && d.started <= began + 3);                    // when the listen began, not when it was counted
+            }
+        }
+        // Everything that must NOT count it again: time, a pause, seeking back and forth.
+        Sleep(600);
+        cmd({ Cmd::Pause }); Sleep(200); cmd({ Cmd::Resume });
+        cmd({ Cmd::SeekTo, "", 2.0 });  Sleep(300);
+        cmd({ Cmd::SeekTo, "", 25.0 }); Sleep(400);
+        CHECK(count(What::NowPlaying, "L1") == 1 && count(What::Scrobble, "L1") == 1);
+        // On into the second track by itself: announced once, not counted before its own half.
+        cmd({ Cmd::SeekTo, "", 33.0 });
+        CHECK(until([&] { return count(What::NowPlaying, "L2") == 1; }, 5000));
+        Sleep(500);
+        CHECK(count(What::Scrobble, "L2") == 0 && count(What::Scrobble, "L1") == 1);
+        cmd({ Cmd::SeekTo, "", 20.0 });
+        CHECK(until([&] { return count(What::Scrobble, "L2") == 1; }, 3000));
+        // The same track started again is a new listen ...
+        CHECK(cmd({ Cmd::PlayRow, "", 0.0, 1 }).started);
+        CHECK(until([&] { return count(What::NowPlaying, "L2") == 2; }, 3000));
+        cmd({ Cmd::SeekTo, "", 20.0 });
+        CHECK(until([&] { return count(What::Scrobble, "L2") == 2; }, 3000));
+        // ... and so is the same track after a stop.
+        cmd({ Cmd::Stop });
+        CHECK(until([&] { Engine::Guard g(engine); return engine.services().rule().identity().empty(); }, 2000));
+        CHECK(cmd({ Cmd::PlayRow, "", 0.0, 1 }).started);
+        CHECK(until([&] { return count(What::NowPlaying, "L2") == 3; }, 3000));
+        Sleep(500);
+        churn.store(false);
+        client.join();
+        cmd({ Cmd::Stop });
+        engine.stopClock();
+        const int np1 = count(What::NowPlaying, "L1"), np2 = count(What::NowPlaying, "L2");
+        const int sc1 = count(What::Scrobble, "L1"),   sc2 = count(What::Scrobble, "L2");
+        std::printf("E6 services: now_playing L1=%d L2=%d scrobbles L1=%d L2=%d sent=%zu client_cycles=%d rule_steps=%lu ui_ticks=%llu\n",
+                    np1, np2, sc1, sc2, sent.size(), cycles.load(), engine.services().steps(),
+                    (unsigned long long)(engine.ticks() - engine.clockTicks()));
+        CHECK(np1 == 1 && np2 == 3 && sc1 == 1 && sc2 == 2 && sent.size() == 7);
+        CHECK(cycles.load() >= 100);                       // the client really came and went all the time
+        CHECK(engine.ticks() == engine.clockTicks());      // nobody but the clock ticked: no UI
+        for (const std::string& f : { LIMG, LSHEET }) std::remove(f.c_str());
     }
 
     for (const std::string& f : { IMG, SHEET, A, B, C }) std::remove(f.c_str());

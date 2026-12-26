@@ -24,6 +24,8 @@
 #include "AudioManager.h"
 #include "PlaylistManager.h"
 #include "Engine.h"
+#include "ConfigStore.h"
+#include "ScrobbleSender.h"
 #include "Config.h"
 #include "StringUtils.h"
 #include "Version.h"
@@ -292,8 +294,13 @@ int main(int argc, char* argv[]) {
         // engine's now (Engine.cpp; the policy was two lambdas here and is moved
         // there unchanged). The two calls it makes into the UI are hooks, set once
         // the UI exists.
+        ConfigStore store(config);               // the settings, as far as the services may see them
         Engine engine(audio, playlist);
         engine.installAdvancePolicy();
+        // The scrobble rule is the engine's. It reads the two accounts through
+        // the store and sends through this sender; a client has neither.
+        engine.services().attachStore(&store);
+        engine.services().send = services::accountSender(store);
 
         // ── Command-line args ─────────────────────────────────────────────
         for (int i = 1; i < argc; ++i) {

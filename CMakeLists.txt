@@ -65,6 +65,8 @@ set(REMOCT_SOURCES
     src/UIManager.cpp
     src/AudioManager.cpp
     src/Engine.cpp                # experimental-detachengine: the engine's clock, lock and advance policy
+    src/PlaybackServices.cpp      # experimental-detachengine: what is playing, the scrobble rule
+    src/ScrobbleSender.cpp        # experimental-detachengine: the rule's decisions to Last.fm and ListenBrainz
     src/PlaylistManager.cpp
     src/LibraryScanner.cpp        # library slice 3: the [Library] section now drives it
     src/Config.cpp

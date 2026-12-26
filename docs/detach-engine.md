@@ -30,10 +30,10 @@ that must happen while music plays is driven by the UI's key loop (a wait of up 
 for a key, then the work). There is no place to cut that with one stroke. So the order is:
 
 1. **A clock and a lock of the engine's own** (done, `include/Engine.h`).
-2. Engine work moves out of the UI into the engine, one piece at a time (begun: the advance
-   policy, arming, manual next and previous).
+2. Engine work moves out of the UI into the engine, one piece at a time (done so far: the
+   advance policy, arming, and the first of the services, see "The services" below).
 3. Commands and events, in the same process, until the UI needs nothing else for transport
-   (begun: `include/EngineProtocol.h`, see below).
+   (every start and every transport key: done, see below; playlist and queue changes: not yet).
 4. Only then a local transport (named pipe, Unix socket), the command line, attach and detach.
 
 Each step leaves a program that passes the whole test suite and behaves as before when
@@ -54,8 +54,46 @@ it for one tick. The audio callback takes no lock, as before.
 `REMOCT_X_CLOCK=off` in the environment leaves the clock thread off: the engine is then
 driven by the UI loop alone, as the program was before this step.
 
-Still driven by the UI loop only, because the code still lives in the UI: scrobbling, OS
-media control, the recorder's title feed, resume positions, the sleep timer, play counts.
+Still driven by the UI loop only, because the code still lives in the UI: OS media control,
+the recorder's title feed, resume positions, the sleep timer, play counts. Scrobbling is the
+engine's (below).
+
+## The services
+
+What a player does for its listener with nobody watching was one function of the UI,
+`updateScrobbler`, 425 lines that did seven things in one pass. It was read whole before
+anything moved, and one seam was found in it: **the record of what is playing**. It was put
+together inside the function and then used four times.
+
+| Piece | Where | What it is |
+|---|---|---|
+| The record | `include/NowPlaying.h` | plain facts in (playing or not, a station's title line, a CD track and what is known of it, a file's tags, the play instance number), one record out: artist, title, album, position, length, radio or not, and whether it may reach a listening history. No audio manager, no clock |
+| The rule | `include/ScrobbleRule.h` | the record and the wall clock in, decisions out: "now playing", "scrobble", a line for the log, "say that an assumed disc is not scrobbled". The old lines, moved one for one, with their state |
+| The services | `include/PlaybackServices.h`, `src/PlaybackServices.cpp` | owned by the engine. Gathers the facts, steps the rule 20 times a second from `Engine::tick`, keeps notices for a client |
+| The sender | `include/ScrobbleSender.h`, `src/ScrobbleSender.cpp` | Last.fm and ListenBrainz, each request on a thread of its own, as before. Apart from the services, so that they build and are tested without the two clients and without a network |
+| The settings, as far as the services may see them | `include/ConfigStore.h` over `services::Store` | the two accounts and the old gate ("an account or Discord is set up"), nothing else |
+
+**One rule per engine, none in a client.** The rule's state left the UI object. A client
+that comes or goes can neither run it a second time nor reset it.
+
+**What stays with a client**, and reads the engine's record: logins (they are dialogues),
+cover art, the OS media card, Discord, and every message to the user. The card and Discord
+are presentations of the record with art lookups of their own; with no client there is
+neither. That is a limit of this step and it is named here, not hidden: on Linux the card
+could live in the engine, on Windows it needs the program's window.
+
+**Two facts go from a client to the engine**, because only a client has them: the titles of
+the CD in the drive after a MusicBrainz lookup (`setDiscTitles`), and which file is a podcast
+episode (`markEpisode`). They are pushed, not asked for through a callback, so that the same
+calls work across a process boundary later. Without disc titles a CD is unmatched and never
+scrobbles, which is the safe side.
+
+**Kept exactly:** every threshold, the junk filters, the three ways the same track becomes a
+new listen (a new play instance, repeat one, a stop in between), the three things that never
+scrobble (an episode, an unmatched CD track, a CD whose medium was assumed), and the wording
+of the log lines. Also kept, although it is an oddity: with no account and no Discord the
+function did nothing at all, so the OS media card gets no title then. That is how 1.6.5
+behaves; it is recorded as a finding and not changed here.
 
 ## Step 3, as far as it goes: commands, status and events in one process
 
@@ -141,8 +179,8 @@ It reads no settings of a normal installation and writes none.
 
 ## Not built yet
 
-Scrobbling, OS media control, resume positions, the sleep timer and play counts are still
-driven by the UI loop, so a detached engine would play but not scrobble. The transport, the
+OS media control, Discord, resume positions, the sleep timer, play counts and the recorder's
+title feed are still driven by the UI loop. The transport, the
 command line, attach and detach, and everything measured against them, are not started.
 A future web front end is an idea only; the command and event interface is to be kept
 open for it (versioned, fields added and never renamed), and nothing of it is built.

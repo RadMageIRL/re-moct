@@ -32,12 +32,16 @@
 //
 // The audio callback is NOT involved: it never took a lock and takes none now.
 //
+// SERVICES. What a player does for its listener with nobody watching is the
+// engine's too (PlaybackServices.h): the record of what is playing and the
+// scrobble rule so far. tick() steps them.
+//
 // WHAT STILL LIVES IN THE UI and is therefore still driven by the UI loop
-// only: scrobbling, OS media control, the recorder's title feed, resume
-// positions, the sleep timer, play counts. Moving those here, one at a time,
-// is the next step. Until then a detached engine would play but not scrobble.
+// only: OS media control, the recorder's title feed, resume positions, the
+// sleep timer, play counts. Moving those here, one at a time, goes on.
 
 #include "EngineProtocol.h"
+#include "PlaybackServices.h"
 
 #include <atomic>
 #include <chrono>
@@ -104,6 +108,11 @@ public:
     // position, which is asked for.
     std::function<void(const engineproto::Status&)> on_status;
 
+    // The services of the engine: what is playing, the scrobble rule. One per
+    // engine, none in a client. Used with the lock held.
+    PlaybackServices&       services()       { return services_; }
+    const PlaybackServices& services() const { return services_; }
+
     // Wires AudioManager's track-end and preload callbacks to the advance
     // policy. Once, before anything plays.
     void installAdvancePolicy();
@@ -143,6 +152,8 @@ private:
     AudioManager&    audio_;
     PlaylistManager& playlist_;
     std::recursive_mutex mtx_;
+    PlaybackServices services_;
+    std::chrono::steady_clock::time_point last_services_at_ {};
 
     // UI-thread mirrors no more: the engine owns what is armed (see NextArm.h
     // for why these are mirrors and never read back from AudioManager).

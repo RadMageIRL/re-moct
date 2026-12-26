@@ -16,6 +16,7 @@
 #include "Version.h"
 
 #include <chrono>
+#include <ctime>
 #include <cmath>
 #include <filesystem>
 
@@ -24,7 +25,7 @@ namespace { thread_local bool t_on_clock = false; }
 bool Engine::onClockThread() { return t_on_clock; }
 
 Engine::Engine(AudioManager& audio, PlaylistManager& playlist)
-    : audio_(audio), playlist_(playlist) {
+    : audio_(audio), playlist_(playlist), services_(audio, playlist) {
     // The first line a process writes to the log is slow: the logger looks through
     // its folder for old files to trim (1.8 s were measured in a full temporary
     // folder). That must not happen inside a tick, at a track boundary. So it
@@ -63,6 +64,13 @@ void Engine::tick() {
         && !(arming_blocked && arming_blocked()))
         ::reconcileNextArm(audio_, playlist_, armed_next_, failed_next_);
     ticks_.fetch_add(1, std::memory_order_relaxed);
+    // The services look at what is playing 20 times a second: often enough for
+    // rules that count in whole seconds, and after the advance above, as the
+    // UI loop had it.
+    if (t0 - last_services_at_ >= std::chrono::milliseconds(50)) {
+        last_services_at_ = t0;
+        services_.tick((long)std::time(nullptr));
+    }
     // Tell whoever listens when the situation changed: at once after a command
     // (so what a command did is never skipped over by the next one), otherwise
     // looked at 20 times a second at most. A status is a handful of strings.
@@ -250,6 +258,7 @@ void Engine::onTrackEnd() {
             // whether the new pass earns a scrobble; this just stops the
             // guard from suppressing it. Reachable by files and CD only -
             // a stream never fires this callback.
+            services_.trackReplayed();
             if (on_track_replayed) on_track_replayed();
             playPath(p.value());
         }

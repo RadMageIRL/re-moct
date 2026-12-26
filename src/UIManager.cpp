@@ -3046,7 +3046,24 @@ DiscPick UIManager::applyReleaseTitles(const MBRelease& rel) {
             }
         }
     }
+    pushCdIdentity();
     return pick;
+}
+
+// The titles of the disc, and whether its medium was only assumed, are a fact
+// the engine's services need and only this side has. Handed over whole whenever
+// they change.
+void UIManager::pushCdIdentity() {
+    if (!engine_) return;
+    std::map<int, nowplaying::DiscTrack> titles;
+    for (const auto& [tnum, id] : cd_identity_) titles[tnum] = { id.title, id.artist, id.album };
+    engine_->services().setDiscTitles(std::move(titles), cd_identity_assumed_);
+}
+
+void UIManager::clearCdIdentity() {
+    cd_identity_.clear();
+    cd_identity_assumed_ = false;
+    if (engine_) engine_->services().clearDiscTitles();
 }
 
 // ─── The picker's medium stage ───────────────────────────────────────────────
@@ -6539,55 +6556,8 @@ std::string UIManager::stationLabel(const std::string& url) const {
 // the recorder's ad classification shares the scrobbler's vocabulary; the two
 // callers below are unchanged.)
 
-// Canonical track identity for scrobble dedup. iHeart sometimes relabels the SAME
-// song mid-play with a different EXTINF string - moving the featured artist between
-// the artist and title fields and/or changing spacing, e.g.:
-//     "Pink Pantheress / Zara Larsson - Stateside"
-//     "PinkPantheress - Stateside + Zara Larsson"
-// Raw-string comparison reads those as two tracks and re-arms now-playing/scrobble.
-// We collapse both to the same identity by: lowercasing the combined artist+title,
-// splitting on featuring/separator markers into name-chunks, stripping every chunk
-// to bare alphanumerics (so "pink pantheress" == "pinkpantheress"), then sorting the
-// chunks (so field position doesn't matter) and joining. Identical sets -> same id.
-static std::string normTrackId(const std::string& artist, const std::string& track) {
-    std::string blob = artist + " - " + track;
-    for (auto& c : blob) c = (char)std::tolower((unsigned char)c);
-
-    // Replace separator/featuring markers with a sentinel newline. Longest first so
-    // multi-char markers win over their substrings.
-    static const char* seps[] = {
-        " featuring ", " feat. ", " feat ", " ft. ", " ft ", " with ",
-        "(featuring ", "(feat. ", "(feat ", "(ft. ", "(ft ",
-        " vs. ", " vs ", " x ", " - ", " / ", " + ", " & ",
-        "/", "+", "&", ",", "(", ")", "[", "]"
-    };
-    for (const char* s : seps) {
-        std::string from = s;
-        size_t pos = 0;
-        while ((pos = blob.find(from, pos)) != std::string::npos) {
-            blob.replace(pos, from.size(), "\n");
-            pos += 1;
-        }
-    }
-
-    // Split on the sentinel; reduce each chunk to bare [a-z0-9].
-    std::vector<std::string> chunks;
-    size_t i = 0;
-    while (i <= blob.size()) {
-        size_t e = blob.find('\n', i);
-        if (e == std::string::npos) e = blob.size();
-        std::string c;
-        for (size_t k = i; k < e; ++k)
-            if (std::isalnum((unsigned char)blob[k])) c += blob[k];
-        if (!c.empty()) chunks.push_back(c);
-        i = e + 1;
-    }
-    std::sort(chunks.begin(), chunks.end());
-
-    std::string id;
-    for (const auto& c : chunks) { id += c; id += '|'; }
-    return id;
-}
+// (normTrackId moved verbatim to StringUtils.h with the scrobble rule: the rule is the
+// engine's now, and the Discord gate below still shares its identity.)
 
 // Spawn a one-shot worker to resolve an album-cover URL (iTunes/Deezer) off the
 // UI thread. Single in-flight at a time; the result is picked up by the deferred
@@ -6626,17 +6596,17 @@ void UIManager::startDiscordArtLookup(const std::string& artist,
 // a song mid-play, and re-firing on that would be a real duplicate).
 //
 // All THREE strings have to go. The branch needs `!same_track` AND a differing
-// artist-or-title; clearing scrob_normid_ alone satisfies the first and leaves
-// the second false, so nothing would happen.
+// artist-or-title; clearing the identity alone satisfies the first and leaves
+// the second false, so nothing would happen. (scrobble::Rule::replayed does it.)
 //
 // Deliberately a direct clear rather than a deferred flag: this is called from
-// the track-end callback, which runs from audio_.pollEvents() on the UI thread
-// earlier in the same tick than updateScrobbler(), so the clear is already
-// visible when the scrobbler next looks.
+// the track-end callback, which runs from audio_.pollEvents() earlier in the
+// same tick than the rule's step, so the clear is already visible when the rule
+// next looks.
 void UIManager::onTrackReplayed() {
-    scrob_normid_.clear();
-    scrob_artist_.clear();
-    scrob_track_.clear();
+    // The scrobble rule's own reset for this is the engine's (the rule lives
+    // there: PlaybackServices::trackReplayed, and the play instance number in
+    // the record). What is left here is the presentation of the same event.
     // Discord Rich Presence has the same blind spot, for the same reason: its
     // change gate is keyed on artist and title, so a replay of the same track
     // never opens it and discord_start_ is never re-based - Discord keeps counting
@@ -6702,15 +6672,14 @@ void UIManager::updateScrobbler() {
         && !config_.discord_presence
         )
         return;   // nothing to drive (no scrobbler, no Discord) -> no-op
+    if (!engine_) return;
 
-    auto st = audio_.state();
-    if (st != PlaybackState::Playing && st != PlaybackState::Paused) {
-        // Stopped -> reset. scrob_normid_ goes too: it is what the same-track
-        // guard actually compares, so leaving it set meant stopping a track and
-        // playing the SAME one again was read as a continuation of the play
-        // already scrobbled, and the replay was silently dropped. Clearing all
-        // three lets the guard's normal new-track branch fire on the replay.
-        scrob_artist_.clear(); scrob_track_.clear(); scrob_normid_.clear();
+    // WHAT IS PLAYING is the engine's record now (NowPlaying.h): the engine
+    // makes it once and its scrobble rule reads the same one. What follows is
+    // the presentation of that record: the OS media card and Discord.
+    const nowplaying::Record rec = engine_->services().nowPlaying();
+    if (rec.kind == nowplaying::Kind::Nothing) {
+        // Stopped. (The scrobble identity is reset by the rule itself.)
         if (discord_active_) { discord_.clearActivity(); discord_active_ = false; }
         // discord_normid_ goes with them: it is what the gate now compares, so
         // leaving it set would make playing the SAME song again after a stop look
@@ -6719,122 +6688,27 @@ void UIManager::updateScrobbler() {
         discord_artist_.clear(); discord_track_.clear(); discord_normid_.clear();
         return;
     }
-
-    // A new play instance? Then whatever the guard below is holding belongs to the
-    // previous play, even when the track is byte-identical - replaying the current
-    // row, starting the same file again from any of the browser sections, or
-    // re-entering the CD track already playing is a new listen and must be allowed
-    // to scrobble on its own merits. The counter answers this with a number
-    // instead of asking metadata a question it cannot answer, and it covers files
-    // and discs alike. It never moves for a stream (play() diverts to beginStream
-    // before its increment, and playCDTrack needs a CD mode that beginStream tears
-    // down), so an iHeart mid-play relabel cannot reach this and the guard still
-    // suppresses it. The repeat-one callback and the stopped-state reset still
-    // clear directly; those routes are now belt-and-braces rather than the only
-    // cover, and they are idempotent with this one.
-    if (const std::uint64_t gen = audio_.playGeneration(); gen != scrob_play_gen_) {
-        scrob_play_gen_ = gen;
-        onTrackReplayed();      // same clear, so both routes behave identically
+    // A new play instance? Then Discord's time bar belongs to the previous play,
+    // even when the track is byte-identical. (The rule does its own reset from
+    // the same number.)
+    if (rec.play != discord_play_gen_) {
+        discord_play_gen_ = rec.play;
+        onTrackReplayed();
     }
-
-    std::string artist, track, album;
-    bool is_radio = false;
-    bool cd_unmatched = false;   // CD playing, no MusicBrainz match (see below)
-    int  pos = 0, dur = 0;
-
-    if (audio_.streamMode()) {
-        is_radio = true;
-        std::string np = audio_.streamNowPlaying();    // "Artist - Title"
-        auto dash = np.find(" - ");
-        if (dash == std::string::npos) return;         // no parseable now-playing yet
-        artist = np.substr(0, dash);
-        track  = np.substr(dash + 3);
-    } else if (audio_.cdMode() && audio_.cdCurrentTrack() != CDSource::kNoTrack) {
-        // CD: pull raw UTF-8 artist/title from the cached MusicBrainz release.
-        // (The playlist's display_title is combined "Artist - Title" AND
-        //  ASCII-sanitized for the terminal, so it's unsuitable for scrobbling.)
-        // No MB metadata for this track -> leave artist/track empty so the guard
-        // below skips: CD scrobbling requires a MusicBrainz lookup (Ctrl+R).
-        int tnum = audio_.cdCurrentTrack();
-        // THE DISPLAY'S ANSWER, NOT A SECOND ONE. This used to call
-        // pickDiscForTrackCount itself - a fifth site re-deriving a decision
-        // four others had already made - and it got that decision wrong two
-        // different ways. It could not see the medium the user had CHOSEN, so a
-        // chosen disc 2 scrobbled disc 1's track of the same number. And it
-        // resolved a possibly-STALE release against a LIVE count of the current
-        // playlist's rows, which does not fail but succeeds wrongly: it finds
-        // whichever medium of the old release happens to match the new disc's
-        // track count and reports it with full confidence.
-        //
-        // cd_identity_ is written by applyReleaseTitles at the moment it titles
-        // the rows, so this is by construction the same release AND the same
-        // medium the screen is showing. It cannot drift, because there is no
-        // longer a second derivation to drift from. Absent = we do not know what
-        // this track is, and the branch below refuses to send anything.
-        std::string cd_title, cd_artist, cd_album;
-        if (auto it = cd_identity_.find(tnum); it != cd_identity_.end()) {
-            cd_title  = it->second.title;
-            cd_artist = it->second.artist;
-            cd_album  = it->second.album;
-        }
-        if (!cd_title.empty()) {
-            artist = cd_artist;
-            track  = cd_title;
-            album  = cd_album;
-            pos = (int)audio_.cdPositionSec();
-            dur = (int)audio_.cdDurationSec();
-        } else {
-            // No MusicBrainz match: the OS card still gets real track identity -
-            // the same title the playlist rows show for this disc ("CD Track NN",
-            // or whatever the row displays) and the CD clocks - instead of being
-            // skipped by the guard below, which left the card showing the
-            // PREVIOUS track's metadata over a live CD position. artist stays
-            // empty (title-only publish, the podcast shape); cd_unmatched keeps
-            // the Last.fm/ListenBrainz section skipped exactly as the old
-            // empty-fields trick did - a track-number pseudo-title must never
-            // scrobble.
-            cd_unmatched = true;
-            for (std::size_t k2 = 0; k2 < playlist_.size(); ++k2) {
-                const auto& e = playlist_.at(k2);
-                if (isCDTrackPath(e.path) && cdTrackNumber(e.path) == tnum) {
-                    track = e.display_title.empty()
-                                ? e.path.substr(e.path.find(':') + 1)  // "CD Track NN"
-                                : e.display_title;
-                    break;
-                }
-            }
-            if (track.empty()) {   // disc playing but rows absent (edge): synthesize
-                char buf[16];
-                std::snprintf(buf, sizeof buf, "CD Track %02d", tnum);
-                track = buf;
-            }
-            pos = (int)audio_.cdPositionSec();
-            dur = (int)audio_.cdDurationSec();
-        }
-    } else {
-        const auto& t = audio_.currentTrack();
-        artist = t.artist; track = t.title; album = t.album;
-        pos = (int)audio_.positionSec();
-        dur = (int)audio_.durationSec();
-    }
-    // Trim whitespace on radio-derived fields.
-    auto trim = [](std::string& x){
-        while (!x.empty() && (x.front()==' '||x.front()=='\t')) x.erase(x.begin());
-        while (!x.empty() && (x.back()==' '||x.back()=='\t')) x.pop_back();
-    };
-    trim(artist); trim(track);
-    // Episodes routinely ship no artist ID3 tag (LocalFileSource leaves artist empty;
-    // title falls back to the filename). Require only a title for a podcast so the OS
-    // card / Discord still publish with the RSS art - otherwise the whole publish below
-    // is skipped and nothing shows. Music/radio keep both-required as the junk filter
-    // (empty metadata = ad break / unresolved stream).
-    if (track.empty() || (artist.empty() && !isPlayingPodcast() && !cd_unmatched)) {
+    const bool is_radio = rec.radio;
+    if (!rec.named) {
+        // No parseable title line of a station yet, or empty metadata (an ad break,
+        // an unresolved stream, a file with no title): nothing is shown.
         static bool warned = false;
-        if (!warned) { sclog("skip: empty artist/track (radio=%d) np=\"%s\"",
-                             (int)is_radio, audio_.streamMode() ? audio_.streamNowPlaying().c_str() : "(file)"); warned = true; }
+        if (!warned && !(audio_.streamMode() && audio_.streamNowPlaying().find(" - ") == std::string::npos)) {
+            sclog("skip: empty artist/track (radio=%d) np=\"%s\"",
+                  (int)is_radio, audio_.streamMode() ? audio_.streamNowPlaying().c_str() : "(file)"); warned = true; }
         return;
     }
-    artist = deinvertArtist(artist);   // "Shins, The" -> "The Shins" for both services
+    const std::string& artist = rec.artist;
+    const std::string& track  = rec.title;
+    const std::string& album  = rec.album;
+    const int pos = rec.position, dur = rec.duration;
     // OS media control (osmedia-seam): publish to SMTC / MPRIS on a real change,
     // reusing these resolved values (no second assembler) and independent of the
     // Discord toggle. Radio art is the stream cover URL; local-file cover via the
@@ -6969,104 +6843,16 @@ void UIManager::updateScrobbler() {
         }
     }
 
-    // Podcasts are not music: a playing episode never reaches the scrobbler. The OS
-    // now-playing card + Discord above publish it with the show's RSS art (handled via
-    // isPlayingPodcast above); only the Last.fm/ListenBrainz path below is skipped (the
-    // scrobble code itself is untouched - it is simply never invoked, like other
-    // non-music sources). This is the load-bearing exclusion point, via the one predicate.
-    if (isPlayingPodcast())
-        return;
-    // An unmatched CD publishes to the card/Discord above but never scrobbles:
-    // "CD Track NN" is a slot number, not a song identity. Same exclusion the
-    // old empty-fields trick provided, now explicit (the fields carry real
-    // display values for the card these days).
-    if (cd_unmatched)
-        return;
-    // Q3: THE MEDIUM WAS ASSUMED, SO NOTHING PERMANENT LEAVES. The rows above
-    // were titled from a disc the program fell back to, not one it identified,
-    // and the screen says so in red. A scrobble carries no such warning and
-    // cannot be taken back - the wrong ones from this exact cause are in a real
-    // listening history now.
-    //
-    // Deliberately BELOW publishMedia and the Discord block: those two show what
-    // the screen shows and replace themselves on the next track, so suppressing
-    // them would be a worse lie than showing the same guess. This is the same
-    // line cd_unmatched draws one statement above, for the same reason.
-    //
-    // A release the user picked BY HAND is not caught here and is not meant to
-    // be: its tracklist is trusted on his say-so, which is the workaround he
-    // relies on when the disc ID matches badly.
-    if (audio_.cdMode() && cd_identity_assumed_) {
-        const int tn = audio_.cdCurrentTrack();
-        if (tn != scrob_assumed_said_for_) {
-            scrob_assumed_said_for_ = tn;   // once per track, not once per tick
+    // Whether this is scrobbled, and when, is the engine's (ScrobbleRule.h): a
+    // podcast never, an unmatched CD track never, an assumed disc never. What the
+    // engine has to say about it to the listener arrives as a notice.
+    for (const services::Notice& n : engine_->services().takeNotices()) {
+        if (n.kind == services::Notice::Kind::AssumedDiscNotScrobbled) {
             // A toast, not mb_status_: the ambiguity note already occupies that
             // line with the CAUSE, and this is the consequence. Overwriting the
             // explanation with its own result would lose the more useful half.
             showTrackToast("Not scrobbling: this disc is assumed, not confirmed",
                            "F5 to choose which disc", "");
-        }
-        return;
-    }
-
-    const std::string& k  = config_.lastfm_key;
-    const std::string& s  = config_.lastfm_secret;
-    const std::string& sk = config_.lastfm_session;
-
-    // New track? -> reset state + send now-playing in the background.
-    // Compare on canonical identity, not the raw string: iHeart relabels the same
-    // song mid-play (featured artist hops fields / spacing changes), which would
-    // otherwise reset the timer, re-send now-playing, and risk a duplicate scrobble.
-    // A relabel keeps the FIRST-seen (usually cleaner) strings and the original timer.
-    std::string normid = normTrackId(artist, track);
-    bool same_track = !scrob_normid_.empty() && normid == scrob_normid_;
-    if (!same_track && (artist != scrob_artist_ || track != scrob_track_)) {
-        scrob_artist_ = artist; scrob_track_ = track; scrob_album_ = album;
-        scrob_normid_ = normid;
-        scrob_start_  = (long)std::time(nullptr);
-        scrob_done_   = false;
-        if (!looksLikeRealTrack(artist, track) || (is_radio && (hasDamagedText(artist) || hasDamagedText(track)))) {   // ad/station junk -> skip both services
-            sclog("skip now-playing (junk): %s - %s", artist.c_str(), track.c_str());
-            return;
-        }
-        sclog("now-playing: %s - %s (radio=%d dur=%d)", artist.c_str(), track.c_str(), (int)is_radio, dur);
-        if (!sk.empty())
-            std::thread([=]{ LastFm::updateNowPlaying(k, s, sk, artist, track, album); }).detach();
-        if (!config_.listenbrainz_token.empty()) {
-            std::string lbtok = config_.listenbrainz_token;
-            std::thread([=]{ ListenBrainz::playingNow(lbtok, artist, track, album); }).detach();
-        }
-        return;
-    }
-
-    if (scrob_done_) return;
-
-    // Scrobble threshold: >30s track, played >=50% or 4min (files);
-    // radio has no known duration, so use a conservative 90s of listening.
-    long elapsed = (long)std::time(nullptr) - scrob_start_;
-    bool ready = false;
-    if (is_radio) {
-        ready = (elapsed >= 90);
-    } else if (dur > 30) {
-        int threshold = dur / 2;
-        if (threshold > 240) threshold = 240;
-        ready = (pos >= threshold);
-    }
-    if (ready) {
-        scrob_done_ = true;
-        if (!looksLikeRealTrack(artist, track) || (is_radio && (hasDamagedText(artist) || hasDamagedText(track)))) {   // ad/station junk -> skip both services
-            sclog("skip scrobble (junk): %s - %s", artist.c_str(), track.c_str());
-            return;
-        }
-        sclog("scrobble: %s - %s (elapsed=%ld pos=%d dur=%d)", artist.c_str(), track.c_str(), elapsed, pos, dur);
-        long ts = scrob_start_;
-        bool chosen = !is_radio;          // radio: chosenByUser=0
-        std::string a = artist, t = track, al = album;
-        if (!sk.empty())
-            std::thread([=]{ LastFm::scrobble(k, s, sk, a, t, ts, chosen, al); }).detach();
-        if (!config_.listenbrainz_token.empty()) {
-            std::string lbtok = config_.listenbrainz_token;
-            std::thread([=]{ ListenBrainz::submitSingle(lbtok, a, t, ts, al); }).detach();
         }
     }
 }
@@ -12698,6 +12484,7 @@ void UIManager::playEpisodeFile(const std::string& local_path, const std::string
     send({ engineproto::Cmd::PlayPath, local_path });
     podcast_playing_id_     = id;
     podcast_playing_path_   = local_path;
+    if (engine_) engine_->services().markEpisode(local_path);
     podcast_playing_pos_    = 0.0;
     podcast_playing_dur_    = 0.0;              // refined from TagLib (track duration) each tick
     podcast_resume_pending_ = true;             // silent one-shot seek to the saved position
@@ -13107,7 +12894,7 @@ void UIManager::updatePodcastProgress() {
         if (!podcast_playing_id_.empty()) {     // transition: stopped or switched away
             flushPodcastProgress();
             podcast_playing_id_.clear();
-            podcast_playing_path_.clear();
+            podcast_playing_path_.clear(); if (engine_) engine_->services().markEpisode("");
             podcast_playing_pos_ = 0.0;
             podcast_playing_dur_ = 0.0;
             podcast_resume_pending_ = false;
@@ -13157,7 +12944,7 @@ bool UIManager::onEpisodeTrackEnd() {
         config_.save();
     }
     podcast_playing_id_.clear();
-    podcast_playing_path_.clear();
+    podcast_playing_path_.clear(); if (engine_) engine_->services().markEpisode("");
     podcast_playing_pos_ = 0.0;
     podcast_playing_dur_ = 0.0;
     podcast_resume_pending_ = false;

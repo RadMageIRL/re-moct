@@ -693,6 +693,7 @@ if(WIN32)
     add_executable(engine_clock_test
         engine_clock_test.cpp
         ${CMAKE_SOURCE_DIR}/src/Engine.cpp
+        ${CMAKE_SOURCE_DIR}/src/PlaybackServices.cpp
         ${CMAKE_SOURCE_DIR}/src/AudioManager.cpp
         # P3 product-path block: the real PlaylistManager drives the repeat/queue
         # decisions exactly as main.cpp's callbacks do (TagLib already linked).
@@ -967,6 +968,13 @@ add_test(NAME cue_sheet_test COMMAND cue_sheet_test)
 add_executable(engine_protocol_test engine_protocol_test.cpp)
 target_include_directories(engine_protocol_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 add_test(NAME engine_protocol_test COMMAND engine_protocol_test)
+
+# scrobble_rule_test (experimental-detachengine): the record of what is playing
+# (NowPlaying.h) and the scrobble rule (ScrobbleRule.h), which were lines of the
+# UI's services function and are the engine's now. Header-only, no audio.
+add_executable(scrobble_rule_test scrobble_rule_test.cpp)
+target_include_directories(scrobble_rule_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME scrobble_rule_test COMMAND scrobble_rule_test)
 
 # cue_playback_test: the resolver (CueResolve.h) and the region in the SHIPPING
 # LocalFileSource, on generated audio whose samples are a counter, so a

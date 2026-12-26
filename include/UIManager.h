@@ -627,14 +627,11 @@ private:
     // Single-disc releases are never ambiguous, and neither is a unique
     // track-count match, so the ordinary case cannot be blocked by this.
     bool cd_identity_assumed_ = false;
-    // The CD track this was last announced for: once per TRACK, not per tick.
-    int  scrob_assumed_said_for_ = -1;
-    // UI thread only, like the rows it describes.
-    void clearCdIdentity() {
-        cd_identity_.clear();
-        cd_identity_assumed_    = false;
-        scrob_assumed_said_for_ = -1;
-    }
+    // UI thread only, like the rows it describes. Both hand the result to the
+    // engine, whose scrobble rule is the reader of it (the "said once per track"
+    // mark went there with the rule).
+    void clearCdIdentity();
+    void pushCdIdentity();
 
     // ── The release / medium picker (^R), two stages in one overlay ──────────
     // Stage 0 chooses between the releases a disc ID resolves to; stage 1
@@ -1021,9 +1018,7 @@ private:
     std::thread       lb_validate_thread_;
     void startListenBrainzValidate(const std::string& token);
 
-    // Last.fm scrobble state machine
-    std::string scrob_artist_, scrob_track_, scrob_album_;
-    std::string scrob_normid_;           // canonical identity of the committed track (relabel dedup)
+    // (The scrobble rule and its state are the engine's: ScrobbleRule.h.)
     std::string discord_radio_art_;      // last iHeart digital cover URL pushed to Discord ("" = logo)
     // Discord Rich Presence (Ctrl+D). Mirrors the scrobbler's track-change moment.
     DiscordRP   discord_{"1519141025195491338"};   // RE-MOCT application id
@@ -1056,13 +1051,11 @@ private:
                                const std::string& album,
                                const std::string& key,
                                bool song = false);
-    long        scrob_start_ = 0;        // unix time the current track started
-    bool        scrob_done_  = false;    // already scrobbled this track
-    // The play generation this scrobble state belongs to. When AudioManager's
-    // count moves, a new FILE play started - which is the one thing metadata
-    // cannot tell us when the replayed track is the same one.
-    std::uint64_t scrob_play_gen_ = 0;
-    void        updateScrobbler();       // called each tick; fires now-playing + scrobble
+    // The play instance Discord's time bar belongs to. When the record's number
+    // moves, a new play started - which is the one thing metadata cannot tell us
+    // when the replayed track is the same one.
+    std::uint64_t discord_play_gen_ = 0;
+    void        updateScrobbler();       // called each tick; logins, OS media card, Discord (the rule is the engine's)
     std::vector<RadioStation> radio_results_;
     std::map<std::string, std::string> directory_ids_;   // address -> Radio Browser id, for stations started from a search
     // [Podcasts] level-2 backing store: the episodes of the entered feed. The

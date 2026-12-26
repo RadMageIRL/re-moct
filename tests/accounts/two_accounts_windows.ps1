@@ -28,7 +28,7 @@ Say 'the first account: no engine yet' (A status) 3
 Start-Process -FilePath $X -ArgumentList '--daemon' -WindowStyle Hidden; Start-Sleep 4
 Say 'it runs one' (A volume 33) 0
 $null = A status --json; Say 'and reaches it' ($script:said | ConvertFrom-Json).volume 33
-$mine = Pipes; Say 'one pipe' $mine.Count 1
+$mine = @(Pipes); Say 'one pipe' $mine.Count 1
 Say 'the second account sees no engine' (AsB $X @('status')) 3
 @"
 param([string]`$name)
@@ -41,12 +41,12 @@ $own = & $ps -NoProfile -ExecutionPolicy Bypass -File "$D\raw.ps1" $mine[0]; Say
 
 $null = StartB $X @('--daemon'); Start-Sleep 5
 Say 'the second account runs one beside it' (AsB $X @('volume','44')) 0
-Say 'two pipes' (Pipes).Count 2
+Say 'two pipes' (@(Pipes).Count) 2
 $null = AsB $X @('status','--json'); $vb = ($script:said | ConvertFrom-Json).volume; $null = A status --json; $va = ($script:said | ConvertFrom-Json).volume
 Say 'each has its own volume' "$va $vb" '33 44'
 Say 'the second account ends its own' (AsB $X @('shutdown')) 0; Start-Sleep 2
-Say 'the first one still runs' "$(A status) $((Pipes) -join ' ')" "0 $($mine[0])"
-Say 'and ends' (A shutdown) 0; Start-Sleep 2; Say 'no pipe is left' (Pipes).Count 0
+Say 'the first one still runs' "$(A status) $(@(Pipes) -join ' ')" "0 $($mine[0])"
+Say 'and ends' (A shutdown) 0; Start-Sleep 2; Say 'no pipe is left' (@(Pipes).Count) 0
 
 # the second account is first: a pipe under the name that the first account's engine would use
 @"
@@ -55,7 +55,7 @@ param([string]`$name)
 `$b = New-Object byte[] 4096; for (`$i = 0; `$i -lt 80; `$i++) { if (`$t.IsCompleted) { `$n = `$s.Read(`$b, 0, 4096); "heard `$n bytes"; break }; Start-Sleep -Milliseconds 250 }
 "@ | Set-Content "$D\squat.ps1"
 $sq = StartB $ps @('-NoProfile','-ExecutionPolicy','Bypass','-File',"$D\squat.ps1",$mine[0]); $on = $script:n; Start-Sleep 5
-Say 'the pipe of the second account is there' ((Pipes) -contains $mine[0]) $true
+Say 'the pipe of the second account is there' (@(Pipes) -contains $mine[0]) $true
 $r = A status; "status says ($r): $script:said"; Say 'the first account does not take it for its engine' ($r -ne 0) $true
 $r = A --daemon; "--daemon says ($r): $script:said"; Say 'and starts no engine on it' ($r -ne 0) $true
 $null = $sq.WaitForExit(30000); $h = "$(Get-Content "$D\out\$on.txt" -Raw)"; Say 'and tells it nothing' ($h -match 'heard [1-9]') $false

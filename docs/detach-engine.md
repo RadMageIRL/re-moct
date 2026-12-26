@@ -13,8 +13,8 @@ planned. `main` holds the released RE-MOCT, `dev` the next conventional one; not
 branch is in either.
 
 What was tested, on Windows 11 and on Debian: the test suite, walks through the player, the
-engine, the command line and the attached interface, killed and hanging clients, hours of
-playing. All of it on a silent device and with imitations of a drive and of the services.
+engine, the command line and the attached interface, killed and hanging clients, crowds of
+clients, two accounts on one machine, hours of playing. All of it on a silent device and with imitations of a drive and of the services.
 
 What has to be done before it can be called qualified:
 
@@ -25,7 +25,7 @@ What has to be done before it can be called qualified:
 | A real disc in a real drive | an imitation answers at once and never fails like a drive |
 | Last.fm, ListenBrainz and Discord with real accounts | the tests send every request to a closed port |
 | Media keys and the media card in daily use, on more than one desktop | read and pressed by a test program only |
-| Two people signed in to one Windows computer | the pipe's access list is tested from one account |
+| Two people signed in to one computer, both on their desktops | CI tries two real accounts with the command line, on Windows and Linux (`tests/accounts`): neither can see, reach or stop the other's engine. Two desktops with media keys and sound were not tried |
 | Other systems: Windows 10, other Linux distributions, a terminal over SSH, macOS not at all | only the two named above were tried |
 | Weeks, not hours | the longest single run is some hours |
 

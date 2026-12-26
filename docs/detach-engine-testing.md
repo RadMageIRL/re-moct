@@ -87,7 +87,7 @@ Each of these is open. Nothing here was tried with the real thing.
 | **Media keys and card** | Windows: the volume flyout or the lock screen. Linux: the desktop's player control | One entry, the right title, the keys work with nobody attached |
 | **Discord** | Discord running, presence on (`Ctrl+D`) | One activity, also with two interfaces attached |
 | **Scrobbling** | A test account, three tracks, nobody attached | Three scrobbles, none twice |
-| **A second account on this computer** | Windows: sign in as another user while your engine plays, `remoct-x status` there. Linux: `sudo -u other ./remoct-x status` | "No engine is running", exit code 3. That account can start one of its own |
+| **A second account on this computer** | Windows: sign in as another user while your engine plays, `remoct-x status` there. Linux: `sudo -u other ./remoct-x status` | "No engine is running", exit code 3. That account can start one of its own. (CI does this with two accounts and the command line; what is left is two people with sound and media keys) |
 | **Remote sessions** | Start the engine over SSH, log out, log in, `remoct-x status` | It still plays. If systemd ends your processes at logout, `loginctl enable-linger` is needed |
 
 ## When something is wrong

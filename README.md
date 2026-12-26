@@ -1,5 +1,16 @@
 # RE-MOCT - Music On Console Terminal
 
+> [!WARNING]
+> **You are on the branch `experimental-detachengine`. It is an experiment, not a release.**
+> It splits RE-MOCT into a playback engine that keeps playing and an interface that can come and
+> go. It builds a program called `remoct-x` with settings of its own, it is not finished, nobody
+> has listened to it yet, and there are no downloads for it. For music, take the
+> [released RE-MOCT](https://github.com/RadMageIRL/re-moct/releases) from `main`.
+> What it is and what is still open: [docs/detach-engine.md](docs/detach-engine.md). How to try it:
+> [docs/detach-engine-testing.md](docs/detach-engine-testing.md).
+>
+> Everything below describes RE-MOCT itself.
+
 **RE-MOCT** is a terminal music player, CD ripper, internet-radio client, and podcast
 client for **Windows and Linux**, written in C++20 on PDCursesMod (Windows) / ncursesw (Linux),
 miniaudio, TagLib, libFLAC, LAME,

@@ -4,6 +4,33 @@
 merged anywhere, and its builds are not for distribution. It starts from the cue sheet
 candidate 1.7.0-dev.1 and reports itself as `1.7.0-dev.1-x.detach.N`.
 
+## Status: experimental, and not qualified
+
+The branch is public so that it can be read, built and tried. **Do not use it as your player.**
+It builds a program of another name (`remoct-x`) with settings of its own, so it can stand beside
+an installed RE-MOCT. There are no packages, no tags and no downloads for it, and none are
+planned. `main` holds the released RE-MOCT, `dev` the next conventional one; nothing of this
+branch is in either.
+
+What was tested, on Windows 11 and on Debian: the test suite, walks through the player, the
+engine, the command line and the attached interface, killed and hanging clients, hours of
+playing. All of it on a silent device and with imitations of a drive and of the services.
+
+What has to be done before it can be called qualified:
+
+| Open | Why it is not enough yet |
+|---|---|
+| **Somebody listens to it** | every test runs on a device that makes no sound |
+| A real sound device: unplugged, switched, exclusive mode, the computer asleep and awake | the silent device does none of that |
+| A real disc in a real drive | an imitation answers at once and never fails like a drive |
+| Last.fm, ListenBrainz and Discord with real accounts | the tests send every request to a closed port |
+| Media keys and the media card in daily use, on more than one desktop | read and pressed by a test program only |
+| Two people signed in to one Windows computer | the pipe's access list is tested from one account |
+| Other systems: Windows 10, other Linux distributions, a terminal over SSH, macOS not at all | only the two named above were tried |
+| Weeks, not hours | the longest single run is some hours |
+
+[detach-engine-testing.md](detach-engine-testing.md) says how to try each of them.
+
 ## The goal
 
 ```text

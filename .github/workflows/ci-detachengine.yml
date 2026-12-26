@@ -1,0 +1,116 @@
+# CI of the experimental branch experimental-detachengine, and of no other branch.
+# ci.yml beside it belongs to main and dev and does not run for this branch.
+#
+# It answers two questions on each system: does it build, and do the engine's own tests
+# pass. The tests are built with miniaudio's silent backend only. Nothing is uploaded:
+# the builds of this branch are not for distribution.
+name: CI (experimental detachable engine)
+
+on:
+  push:
+    branches: [experimental-detachengine]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SILENT: -DMA_ENABLE_ONLY_SPECIFIC_BACKENDS -DMA_ENABLE_NULL
+  ENGINE_TESTS: >-
+    engine_clock_test engine_protocol_test engine_server_test engine_wire_test engine_cd_test
+    integrations_test local_endpoint_test player_wire_test remote_player_test
+    remote_silence_test scrobble_rule_test settings_merge_test
+
+jobs:
+  linux:
+    name: Experimental, Linux (Debian Trixie container)
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    timeout-minutes: 45
+    steps:
+      - name: Install toolchain + deps
+        run: |
+          sed -i 's/^Components: main.*/Components: main contrib non-free non-free-firmware/' /etc/apt/sources.list.d/*.sources
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential g++ cmake ninja-build pkg-config git ca-certificates \
+            libflac-dev libmp3lame-dev libebur128-dev libfdk-aac-dev \
+            libopus-dev libopusfile-dev libopusenc-dev libwavpack-dev libvorbis-dev \
+            libncurses-dev libtag-dev libcurl4-openssl-dev libnotify-dev \
+            libasound2-dev libpulse-dev libsystemd-dev
+      - uses: actions/checkout@v5
+      - name: Build the program
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DREMOCT_BUILD_TESTS=OFF
+          cmake --build build
+      - name: It calls itself experimental
+        run: |
+          v=$(./build/bin/remoct-x --version); echo "$v"
+          case "$v" in *-x.detach.*) ;; *) echo "::error::the version does not say x.detach"; exit 1;; esac
+          if [ -e build/bin/remoct ]; then echo "::error::a program with the stable name was built"; exit 1; fi
+      - name: The engine's tests, silent
+        run: |
+          cmake -S . -B build-silent -G Ninja -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_C_FLAGS="$SILENT" -DCMAKE_CXX_FLAGS="$SILENT"
+          cmake --build build-silent --target $ENGINE_TESTS
+          # Not as root: the endpoint's tests are about what one ordinary user may do.
+          useradd -m tester && chown -R tester build-silent
+          su tester -c "cd build-silent && ctest --no-tests=error --output-on-failure --timeout 600 -R '^($(echo $ENGINE_TESTS | tr ' ' '|'))\$'"
+
+  windows:
+    name: Experimental, Windows (MSYS2 UCRT64)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Set up MSYS2 UCRT64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          release: false
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-taglib
+            mingw-w64-ucrt-x86_64-flac
+            mingw-w64-ucrt-x86_64-lame
+            mingw-w64-ucrt-x86_64-libebur128
+            mingw-w64-ucrt-x86_64-fdk-aac
+            mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-opusfile
+            mingw-w64-ucrt-x86_64-libopusenc
+            mingw-w64-ucrt-x86_64-wavpack
+            mingw-w64-ucrt-x86_64-libvorbis
+      - uses: actions/checkout@v5
+      - name: Build the program
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+                -DREMOCT_PDCURSES=ON -DREMOCT_STATIC_PROBE=ON -DREMOCT_BUILD_TESTS=OFF
+          cmake --build build
+      - name: It calls itself experimental, and needs only its two DLLs
+        run: |
+          set -e
+          v=$(./build/bin/remoct-x.exe --version | tr -d '\r'); echo "$v"
+          case "$v" in *-x.detach.*) ;; *) echo "::error::the version does not say x.detach"; exit 1;; esac
+          if [ -e build/bin/remoct.exe ]; then echo "::error::a program with the stable name was built"; exit 1; fi
+          deps=$( { ldd build/bin/remoct-x.exe; ldd build/bin/plugins/remoct_stream.dll; } \
+                  | grep '=>' | grep -iv '/windows/' | awk '{print $1}' | sort -u )
+          echo "$deps"
+          for d in $deps; do
+            case "$d" in
+              libfdk-aac-2.dll|libebur128.dll) ;;
+              *) echo "::error::disallowed non-system DLL: $d"; exit 1 ;;
+            esac
+          done
+      - name: The engine's tests, silent
+        run: |
+          cmake -S . -B build-silent -G Ninja -DCMAKE_BUILD_TYPE=Release -DREMOCT_PDCURSES=ON \
+                -DCMAKE_C_FLAGS="$SILENT" -DCMAKE_CXX_FLAGS="$SILENT"
+          cmake --build build-silent --target $ENGINE_TESTS
+          cd build-silent
+          ctest --no-tests=error --output-on-failure --timeout 600 -R "^($(echo $ENGINE_TESTS | tr ' ' '|'))\$"

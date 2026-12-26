@@ -26,7 +26,7 @@ static int g_checks = 0, g_fail = 0;
 
 // The same arity UIManager uses, so the table below exercises a set of the real
 // size rather than a convenient one.
-static constexpr std::size_t N = 10;
+static constexpr std::size_t N = 11;
 
 struct Set {
     bool  f[N] {};

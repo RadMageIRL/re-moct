@@ -55,6 +55,13 @@ struct DigiConfig {
     // surface (Windows SMTC / Linux MPRIS) and accept its transport keys /
     // scrubber. Default on; config-only toggle (no keybinding).
     bool  os_media_control = true;
+    // CUE sheets. cue_hide_sources: a cue sheet stands for the audio it covers,
+    // so the browser hides that audio and a folder add takes the sheet's tracks
+    // instead. Off: folders are listed and added as before, the sheet is one
+    // more row. cue_encoding: "auto", or the encoding of sheets that carry no
+    // mark (utf-8, shift_jis, gbk, big5, euc-kr, windows-1251, windows-1252).
+    bool        cue_hide_sources = false;
+    std::string cue_encoding     = "auto";
 
     // ── Rip output (rip-format-select) ────────────────────────────────────
     // rip_formats is the DEFAULT selection only: it seeds the session's

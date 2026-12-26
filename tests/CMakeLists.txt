@@ -907,6 +907,104 @@ endif()
 add_test(NAME convert_core_test COMMAND convert_core_test)
 set_tests_properties(convert_core_test PROPERTIES TIMEOUT 120)
 
+# CUE sheets. cue_sheet_test proves the parser (CueSheet.h) and the virtual
+# track path (CuePath.h) with strings alone: header-only, nothing to link.
+add_executable(cue_sheet_test cue_sheet_test.cpp)
+target_include_directories(cue_sheet_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME cue_sheet_test COMMAND cue_sheet_test)
+
+# cue_playback_test: the resolver (CueResolve.h) and the region in the SHIPPING
+# LocalFileSource, on generated audio whose samples are a counter, so a
+# boundary is checked as a number: first and last sample of each track, seeks
+# inside a track, and adjacent tracks on one decoder against a plain decode of
+# the whole file, for WAV, FLAC, 48 kHz and MP3, plus embedded sheets. No audio
+# device. The decode stack is the one convert_core_test links; FLAC and LAME
+# write the fixtures.
+add_executable(cue_playback_test
+    cue_playback_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/LocalFileSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/AacDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/OpusDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/WavPackDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/VorbisDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/CustomBackends.cpp
+    ${CMAKE_SOURCE_DIR}/src/Mp4Chapters.cpp
+    ${CMAKE_SOURCE_DIR}/src/Log.cpp
+)
+target_include_directories(cue_playback_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib
+    ${FLAC_INCLUDE} ${LAME_INCLUDE} ${FDKAAC_INCLUDE}
+    ${OPUS_INCLUDE} ${OPUS_INCLUDE}/opus ${WAVPACK_INCLUDE}
+    ${TAGLIB_INCLUDE_DIRS})
+target_link_libraries(cue_playback_test PRIVATE
+    ${TAGLIB_LIBRARIES} ${FLAC_LIB} ${LAME_LIB} ${FDKAAC_LIB}
+    ${OPUSFILE_LIB} ${OPUS_LIB}
+    ${VORBISFILE_LIB} ${VORBIS_LIB} ${OGG_LIB} ${WAVPACK_LIB}
+    $<$<PLATFORM_ID:Linux>:dl> $<$<PLATFORM_ID:Linux>:pthread> $<$<PLATFORM_ID:Linux>:m>)
+if(WIN32 AND REMOCT_STATIC_PROBE)
+    target_compile_definitions(cue_playback_test PRIVATE FLAC__NO_DLL)
+endif()
+add_test(NAME cue_playback_test COMMAND cue_playback_test)
+set_tests_properties(cue_playback_test PROPERTIES TIMEOUT 300)
+
+# cue_playlist_test: virtual tracks as playlist rows in the REAL PlaylistManager
+# and through the REAL settings file code: one row per track, no second row for
+# the same track, next/previous/shuffle/repeat, M3U/PLS/XSPF written and read
+# back, a folder add with and without cue_hide_sources, and the saved session,
+# favourites and recents through a save and a load. Device-free.
+add_executable(cue_playlist_test
+    cue_playlist_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/PlaylistManager.cpp
+    ${CMAKE_SOURCE_DIR}/src/Config.cpp
+    ${SECRET_IMPL}
+)
+target_include_directories(cue_playlist_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib
+    ${TAGLIB_INCLUDE_DIRS} ${FDKAAC_INCLUDE} ${OPUS_INCLUDE} ${WAVPACK_INCLUDE})
+target_link_libraries(cue_playlist_test PRIVATE ${TAGLIB_LIBRARIES} ${SECRET_LIBS})
+add_test(NAME cue_playlist_test COMMAND cue_playlist_test)
+set_tests_properties(cue_playlist_test PROPERTIES TIMEOUT 120)
+
+# cue_export_test: a cue track as a convert source (track export) through the
+# SHIPPING ConvertJob::convertOne: the written file holds exactly the track's
+# samples, is named after the track, carries the sheet's words as tags and not
+# the embedded sheet. Same link set as convert_core_test.
+add_executable(cue_export_test
+    cue_export_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/ConvertJob.cpp
+    ${CMAKE_SOURCE_DIR}/src/ArtEmbed.cpp
+    ${CMAKE_SOURCE_DIR}/src/EncoderFactory.cpp
+    ${CMAKE_SOURCE_DIR}/src/FlacEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/Mp3Encoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/WavEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/OpusRipEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/WavPackEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/M4aEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/LocalFileSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/AacDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/OpusDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/WavPackDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/VorbisDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/CustomBackends.cpp
+    ${CMAKE_SOURCE_DIR}/src/Mp4Chapters.cpp
+    ${CMAKE_SOURCE_DIR}/src/Log.cpp
+)
+target_include_directories(cue_export_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib
+    ${FLAC_INCLUDE} ${LAME_INCLUDE} ${FDKAAC_INCLUDE}
+    ${OPUS_INCLUDE} ${OPUS_INCLUDE}/opus ${WAVPACK_INCLUDE}
+    ${TAGLIB_INCLUDE_DIRS})
+target_link_libraries(cue_export_test PRIVATE
+    ${TAGLIB_LIBRARIES} ${FLAC_LIB} ${LAME_LIB} ${FDKAAC_LIB}
+    ${OPUSENC_LIB} ${OPUSFILE_LIB} ${OPUS_LIB}
+    ${VORBISFILE_LIB} ${VORBIS_LIB} ${OGG_LIB} ${WAVPACK_LIB}
+    $<$<PLATFORM_ID:Linux>:dl> $<$<PLATFORM_ID:Linux>:pthread> $<$<PLATFORM_ID:Linux>:m>)
+if(WIN32 AND REMOCT_STATIC_PROBE)
+    target_compile_definitions(cue_export_test PRIVATE FLAC__NO_DLL)
+endif()
+add_test(NAME cue_export_test COMMAND cue_export_test)
+set_tests_properties(cue_export_test PROPERTIES TIMEOUT 120)
+
 # art-embed-shared: embedded-art carryover (reader + convert-side writer) + the
 # RG/AR text-tag completeness matrix through convertOne. Same decode/encode link
 # set as convert_core_test, plus ArtEmbed.cpp.

@@ -5,6 +5,55 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0-dev.1] - not released
+
+A development candidate. It is not a release: there is no tag, no package and no download for
+it, and 1.6.5 below is the current release.
+
+Cue sheets: an album kept as one audio file plays track by track.
+
+### Added
+
+- **Cue sheets open as albums.** A `.cue` file is listed in the folder browser. `Enter` on it
+  shows its tracks, with their lengths, like a folder: `Enter` plays a track, `a` adds it to the
+  playlist, `q` queues it, `*` makes it a favourite, and `..` or `Left` goes back to the folder.
+  `a` on the `.cue` row itself adds the whole album. A FLAC or WavPack file that carries a cue
+  sheet inside opens the same way.
+- **A track of a cue sheet is an ordinary track.** It has its own title, artist, length and
+  position, it can be sought, repeated and shuffled, it is kept in saved playlists, in the
+  restored session, in `[Recent]` and in `[FAVs]`, and it is scrobbled and shown by the system's
+  media controls under its own name. Its cover is the cover of the album file.
+- **Tracks that follow each other in one file play on without a break.** The file is not
+  opened again and nothing is sought at the boundary: the samples around it are the ones a
+  plain decode of the whole file gives. Every boundary is exact to the sample, also for files
+  that are not 44.1 kHz. With a crossfade set, tracks of one file crossfade like any others.
+- **Sheets in older encodings are read.** UTF-8 and UTF-16 are recognised, and without a mark
+  RE-MOCT tells Shift_JIS, GBK, Big5, EUC-KR, Windows-1251 and Windows-1252 apart by what the
+  text looks like. Where the guess is wrong, `cue_encoding` in `remoct.conf` names the encoding.
+- **Hidden audio before track 1** is offered as track `00` when it is longer than five seconds,
+  or when the sheet keeps it in a file of its own, as RE-MOCT's own CD rips do.
+- **Convert writes single tracks out of an album file.** `x` on a cue track, or on marked
+  tracks, writes `NN - Title` files beside the sheet, with the sheet's titles as tags and the
+  album file's cover. From a CD image to FLAC, WavPack or WAV the samples are the album's own.
+- **`[Library]` lists an album kept as one file by its tracks**, when a cue sheet beside it
+  divides it. A sheet that only lists files which are tracks already, as beside every CD rip
+  of RE-MOCT, changes nothing: those files are in the library as they were.
+- **`cue_hide_sources`** in `remoct.conf` (off by default): the browser hides the audio files a
+  cue sheet stands for, and adding a folder takes the sheet's tracks in their place.
+
+### Notes
+
+- A cue sheet can only name audio files in its own folder or below it. A path that leads
+  elsewhere is cut down to its file name, an internet address is refused, and nothing is ever
+  downloaded because a sheet says so. Details and the supported syntax: `docs/cue.md`.
+- `PREGAP` and `POSTGAP` name silence that is not in the file. RE-MOCT reads them and plays the
+  file as it is; it does not add silence.
+- Tags of a cue track can not be edited: the tags of the album file describe the whole album.
+  Lyrics files are not looked up for cue tracks.
+- With a crossfade set, or when the next track is not the one that follows in the file, the
+  next track is opened on a decoder of its own, as every file is.
+- CD ripping is unchanged. Ripping a disc to one file with a cue sheet is not part of this.
+
 ## [1.6.5] - 2026-12-24
 
 Internet radio: many more stations play, the display says what is really playing, and a

@@ -9,6 +9,7 @@
 #include "IEncoder.h"
 #include "ArtEmbed.h"         // extractEmbeddedArt / embedArt (art carryover)
 #include "StringUtils.h"      // utf8_to_wide
+#include "CueResolve.h"       // a CUE virtual track as a convert source (track export)
 
 #include <taglib/fileref.h>
 #include <taglib/tpropertymap.h>
@@ -63,17 +64,69 @@ void copyTextTags(const std::string& src, const std::string& dst) {
     } catch (...) {}
 }
 
+// A cue track written out as a file of its own takes its words from the sheet.
+// The tags of the album file are the base (album artist, disc number), minus
+// what describes the WHOLE file and would be wrong on one track: the sheet
+// embedded as a tag, and the image's own track gain.
+void writeCueTrackTags(const cue::VirtualTrack& vt, const std::string& dst) {
+    try {
+        TagLib::PropertyMap props;
+        {
+            TagLib::FileRef in(TL_PATH(vt.source), false);
+            if (!in.isNull() && in.file()) props = in.file()->properties();
+        }
+        for (const char* k : { "CUESHEET", "REPLAYGAIN_TRACK_GAIN", "REPLAYGAIN_TRACK_PEAK",
+                               "R128_TRACK_GAIN", "TRACKTOTAL", "TOTALTRACKS", "LENGTH" })
+            props.erase(k);
+        auto set = [&](const char* key, const std::string& v) {
+            if (v.empty()) return;
+            props.replace(key, TagLib::StringList(TagLib::String(v, TagLib::String::UTF8)));
+        };
+        set("TITLE",  vt.title);
+        set("ARTIST", vt.performer);
+        set("ALBUM",  vt.album);
+        if (!vt.album_performer.empty() && vt.album_performer != vt.performer)
+            set("ALBUMARTIST", vt.album_performer);
+        set("GENRE",  vt.genre);
+        set("ISRC",   vt.isrc);
+        if (vt.year > 0) set("DATE", std::to_string(vt.year));
+        std::string tn = std::to_string(vt.number);
+        if (vt.track_total > 0) tn += "/" + std::to_string(vt.track_total);
+        set("TRACKNUMBER", tn);
+        TagLib::FileRef out(TL_PATH(dst), false);
+        if (out.isNull() || !out.file()) return;
+        out.file()->setProperties(props);
+        out.file()->save();
+    } catch (...) {}
+}
+
 } // namespace
 
 std::string convertDstPath(const std::string& src, RipFormat fmt) {
     const RipFormatRow* row = ripFormatRow(fmt);
     if (!row) return {};
+    // A cue track is exported beside its sheet as "NN - Title.ext": every track
+    // of an album shares one source file, so the source's name can not name them.
+    if (cue::isCuePath(src)) {
+        cue::VirtualTrack vt;
+        if (!cue::resolve(src, vt)) return {};
+        const std::string nn = (vt.number < 10 ? "0" : "") + std::to_string(vt.number);
+        const std::string name = sanitizePathComponent(nn + " - " + vt.title) + row->ext;
+        return (fs::path(cue::containerOf(src)).parent_path() / name).string();
+    }
     fs::path p(src);
     p.replace_extension(row->ext);   // row->ext carries the leading dot
     return p.string();
 }
 
-bool convertSupportedInput(const std::string& path) {
+bool convertSupportedInput(const std::string& path_in) {
+    // A cue track converts when the audio file it lies in does.
+    std::string path = path_in;
+    if (cue::isCuePath(path_in)) {
+        cue::VirtualTrack vt;
+        if (!cue::resolve(path_in, vt) || !vt.playable) return false;
+        path = vt.source;
+    }
     const std::string e = lowerExt(path);
     // The decodable set (LocalFileSource / custom backends): the rip-taggable
     // formats plus WAV and the MP4/AAC family the FDK backend handles.
@@ -95,6 +148,15 @@ ConvertJob::Result ConvertJob::convertOne(const std::string& src, const std::str
     // Guard 2: never clobber a prior output.
     std::error_code exec;
     if (fs::exists(fs::path(dst), exec)) return Result::SkippedExists;
+    if (dst.empty()) return Result::Error;
+
+    // A cue track (export): the region is read through the same source the
+    // player uses, so the file gets exactly the samples the track plays. The
+    // exists-guard above already keeps the album file itself from being written
+    // over, whatever name the track has.
+    cue::VirtualTrack vt;
+    const bool is_cue = cue::isCuePath(src);
+    if (is_cue && (!cue::resolve(src, vt) || !vt.playable)) return Result::Error;
 
     // Decode: a private LocalFileSource, fully drained (the GainScan/BPM twin).
     LocalFileSource in;
@@ -123,6 +185,11 @@ ConvertJob::Result ConvertJob::convertOne(const std::string& src, const std::str
         std::error_code rmec;
         fs::remove(fs::path(dst), rmec);   // no partial/torn file left behind
         return Result::Error;
+    }
+    if (is_cue) {
+        writeCueTrackTags(vt, dst);
+        if (auto art = extractEmbeddedArt(vt.source)) embedArt(dst, fmt, *art);
+        return Result::Converted;
     }
     copyTextTags(src, dst);
     // Embedded cover art carryover (art-embed-shared): pull the source's own
@@ -185,7 +252,8 @@ void ConvertJob::workerLoop(std::vector<ConvertPair> pairs, RipFormat fmt, RipOp
         if (cancel_.load(std::memory_order_relaxed)) break;
         {
             std::lock_guard<std::mutex> lk(file_mtx_);
-            current_file_ = fs::path(pr.src).filename().string();
+            // For a cue track the file being written says more than "x.cue#cue=03".
+            current_file_ = fs::path(cue::isCuePath(pr.src) ? pr.dst : pr.src).filename().string();
         }
         Result r = convertOne(pr.src, pr.dst, fmt, opt, &cancel_);
         // If cancel fired during this file it was abandoned (partial removed) -

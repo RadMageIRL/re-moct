@@ -20,7 +20,7 @@ struct Entry {
 
 inline constexpr Entry kEntries[] = {
     { nullptr, "Playback" },
-    { "Enter",        "Play the selected row, or open the folder", "Enter" },
+    { "Enter",        "Play the selected row, or open the folder or cue sheet", "Enter" },
     { "Space",        "Pause / resume", "Space" },
     { "s",            "Stop", "s" },
     { "n / p",        "Next / previous track", "n N p P" },
@@ -54,7 +54,7 @@ inline constexpr Entry kEntries[] = {
 
     { nullptr, "Browser" },
     { "g",            "Go to a folder or playlist file by path (Tab completes)", "g G" },
-    { "a",            "Add the file or folder to the playlist", "a A" },
+    { "a",            "Add the file, folder or cue sheet album to the playlist", "a A" },
     { "Shift+O",      "Sort by name / date / size", "O" },
     { "Shift+H",      "Show / hide hidden files", "H" },
     { "b",            "Bookmark this folder; on an audiobook, add it to [Books] or remove it", "b" },

@@ -1,4 +1,5 @@
 #include "LibraryScanner.h"
+#include "CueResolve.h"   // cue sheets that divide an album file into tracks
 
 #include "AudioExts.h"     // the canonical extension list, shared with PlaylistManager
 #include "PortUtil.h"      // port::fopenUtf8, port::statFile
@@ -203,6 +204,13 @@ ScanOutcome scanCollection(const std::vector<std::string>& roots,
 
     std::size_t walked_roots = 0;
 
+    // What the walk did with each record it pushed, in step with
+    // out.index.tracks, so the cue pass below can take a record out again and
+    // leave the counters true. 0 carried from a skipped root, 1 unchanged,
+    // 2 updated, 3 added.
+    std::vector<uint8_t>     how;
+    std::vector<std::string> sheets;        // every .cue the walk saw
+
     for (const std::string& root : roots) {
         std::error_code ec;
         fs::recursive_directory_iterator it;
@@ -219,7 +227,7 @@ ScanOutcome scanCollection(const std::vector<std::string>& roots,
             // records loses all of them. Carry its previous records forward verbatim.
             out.skipped_roots.push_back(root);
             for (const LibraryTrack& t : previous.tracks)
-                if (detail::isPathUnder(t.path, root)) out.index.tracks.push_back(t);
+                if (detail::isPathUnder(t.path, root)) { out.index.tracks.push_back(t); how.push_back(0); }
             continue;
         }
         ++walked_roots;
@@ -250,6 +258,7 @@ ScanOutcome scanCollection(const std::vector<std::string>& roots,
             if (ie) break;
 
             if (!is_file || path.empty()) continue;
+            if (cue::isSheetFile(path)) { if (sheets.size() < 100000) sheets.push_back(path); continue; }
             if (!audioext::isSupportedAudio(path)) continue;
 
             ++out.counts.seen;
@@ -262,6 +271,7 @@ ScanOutcome scanCollection(const std::vector<std::string>& roots,
             auto pit = prev.find(path);
             if (pit != prev.end() && pit->second->mtime == mtime && pit->second->size == size) {
                 out.index.tracks.push_back(*pit->second);   // unchanged: no tag read
+                how.push_back(1);
                 ++out.counts.unchanged;
                 continue;
             }
@@ -272,8 +282,67 @@ ScanOutcome scanCollection(const std::vector<std::string>& roots,
             t.size  = size;
             if (!readTags(path, t)) ++out.counts.tagless;   // indexed anyway
             progress.files_read.fetch_add(1, std::memory_order_relaxed);
+            how.push_back(pit != prev.end() ? 2 : 3);
             if (pit != prev.end()) ++out.counts.updated; else ++out.counts.added;
             out.index.tracks.push_back(std::move(t));
+        }
+    }
+
+    // ── Cue sheets that DIVIDE a file ───────────────────────────────────────
+    // An album kept as one audio file with a cue sheet beside it would be one
+    // row of an hour in the library. Such a sheet replaces the file's record by
+    // one record per track, whose path is the track's virtual path
+    // (<sheet>#cue=NN, CuePath.h) and whose revalidation key is the SHEET's
+    // time and size.
+    //
+    // ONLY sheets that divide. A sheet with one file per track (what this
+    // program's own ripper writes beside every rip) says nothing the files do
+    // not say themselves; indexing its tracks would list every such album twice
+    // and move play counts and favourites to new paths. Those are left alone.
+    for (const std::string& sheet : sheets) {
+        if (progress.cancel.load(std::memory_order_acquire)) { out.completed = false; return out; }
+        const cue::Album album = cue::load(sheet);      // read from disk, as the walk reads
+        if (!album.ok) continue;
+        std::vector<std::string> divided;               // keys of the files that hold regions
+        for (const cue::VirtualTrack& t : album.tracks) {
+            if (!t.playable || (t.start_frame == 0 && t.end_frame == 0)) continue;
+            const std::string k = cue::detail::pathKey(t.source);
+            if (std::find(divided.begin(), divided.end(), k) == divided.end()) divided.push_back(k);
+        }
+        if (divided.empty()) continue;
+        // The file's own record leaves the index, and the counter it was counted in.
+        for (std::size_t i = out.index.tracks.size(); i-- > 0; ) {
+            const std::string k = cue::detail::pathKey(out.index.tracks[i].path);
+            if (std::find(divided.begin(), divided.end(), k) == divided.end()) continue;
+            if      (how[i] == 1 && out.counts.unchanged > 0) --out.counts.unchanged;
+            else if (how[i] == 2 && out.counts.updated   > 0) --out.counts.updated;
+            else if (how[i] == 3 && out.counts.added     > 0) --out.counts.added;
+            out.index.tracks.erase(out.index.tracks.begin() + (std::ptrdiff_t)i);
+            how.erase(how.begin() + (std::ptrdiff_t)i);
+        }
+        for (const cue::VirtualTrack& t : album.tracks) {
+            if (!t.playable) continue;
+            if (std::find(divided.begin(), divided.end(), cue::detail::pathKey(t.source)) == divided.end())
+                continue;                               // a whole file of its own: the walk has it
+            LibraryTrack r;
+            r.path         = t.path;
+            r.artist       = t.performer;
+            r.album        = t.album;
+            r.album_artist = t.album_performer;
+            r.title        = t.title;
+            r.genre        = t.genre;
+            r.track_no     = t.number;
+            r.disc_no      = t.disc_number;
+            r.year         = t.year;
+            r.duration_sec = t.duration_sec;
+            r.mtime        = album.mtime;
+            r.size         = album.size;
+            auto pit = prev.find(r.path);
+            if (pit == prev.end())                                  { how.push_back(3); ++out.counts.added; }
+            else if (pit->second->mtime == r.mtime && pit->second->size == r.size
+                     && pit->second->duration_sec == r.duration_sec) { how.push_back(1); ++out.counts.unchanged; }
+            else                                                    { how.push_back(2); ++out.counts.updated; }
+            out.index.tracks.push_back(std::move(r));
         }
     }
 

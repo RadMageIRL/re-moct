@@ -22,12 +22,38 @@
 // File-specific surface (open/info/path/channels/sampleRate/seekToFrame) is
 // deliberately NOT part of core::ISource - the approved open()/metadata
 // exclusions; metadata is upfront TagLib and stays a concrete accessor.
+//
+// REGIONS (CUE virtual tracks). open() also takes a path of the form
+// <container>#cue=NN (CuePath.h). The source then plays the region
+// [start, end) of the physical file the cue sheet names, in 44100 Hz output
+// frames, and every position this class reports or takes is relative to the
+// start of the region: frame 0 is the first frame of the track, a short read
+// is the end of the track. To AudioManager it is an ordinary file that happens
+// to be short, so the callback, the gapless splice and the crossfade need to
+// know nothing about it and were not changed for it.
+//
+// The region counts its own frames (cur_) instead of asking the decoder, so a
+// boundary is exact whatever a backend's seek rounds to.
+//
+// ONE DECODER FOR ADJACENT TRACKS. openContinuing() makes the source of the
+// track that follows `prev` in the same file WITHOUT opening the file again:
+// it takes a second reference to prev's decoder and does not touch it. When
+// prev has delivered its last frame the decoder stands exactly at this
+// region's first frame, and the splice that AudioManager already performs
+// (rest of the buffer from the next source) reads on from there. Nothing is
+// reopened, reseeked or primed at the boundary, so the samples around it are
+// the ones a plain decode of the whole file gives. The decoder lives until
+// the last source that refers to it is freed, which is always the main thread.
+// Never used while a crossfade is configured: a crossfade reads both sources
+// in one callback, which one decoder can not serve.
 
 #include "core/ISource.h"
 #include "TrackInfo.h"
 #include "miniaudio.h"   // declarations only - MINIAUDIO_IMPLEMENTATION lives in AudioManager.cpp
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 class LocalFileSource : public core::ISource {
@@ -41,16 +67,30 @@ public:
     // bad-first-frame priming + TagLib metadata into info(). Returns false if
     // the decoder can't be opened or reports a zero format (the baseline
     // play()-path guard). Main thread, device stopped.
+    // `path` may be a CUE virtual path: then the region is resolved through
+    // cue::resolve, the decoder is opened on the physical file and positioned
+    // at the first frame of the region. False as well when the sheet, the track
+    // or its audio file is not there.
     bool open(const std::string& path);
+
+    // The track that follows `prev` in the same physical file, on prev's
+    // decoder (see the header comment). False, with nothing changed, unless
+    // `path` is a virtual track whose region starts exactly where prev's ends.
+    // Main thread; reads only what prev fixed when it was opened.
+    bool openContinuing(const LocalFileSource& prev, const std::string& path);
+
+    bool isRegion()      const { return region_; }
+    bool sharesDecoder() const { return shared_; }   // made by openContinuing
 
     const TrackInfo&   info() const { return info_; }   // TagLib metadata, upfront
     const std::string& path() const { return path_; }
-    uint32_t channels()   const { return decoder_.outputChannels; }    // always 2 (forced)
-    uint32_t sampleRate() const { return decoder_.outputSampleRate; }  // always 44100 (forced)
+    uint32_t channels()   const { return core_ ? core_->dec.outputChannels   : 0; }  // always 2 (forced)
+    uint32_t sampleRate() const { return core_ ? core_->dec.outputSampleRate : 0; }  // always 44100 (forced)
 
     // RAW seek, no reservoir priming - the baseline's repeat-one loop
     // (ma_decoder_seek_to_pcm_frame(0) on the audio thread) and the setDevice
-    // playback-restart use exactly this shape.
+    // playback-restart use exactly this shape. In a region `frame` counts from
+    // the start of the region.
     void seekToFrame(uint64_t frame);
 
     // ── core::ISource ────────────────────────────────────────────────────────
@@ -68,8 +108,29 @@ public:
     void   close() override;
 
 private:
-    ma_decoder  decoder_ {};
+    // The decoder, at a fixed heap address for as long as any source refers to
+    // it. Uninitialised by the last owner going away.
+    struct Core {
+        ma_decoder dec {};
+        bool       ready = false;
+        ~Core() { if (ready) ma_decoder_uninit(&dec); }
+        Core() = default;
+        Core(const Core&)            = delete;
+        Core& operator=(const Core&) = delete;
+    };
+    bool primedSeekAbs(uint64_t frame);   // absolute file frame, with the 180 ms prime
+
+    std::shared_ptr<Core> core_;
     bool        ready_ = false;
     TrackInfo   info_;
+    TrackInfo   file_info_;               // the tags of the physical file, before any sheet
     std::string path_;
+
+    // Region state. Fixed by open(); only cur_ changes afterwards.
+    bool        region_  = false;
+    bool        shared_  = false;         // decoder taken from the previous track
+    bool        align_pending_ = false;   // shared_: check the decoder stands at start_ on the first read
+    uint64_t    start_   = 0;             // first frame of the region in the file
+    uint64_t    end_     = 0;             // one past the last; 0 = to the end of the file
+    std::atomic<uint64_t> cur_ { 0 };     // next frame to be read, absolute in the file
 };

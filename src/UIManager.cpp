@@ -33,6 +33,7 @@
 #include "Mp4Chapters.h"
 #include "PodcastChapters.h"   // feed-published chapter documents (the sidecar's parser)
 #include "Config.h"
+#include "CueResolve.h"     // cue sheets: the album a .cue row opens, and what a virtual track path means
 #include "LrcData.h"
 #include "Toast.h"
 // IHeartDeepLog moved into the streaming plugin (slice c) - the host no longer
@@ -315,6 +316,7 @@ UIManager::UIManager(PlaylistManager& playlist, AudioManager& audio,
     section_flags_[7] = &in_library_;
     section_flags_[8] = &in_radio_search_;
     section_flags_[9] = &in_podcastindex_search_;
+    section_flags_[10] = &in_cue_;
 
     // Seed the session rip-format selection from the config default (config
     // is load-once; the modal toggles rip_sel_ and never writes it back).
@@ -3673,6 +3675,13 @@ void UIManager::drawDirBrowser() {
                 break;
         }
     }
+    else if (in_cue_ && cue_album_) {
+        // The album's title, or the sheet's name when it has none. Clipped by
+        // display width, never by bytes: titles are any script.
+        std::string t = foldForDisplay(cue_album_->title);
+        if (t.empty()) t = foldForDisplay(fs::path(cue_container_).stem().string());
+        hdr = " CUE: " + truncateToWidth(t, 40) + " (Enter:play  a:add  q:queue  ../Left:back) ";
+    }
     else {
         std::string leaf = fs::path(current_dir_).filename().string();
         if (leaf.empty()) leaf = current_dir_;
@@ -3687,8 +3696,11 @@ void UIManager::drawDirBrowser() {
     if (!aw) {   // Classic: full-width coloured header bar on row 0
         wattron(win_dir_, focused ? (COLOR_PAIR(CP_FOCUSED)|A_BOLD)
                                   : (COLOR_PAIR(CP_BORDER)|A_BOLD));
-        std::string bar = hdr; bar.resize((size_t)cols, ' ');
-        mvwaddnstr(win_dir_, 0, 0, bar.c_str(), cols);
+        // Through the wide API, cut and padded by display columns: the header
+        // names a folder or an album, which may be in any script. The narrow call
+        // that stood here drew "Dir: <a Japanese folder name>" as stray bytes.
+        const std::wstring wbar = utf8_to_wide(padToWidth(truncateToWidth(hdr, cols), cols));
+        mvwaddnwstr(win_dir_, 0, 0, wbar.c_str(), (int)wbar.size());
         wattroff(win_dir_, A_BOLD|COLOR_PAIR(CP_FOCUSED)|COLOR_PAIR(CP_BORDER));
     }
     int visible = paneVisibleRows(win_dir_);
@@ -3748,6 +3760,14 @@ void UIManager::drawDirBrowser() {
             ep_extra       = extra;   // pinned right (resume time)
             is_episode_row = true;    // composition below pins these; display stays the bare title
         }
+        // A cue track: its length pinned at the right, the same way an episode's
+        // resume time is, so a long title marquees beside it and not over it.
+        const cue::VirtualTrack* cue_row = nullptr;
+        if (in_cue_ && cue_album_ && idx >= 1 && (size_t)(idx - 1) < cue_album_->tracks.size()) {
+            cue_row = &cue_album_->tracks[(size_t)(idx - 1)];
+            ep_extra       = "  " + formatTime((double)cue_row->duration_sec);
+            is_episode_row = true;
+        }
         bool is_dir = in_drive_list_
                     || name == ".." || name == "[Drives]" || name == "[Recent]"
                     || name == "[FAVs]" || name == "[Bookmarks]" || name == "[Back]"
@@ -3757,13 +3777,15 @@ void UIManager::drawDirBrowser() {
                     // an artist string from a tag, which may be raw Latin-1, and
                     // fs::path from invalid UTF-8 THROWS on Windows. Without the
                     // guard this line throws every frame - the slice-5 crash.
-                    || (!in_recent_ && !in_favs_ && !in_radio_ && !in_podcasts_ && !in_books_ && !in_library_ && fs::is_directory(fs::path(current_dir_) / name));
+                    || (!in_recent_ && !in_favs_ && !in_radio_ && !in_podcasts_ && !in_books_ && !in_library_ && !in_cue_ && fs::is_directory(fs::path(current_dir_) / name));
 
         // Dead path check for FAVs - grey out missing files
         bool dead_path = false;
         if ((in_favs_ || in_books_) && name != "[Back]" && !name.empty()) {
-            dead_path = !fs::exists(name);
+            // A favourite that is a cue track is there while its sheet is.
+            dead_path = !fs::exists(cue::isCuePath(name) ? cue::containerOf(name) : name);
         }
+        if (cue_row && !cue_row->playable) dead_path = true;   // its audio file is missing
 
         short  rpair = CP_DIM; attr_t rattr = A_BOLD;
         if      (cursor && focused) { rpair = CP_SELECTED; rattr = A_BOLD; }
@@ -3873,8 +3895,39 @@ void UIManager::ensurePlaylistCursorVisible() {
 // "" for non-files (CD tracks, streams) and unrecognised extensions - a blank
 // tag also zeroes the column width for that row, so the title reclaims the
 // space (see the ftw math in drawPlaylist).
-static std::string fileTypeTag(const std::string& path) {
-    if (isCDTrackPath(path) || isStreamPath(path)) return "";
+// Is this the path of something that can be played from disk right now: an
+// audio file that exists, or a cue track whose sheet exists?
+static bool trackPathPlayable(const std::string& path) {
+    if (cue::isCuePath(path)) return fs::exists(cue::containerOf(path));
+    return fs::exists(path) && PlaylistManager::isSupportedAudio(path);
+}
+
+// What a row of [Recent] or [FAVs] says: the file name, or for a cue track
+// "Artist - Title" from its sheet (its path ends in "#cue=NN", which says nothing).
+static std::string browserFileLabel(const std::string& path) {
+    if (cue::isCuePath(path)) {
+        cue::VirtualTrack vt;
+        if (cue::resolve(path, vt)) return PlaylistManager::displayTitleFor(path, vt.performer, vt.title);
+    }
+    return fs::path(path).filename().string();
+}
+
+static std::string fileTypeTag(const std::string& path_in) {
+    if (isCDTrackPath(path_in) || isStreamPath(path_in)) return "";
+    // A cue track shows the type of the audio file it lies in. The draw loop asks
+    // for every visible row, and an album's rows share one sheet, so the answer
+    // for the last sheet is kept instead of asked again (UI thread only).
+    std::string path = path_in;
+    if (cue::isCuePath(path_in)) {
+        static std::string last_container, last_source;
+        const std::string container = cue::containerOf(path_in);
+        if (container != last_container) {
+            last_container = container;
+            last_source    = cue::sourceOf(path_in);
+        }
+        path = last_source;
+        if (path.empty()) return "";
+    }
     std::string ext = fs::path(path).extension().string();
     if (ext.size() < 2) return "";
     ext.erase(0, 1);                                     // drop the dot
@@ -4538,6 +4591,10 @@ std::string UIManager::browserSectionLabel() const {
     if (in_radio_)      return "Radio";
     if (in_books_)      return "Books";
     if (in_library_)    return "Library";
+    if (in_cue_ && cue_album_) {
+        const std::string t = foldForDisplay(cue_album_->title);
+        return t.empty() ? std::string("CUE") : t;
+    }
     if (in_podcasts_) {
         if (in_podcast_feed_) {
             std::string t = config_.podcastFeedTitle(podcast_feed_url_);
@@ -4747,6 +4804,10 @@ UIManager::TagEditability UIManager::tagEditability(const std::string& path) con
     if (path.empty())            return TagEditability::Empty;
     if (isCDTrackPath(path))     return TagEditability::NotAFile;   // CD track
     if (isStreamPath(path))      return TagEditability::NotAFile;   // radio URL
+    // A cue track is a region of an album file. Its title is a line of the cue
+    // sheet; the tags of that file describe the whole album. Writing a track's
+    // fields into them would retitle the album image, so there is nothing to edit.
+    if (cue::isCuePath(path))    return TagEditability::NotAFile;
     // Locked iff this exact file is the one actively playing.
     if (!audio_.streamMode() && !audio_.cdMode() &&
         path == audio_.currentTrack().path &&
@@ -5193,7 +5254,10 @@ void UIManager::drawDevices() {
 // TagLib's generic complexProperties("PICTURE"). Empty vector = no art / any
 // failure. Local + synchronous (fast); no network. (Radio/streams have no file -
 // they degrade to metadata-only, matching the isCDTrackPath skip.)
-static std::vector<uint8_t> extractEmbeddedArt(const std::string& path) {
+static std::vector<uint8_t> extractEmbeddedArt(const std::string& path_in) {
+    // A cue track has the cover of the audio file it lies in.
+    const std::string path = cue::sourceOf(path_in);
+    if (path.empty()) return {};
     try {
 #ifdef _WIN32
         auto wp = utf8_to_wide(path);
@@ -5671,13 +5735,19 @@ void UIManager::drawTrackInfo() {
                 info_cached_track_.path         = path;
                 info_cached_track_.title        = entry.display_title;
                 info_cached_track_.duration_sec = entry.duration_sec;
-                if (!isCDTrackPath(path)) {
+                // A cue track: the file read for bitrate and the like is the audio
+                // file it lies in; title, artist and album come from the sheet below.
+                cue::VirtualTrack cue_vt;
+                const bool is_cue = cue::isCuePath(path);
+                const bool cue_ok = is_cue && cue::resolve(path, cue_vt);
+                const std::string tag_path = is_cue ? (cue_ok ? cue_vt.source : std::string()) : path;
+                if (!isCDTrackPath(path) && !tag_path.empty()) {
                     try {
 #ifdef _WIN32
-                        auto wp = utf8_to_wide(path);
+                        auto wp = utf8_to_wide(tag_path);
                         TagLib::FileRef ref(wp.c_str(), true, TagLib::AudioProperties::Fast);
 #else
-                        TagLib::FileRef ref(path.c_str(), true, TagLib::AudioProperties::Fast);
+                        TagLib::FileRef ref(tag_path.c_str(), true, TagLib::AudioProperties::Fast);
 #endif
                         if (!ref.isNull()) {
                             if (auto* tag = ref.tag(); tag) {
@@ -5708,10 +5778,20 @@ void UIManager::drawTrackInfo() {
                             }
                             // TagLib reports the legacy stsd channelcount for AAC (often
                             // hardcoded to 2 even for mono); prefer the true ASC count.
-                            if (int real = mp4AacChannelCount(path); real > 0)
+                            if (int real = mp4AacChannelCount(tag_path); real > 0)
                                 info_cached_track_.channels = real;
                         }
                     } catch (...) {}
+                }
+                if (cue_ok) {
+                    info_cached_track_.source_path = cue_vt.source;
+                    info_cached_track_.title       = cue_vt.title;
+                    if (!cue_vt.performer.empty()) info_cached_track_.artist = cue_vt.performer;
+                    if (!cue_vt.album.empty())     info_cached_track_.album  = cue_vt.album;
+                    if (!cue_vt.genre.empty())     info_cached_track_.genre  = cue_vt.genre;
+                    if (cue_vt.year > 0)           info_cached_track_.year   = cue_vt.year;
+                    info_cached_track_.track_num    = cue_vt.number;
+                    info_cached_track_.duration_sec = cue_vt.duration_sec;
                 }
                 info_cached_path_ = path;  // mark cache valid
             }
@@ -5785,9 +5865,11 @@ void UIManager::drawTrackInfo() {
         }
 
         // File info
-        add("File", foldForDisplay(fs::path(path).filename().string()));
+        // For a cue track: the audio file it lies in, and that file's size.
+        const std::string file_path = ct.filePath().empty() ? path : ct.filePath();
+        add("File", foldForDisplay(fs::path(file_path).filename().string()));
         try {
-            auto sz = fs::file_size(path);
+            auto sz = fs::file_size(file_path);
             std::string szstr;
             if (sz >= 1024*1024)
                 szstr = std::to_string(sz / (1024*1024)) + "." +
@@ -8729,12 +8811,22 @@ void UIManager::handleInput(int ch) {
                 // is_absolute() at all means fs::path() has already been constructed
                 // from it, which is the throw. Only level 3 gets here (see above), and
                 // its identity is already the full path.
-                if (in_recent_ || in_favs_ || in_radio_ || in_podcasts_ || in_library_
+                if (in_recent_ || in_favs_ || in_radio_ || in_podcasts_ || in_library_ || in_cue_
                     || fs::path(nm).is_absolute()) {
-                    p = nm;  // recent/fav/radio/podcast/library rows are already full paths or URLs
+                    p = nm;  // recent/fav/radio/podcast/library/cue rows are already full paths or URLs
                 } else {
                     p = (fs::path(current_dir_) / nm).string();
                 }
+                if (cue::isCuePath(p)) {
+                    // A cue track, from the sheet's own view or from [Recent]/[FAVs]:
+                    // its title and length come from the sheet, no tag is read.
+                    cue::VirtualTrack vt;
+                    if (cue::resolve(p, vt) && vt.playable) {
+                        qe.path          = p;
+                        qe.display_title = PlaylistManager::displayTitleFor(p, vt.performer, vt.title);
+                        qe.duration_sec  = vt.duration_sec;
+                    }
+                } else
                 if (!fs::is_directory(p) && PlaylistManager::isSupportedAudio(p)) {
                     qe.path          = p;
                     // Default to sanitized stem; TagLib will override if tags present
@@ -8848,16 +8940,17 @@ void UIManager::handleInput(int ch) {
                 const std::string& nm = dir_entries_[(size_t)dir_cursor_];
                 std::string full = (fs::path(nm).is_absolute()) ? nm
                                  : (fs::path(current_dir_) / nm).string();
-                if (PlaylistManager::isSupportedAudio(full)) fav_path = full;
+                // In a cue sheet the row is a track's virtual path (and ".." is not).
+                if (PlaylistManager::isSupportedAudio(full) || (in_cue_ && cue::isCuePath(full))) fav_path = full;
             }
             if (!fav_path.empty() && !isCDTrackPath(fav_path)
-                && PlaylistManager::isSupportedAudio(fav_path)) {
+                && (PlaylistManager::isSupportedAudio(fav_path) || cue::isCuePath(fav_path))) {
                 if (config_.isFav(fav_path)) {
                     config_.removeFavTrack(fav_path);
                     showTrackToast("Removed from FAVs", "", "");
                 } else {
                     config_.addFavTrack(fav_path);
-                    showTrackToast("Added to FAVs", fs::path(fav_path).filename().string(), "");
+                    showTrackToast("Added to FAVs", browserFileLabel(fav_path), "");
                 }
             }
             break;
@@ -8873,7 +8966,7 @@ void UIManager::handleInput(int ch) {
                     dir_entries_.push_back("[Back]"); dir_display_.push_back("[Back]");
                     for (const auto& fp : config_.fav_tracks) {
                         dir_entries_.push_back(fp);
-                        std::string disp = fs::path(fp).filename().string();
+                        std::string disp = browserFileLabel(fp);
                         dir_display_.push_back(foldForDisplay(disp.empty() ? fp : disp));
                     }
                     if (dir_cursor_ >= (int)dir_entries_.size())
@@ -9219,7 +9312,7 @@ void UIManager::handleInput(int ch) {
                     if (e == ".m3u" || e == ".m3u8" || e == ".pls" || e == ".xspf")
                         convert_pl_file_ = p;
                 }
-                if (!in_drive_list_ && !in_radio_ && !in_podcasts_ && !in_favs_ && !in_recent_ && !in_books_ && !in_library_)
+                if (!in_drive_list_ && !in_radio_ && !in_podcasts_ && !in_favs_ && !in_recent_ && !in_books_ && !in_library_ && !in_cue_)
                     convert_src_dir_ = current_dir_;
             }
             if (convert_single_.empty() && convert_src_dir_.empty() && marked_.empty()
@@ -9472,17 +9565,37 @@ void UIManager::handleInput(int ch) {
                     appendAlbumUnderCursor();
                 } else {
                     const std::string p = libraryRowPath();
-                    if (!p.empty() && PlaylistManager::isSupportedAudio(p)) {
+                    if (!p.empty() && (PlaylistManager::isSupportedAudio(p) || cue::isCuePath(p))) {
                         if (const libidx::LibraryTrack* t = libraryTrackFor(p))
                             playlist_.addIndexedTrack(p, t->artist, t->title, t->duration_sec);
                         else
                             playlist_.addTrack(p);
                     }
                 }
+            } else if (focus_ == Pane::DirBrowser && in_cue_) {
+                // A track of a cue sheet: add it, without playing - the one
+                // difference to Enter, as everywhere. On ".." nothing is under
+                // the cursor to add.
+                if (cue_album_ && dir_cursor_ >= 1 && (size_t)(dir_cursor_ - 1) < cue_album_->tracks.size()) {
+                    const cue::VirtualTrack& vt = cue_album_->tracks[(size_t)(dir_cursor_ - 1)];
+                    if (vt.playable) playlist_.addTrack(vt.path);
+                    else showTrackToast("Track can not be added", foldForDisplay(vt.problem), "");
+                }
             } else if (focus_ == Pane::DirBrowser && dir_cursor_ < (int)dir_entries_.size()) {
                 fs::path full = fs::path(current_dir_) / dir_entries_[(size_t)dir_cursor_];
-                if (PlaylistManager::isSupportedAudio(full.string()))
-                    playlist_.addTrack(full.string());
+                // A cue sheet, or an audio file that carries one: 'a' adds the
+                // album, as 'a' on a folder adds the folder.
+                if (cue::isSheetFile(full.string()))
+                    appendCueAlbum(full.string());
+                else if (PlaylistManager::isSupportedAudio(full.string())) {
+                    bool album = false;
+                    if (cue::mayHoldEmbeddedSheet(full.string())) {
+                        const auto a = cue::get(full.string());
+                        album = a->ok && a->tracks.size() >= 2;
+                    }
+                    if (album) appendCueAlbum(full.string());
+                    else       playlist_.addTrack(full.string());
+                }
                 else if (fs::is_directory(full))
                     playlist_.addDirectoryAsync(full.string());
             }
@@ -9713,6 +9826,7 @@ void UIManager::gotoClose(bool commit) {
                                       q.back() == '\r' || q.back() == '\n')) q.pop_back();
                 if (!q.empty()) {
                     radio_results_   = RadioBrowser::search(q, 30);   // synchronous, bounded
+                    in_cue_          = false;   // a search started from inside a cue sheet leaves it
                     in_radio_        = true;
                     in_radio_search_ = true;
                     dir_entries_.clear(); dir_display_.clear();
@@ -10095,7 +10209,7 @@ void UIManager::activateSelection() {
                 dir_display_.push_back("[Back]");
                 for (const auto& p : config_.recent_tracks) {
                     dir_entries_.push_back(p);
-                    std::string disp = fs::path(p).filename().string();
+                    std::string disp = browserFileLabel(p);
                     dir_display_.push_back(foldForDisplay(disp.empty() ? p : disp));
                 }
                 dir_cursor_ = 0; dir_scroll_ = 0;
@@ -10108,7 +10222,7 @@ void UIManager::activateSelection() {
                 dir_entries_.push_back("[Back]"); dir_display_.push_back("[Back]");
                 for (const auto& fp : config_.fav_tracks) {
                     dir_entries_.push_back(fp);
-                    std::string disp = fs::path(fp).filename().string();
+                    std::string disp = browserFileLabel(fp);
                     dir_display_.push_back(foldForDisplay(disp.empty() ? fp : disp));
                 }
                 dir_cursor_ = 0; dir_scroll_ = 0;
@@ -10153,7 +10267,7 @@ void UIManager::activateSelection() {
                 return;
             }
             // Play the selected recent track
-            if (fs::exists(name) && PlaylistManager::isSupportedAudio(name)) {
+            if (trackPathPlayable(name)) {
                 size_t idx = playlist_.addTrack(name);
                 playlist_.selectAt(idx);
                 if (auto p = playlist_.currentPath(); p.has_value()) {
@@ -10288,8 +10402,8 @@ void UIManager::activateSelection() {
                 sectionAscend();
                 return;
             }
-            if (!fs::exists(name)) return;  // dead path - ignore
-            if (PlaylistManager::isSupportedAudio(name)) {
+            if (!trackPathPlayable(name)) return;  // dead path - ignore
+            {
                 // Add to playlist and play
                 size_t idx = playlist_.addTrack(name);
                 playlist_.selectAt(idx);
@@ -10297,8 +10411,9 @@ void UIManager::activateSelection() {
                     audio_.play(p.value());
                     config_.addRecentTrack(p.value());
                 }
-                // Also navigate browser to that file's parent dir
-                fs::path parent = fs::path(name).parent_path();
+                // Also navigate browser to that file's parent dir (for a cue track:
+                // the folder its sheet lies in)
+                fs::path parent = fs::path(cue::isCuePath(name) ? cue::containerOf(name) : name).parent_path();
                 if (fs::exists(parent)) {
                     current_dir_ = parent.string();
                     in_favs_ = false;
@@ -10324,6 +10439,26 @@ void UIManager::activateSelection() {
             }
             return;
         }
+        if (in_cue_) {
+            // The tracks of a cue sheet. ".." is the way back to the folder, the
+            // same function Left calls; it must be caught here, because the plain
+            // ".." below walks current_dir_ up a level instead.
+            if (name == ".." || dir_cursor_ == 0 || !cue_album_) { sectionAscend(); return; }
+            if ((size_t)(dir_cursor_ - 1) >= cue_album_->tracks.size()) return;
+            const cue::VirtualTrack& vt = cue_album_->tracks[(size_t)(dir_cursor_ - 1)];
+            if (!vt.playable) {
+                showTrackToast("Track can not be played", foldForDisplay(vt.problem), "");
+                return;
+            }
+            // Exactly what Enter does on an audio file: one row, selected, played.
+            size_t idx = playlist_.addTrack(vt.path);
+            playlist_.selectAt(idx);
+            if (auto p = playlist_.currentPath(); p.has_value()) {
+                audio_.play(p.value());
+                config_.addRecentTrack(p.value());
+            }
+            return;
+        }
         if (name == "[Drives]") { enterDriveList(); return; }
         if (name == "[Radio]") {
             in_radio_  = true;
@@ -10343,7 +10478,7 @@ void UIManager::activateSelection() {
             dir_entries_.push_back("[Back]"); dir_display_.push_back("[Back]");
             for (const auto& rp : config_.recent_tracks) {
                 dir_entries_.push_back(rp);
-                std::string disp = fs::path(rp).filename().string();
+                std::string disp = browserFileLabel(rp);
                 dir_display_.push_back(foldForDisplay(disp.empty() ? rp : disp));
             }
             dir_cursor_ = 0; dir_scroll_ = 0;
@@ -10357,7 +10492,7 @@ void UIManager::activateSelection() {
             dir_entries_.push_back("[Back]"); dir_display_.push_back("[Back]");
             for (const auto& fp : config_.fav_tracks) {
                 dir_entries_.push_back(fp);
-                std::string disp = fs::path(fp).filename().string();
+                std::string disp = browserFileLabel(fp);
                 dir_display_.push_back(foldForDisplay(disp.empty() ? fp : disp));
             }
             dir_cursor_ = 0; dir_scroll_ = 0;
@@ -10393,12 +10528,21 @@ void UIManager::activateSelection() {
             current_dir_ = full.string();
             dir_cursor_ = 0; dir_scroll_ = 0; refreshDir();
         } else if (PlaylistManager::isSupportedAudio(full.string())) {
+            // An audio file that carries a cue sheet of two or more tracks is an
+            // album: Enter opens it like a .cue file. (One open of the file's tags,
+            // for the two formats that carry sheets in practice.)
+            if (cue::mayHoldEmbeddedSheet(full.string())) {
+                const auto album = cue::get(full.string());
+                if (album->ok && album->tracks.size() >= 2) { enterCueSheet(full.string()); return; }
+            }
             size_t idx = playlist_.addTrack(full.string());
             playlist_.selectAt(idx);
             if (auto p = playlist_.currentPath(); p.has_value()) {
                 audio_.play(p.value());
                 config_.addRecentTrack(p.value());
             }
+        } else if (cue::isSheetFile(full.string())) {
+            enterCueSheet(full.string());
         } else {
             // M3U file - load it
             std::string ext = full.extension().string();
@@ -10765,6 +10909,8 @@ void UIManager::clearSectionFlags() {
 
 void UIManager::refreshDir() {
     clearSectionFlags();        // slice 17: was ten hand-written assignments here
+    cue_album_.reset();         // the folder is on screen again, no sheet is
+    cue_container_.clear();
     dir_entries_.clear();
     dir_display_.clear();
     dir_poll_ticks_ = 0;
@@ -10804,9 +10950,37 @@ void UIManager::refreshDir() {
             std::string ext = fs::path(nm).extension().string();
             std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
             bool is_m3u = (ext == ".m3u" || ext == ".m3u8" || ext == ".pls" || ext == ".xspf");
-            if (de.is_directory() || PlaylistManager::isSupportedAudio(de.path().string()) || is_m3u) {
+            // A cue sheet is listed like a playlist file; Enter opens it as an album.
+            bool is_cue = (ext == ".cue");
+            if (de.is_directory() || PlaylistManager::isSupportedAudio(de.path().string()) || is_m3u || is_cue) {
                 dir_entries_.push_back(nm);
                 dir_display_.push_back(foldForDisplay(nm));
+            }
+        }
+
+        // cue_hide_sources: the audio files a sheet of this folder covers are left
+        // out, the sheet stands for them. Only sheets that resolve hide anything,
+        // so a broken sheet never makes its audio unreachable.
+        if (config_.cue_hide_sources) {
+            std::vector<std::string> covered;
+            for (const std::string& nm : dir_entries_) {
+                if (!cue::isSheetFile(nm)) continue;
+                const auto album = cue::get((fs::path(current_dir_) / nm).string());
+                if (!album->ok) continue;
+                for (const std::string& src : album->sources) covered.push_back(cue::detail::pathKey(src));
+            }
+            if (!covered.empty()) {
+                std::vector<std::string> ke, kd;
+                for (std::size_t i = 0; i < dir_entries_.size(); ++i) {
+                    const std::string key = cue::detail::pathKey((fs::path(current_dir_) / dir_entries_[i]).string());
+                    const bool hide = PlaylistManager::isSupportedAudio(dir_entries_[i])
+                                   && std::find(covered.begin(), covered.end(), key) != covered.end();
+                    if (hide) continue;
+                    ke.push_back(std::move(dir_entries_[i]));
+                    kd.push_back(std::move(dir_display_[i]));
+                }
+                dir_entries_ = std::move(ke);
+                dir_display_ = std::move(kd);
             }
         }
 
@@ -10917,7 +11091,7 @@ std::string UIManager::browserEntryPath(int idx) const {
 bool UIManager::browserRowIsFile(int idx) const {
     const std::string p = browserEntryPath(idx);
     if (p.empty()) return false;
-    if (in_recent_ || in_favs_ || in_books_ || in_library_) return true;   // always files
+    if (in_recent_ || in_favs_ || in_books_ || in_library_ || in_cue_) return true;   // always files
     namespace fs = std::filesystem;
     std::error_code ec;
     const bool dir = fs::is_directory(fs::path(p), ec);
@@ -11033,7 +11207,7 @@ static std::string podcastEpisodeLabel(const PodcastEpisode& ep) {
 // [Drives] list) funnel through here.
 void UIManager::enterPodcastSection() {
     in_recent_ = false; in_favs_ = false; in_radio_ = false; in_radio_search_ = false;
-    in_books_ = false;  in_drive_list_ = false;
+    in_books_ = false;  in_drive_list_ = false; in_cue_ = false;
     in_podcasts_ = true;
     showPodcastFeedList();
 }
@@ -11346,6 +11520,7 @@ void UIManager::enterLibrarySection() {
     in_recent_ = false; in_favs_ = false; in_radio_ = false; in_radio_search_ = false;
     in_books_ = false;  in_drive_list_ = false;
     in_podcasts_ = false; in_podcast_feed_ = false; in_podcastindex_search_ = false;
+    in_cue_ = false;
     in_library_ = true;
     libnav::reset(lib_nav_);   // entering is definitionally a return to level 1
 
@@ -11575,7 +11750,7 @@ void UIManager::appendAlbumUnderCursor() {
         // OS-origin paths - the scanner's own walk produced them - so this cannot throw
         // the way a path built from tag text would. The error_code form regardless.
         std::error_code ec;
-        if (!fs::exists(t.path, ec) || ec) { ++missing; continue; }
+        if (!fs::exists(cue::isCuePath(t.path) ? cue::containerOf(t.path) : t.path, ec) || ec) { ++missing; continue; }
         // addIndexedTrack, not addTrack: the record in hand already carries what
         // populateMetadata would open the file to read, from an identical TagLib Fast
         // read, so re-reading it was the whole 125-158 ms of a cold album append.
@@ -11620,7 +11795,9 @@ std::string UIManager::libraryRowPath() {
     const std::string p = browserEntryPath(dir_cursor_);
     if (p.empty()) return {};                   // wrong level, or a non-row
     std::error_code ec;
-    if (!fs::exists(p, ec) || ec) {
+    // A cue track (an album kept as one file with a sheet) is there while its
+    // sheet is; the sheet's path is OS-origin like every other library path.
+    if (!fs::exists(cue::isCuePath(p) ? cue::containerOf(p) : p, ec) || ec) {
         showTrackToast("Missing file - rescan the library",
                        foldForDisplay(libnav::pathStem(p)), "");
         return {};
@@ -11891,7 +12068,80 @@ void UIManager::libraryAscend() {
 // level is consumed before the section is. The flat four are one line each. Order
 // is otherwise immaterial - the section flags are mutually exclusive, every
 // enter path clearing the rest.
+// ── Cue sheets in the browser ────────────────────────────────────────────────
+// A cue sheet opens as a virtual album folder: ".." and one row per track. The
+// sheet is read through cue::get, which keeps it while the file is unchanged.
+bool UIManager::enterCueSheet(const std::string& container) {
+    const std::shared_ptr<const cue::Album> album = cue::get(container);
+    if (album->tracks.empty()) {
+        showTrackToast("Cue sheet not opened",
+                       foldForDisplay(album->error.empty() ? "no tracks" : album->error), "");
+        return false;
+    }
+    clearSectionFlags();
+    in_cue_        = true;
+    cue_album_     = album;
+    cue_container_ = container;
+    dir_entries_.clear(); dir_display_.clear();
+    dir_entries_.push_back(".."); dir_display_.push_back("..");
+    for (const cue::VirtualTrack& t : album->tracks) {
+        dir_entries_.push_back(t.path);
+        dir_display_.push_back(foldForDisplay((t.number < 10 ? "0" : "") + std::to_string(t.number)
+                                              + " " + t.title));
+    }
+    dir_cursor_ = 1; dir_scroll_ = 0;       // on the first track
+    if (!album->ok) {
+        showTrackToast("Cue sheet", foldForDisplay(album->error), "");
+    } else if (!album->warnings.empty()) {
+        // In place, on the bottom line: something about the sheet was repaired
+        // or left out, and the user should know before trusting the list.
+        status_msg_        = "CUE: " + foldForDisplay(album->warnings.front());
+        status_msg_ticks_  = 0;
+        status_msg_yellow_ = true;
+    }
+    redraw_needed_.store(true);
+    return true;
+}
+
+// 'a' on a cue sheet: its playable tracks, appended, nothing played. Says what
+// happened in numbers, as the album add of [Library] does.
+void UIManager::appendCueAlbum(const std::string& container) {
+    const std::shared_ptr<const cue::Album> album = cue::get(container);
+    std::string label = foldForDisplay(album->title);
+    if (label.empty()) label = foldForDisplay(fs::path(container).stem().string());
+    if (album->tracks.empty()) {
+        showTrackToast("Cue sheet not added",
+                       foldForDisplay(album->error.empty() ? "no tracks" : album->error), "");
+        return;
+    }
+    int playable = 0, missing = 0, added = 0;
+    for (const cue::VirtualTrack& t : album->tracks) (t.playable ? playable : missing)++;
+    if (playable == 0) {
+        showTrackToast("No audio found for this cue sheet", label, "");
+        return;
+    }
+    playlist_.addCueAlbum(container, &added);
+    const std::string unit = (added == 1) ? " track" : " tracks";
+    if (added == 0)
+        showTrackToast(missing ? "Already in the playlist, " + std::to_string(missing) + " missing"
+                               : std::string("Already in the playlist"), label, "");
+    else
+        showTrackToast("Added " + std::to_string(added) + unit +
+                       (missing ? ", " + std::to_string(missing) + " missing" : std::string()), label, "");
+    redraw_needed_.store(true);
+}
+
 bool UIManager::sectionAscend() {
+    if (in_cue_) {
+        // Out of the sheet, back to the folder it lies in, cursor on its row.
+        const std::string back = fs::path(cue_container_).filename().string();
+        refreshDir();           // clears in_cue_ with every other section flag
+        dir_cursor_ = 0; dir_scroll_ = 0;
+        for (std::size_t i = 0; i < dir_entries_.size(); ++i)
+            if (dir_entries_[i] == back) { dir_cursor_ = (int)i; break; }
+        redraw_needed_.store(true);
+        return true;
+    }
     if (in_library_)    { libraryAscend(); return true; }   // tracks -> albums -> artists -> out
     if (in_podcasts_)   { podcastAscend(); return true; }   // episodes/results -> feeds -> out
     if (in_radio_)      { radioAscend();   return true; }   // results -> stations -> out
@@ -13145,10 +13395,12 @@ void UIManager::drawConvertConfirm() {
     if (convert_scope_ == 1 && !convert_single_.empty()) {
         int sr = 0;
         try {
+            // A cue track: the rate that matters is the audio file's.
+            const std::string probe = cue::sourceOf(convert_single_);
 #ifdef _WIN32
-            TagLib::FileRef f(utf8_to_wide(convert_single_).c_str(), true);
+            TagLib::FileRef f(utf8_to_wide(probe).c_str(), true);
 #else
-            TagLib::FileRef f(convert_single_.c_str(), true);
+            TagLib::FileRef f(probe.c_str(), true);
 #endif
             if (!f.isNull() && f.audioProperties()) sr = f.audioProperties()->sampleRate();
         } catch (...) {}

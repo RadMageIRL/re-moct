@@ -20,6 +20,9 @@ public:
     void   recordPlay(const std::string& path) override { c_.recordPlay(path); }
     double bookPosition(const std::string& path) const override { return c_.bookPos(path); }
     void   setBookPosition(const std::string& path, double seconds) override { c_.setBookPos(path, seconds); }
+    double episodePosition(const std::string& id) const override { return c_.podcastEpisodePos(id); }
+    void   setEpisodePosition(const std::string& id, double seconds) override { c_.setPodcastEpisodePos(id, seconds); }
+    void   setEpisodePlayed(const std::string& id, bool played) override { c_.setPodcastEpisodePlayed(id, played); }
     void   save() override { c_.save(); }
 private:
     DigiConfig& c_;

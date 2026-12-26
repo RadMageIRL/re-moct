@@ -486,7 +486,7 @@ UIManager::~UIManager() {
     if (podcast_dl_thread_.joinable()) podcast_dl_thread_.join();
     if (podcast_art_thread_.joinable()) podcast_art_thread_.join();      // art fetch is bounded by bytesByUrl's timeout
     if (podcast_chap_thread_.joinable()) podcast_chap_thread_.join();    // chapters fetch is bounded by its 15s timeout
-    flushPodcastProgress();   // persist the resume position if quitting mid-episode
+    if (engine_) engine_->services().flushEpisode();   // persist the resume position if quitting mid-episode
     if (mb_search_win_) { delwin(mb_search_win_); mb_search_win_ = nullptr; }
     if (mb_pick_win_)   { delwin(mb_pick_win_);   mb_pick_win_   = nullptr; }
 #ifdef PDCURSES
@@ -1460,9 +1460,7 @@ bool UIManager::reopenCDForAction(const std::string& drive) {
 void UIManager::attachEngine(Engine* e) {
     engine_ = e;
     if (!e) return;
-    e->on_episode_track_end = [this]() { return onEpisodeTrackEnd(); };
     e->on_track_replayed    = [this]() { onTrackReplayed(); };
-    e->arming_blocked       = [this]() { return isPlayingPodcast(); };
     e->cd_reopen            = [this](const std::string& drive) { return reopenCDForAction(drive); };
 }
 
@@ -1636,7 +1634,6 @@ void UIManager::run() {
             rip_status_.clear();
             redraw_needed_.store(true);
         }
-        updatePodcastProgress();   // podcasts: episode resume latch + progress persist
         // Async stream connect/fail confirmation toasts. Un-gated at slice 5:
         // this was #ifdef _WIN32 slice-1 scaffolding from when notify was a
         // Linux no-op. Streams are ported (slices 2/3) and every dep here is
@@ -3738,7 +3735,7 @@ void UIManager::drawDirBrowser() {
             std::string epid    = podcastEpisodeId(ep);
             bool   pl           = config_.podcastEpisodePlayed(epid);
             double pp           = config_.podcastEpisodePos(epid);
-            bool   playing      = !podcast_playing_id_.empty() && epid == podcast_playing_id_;
+            bool   playing      = !playingEpisodeId().empty() && epid == playingEpisodeId();
             bool   active_dl    = podcast_dl_active_.load() && podcast_dl_item_.id == epid;
             bool   queued       = episodeQueued(epid);
             bool   downloaded   = false;
@@ -5934,8 +5931,8 @@ void UIManager::drawTrackInfo() {
         const bool         pod_art_feed = podcast_browse ? browse_art_feed : podcast_playing_art_is_feed_;
         const std::string& pod_art_disk = podcast_browse ? browse_art_disk : podcast_playing_art_disk_;
         const bool podcast_item = !radio_item && !pod_art_url.empty()
-                                  && (podcast_browse || (!podcast_playing_path_.empty()
-                                                         && path == podcast_playing_path_));
+                                  && (podcast_browse || (!playingEpisodePath().empty()
+                                                         && path == playingEpisodePath()));
         if      (radio_item)   refreshRadioArt(box_cols, box_rows);
         else if (podcast_item) refreshPodcastArt(pod_art_url, pod_art_feed, pod_art_disk,
                                                  box_cols, box_rows);
@@ -6558,6 +6555,14 @@ void UIManager::drainEngineNotices() {
                 // explanation with its own result would lose the more useful half.
                 showTrackToast("Not scrobbling: this disc is assumed, not confirmed",
                                "F5 to choose which disc", "");
+                break;
+            case services::Notice::Kind::EpisodeLeft:
+                if (n.text == "ended") requestRedraw();
+                else {
+                    podcast_playing_art_url_.clear();   // slice 5: drop the episode art
+                    podcast_playing_art_disk_.clear();
+                    podcast_playing_chapters_url_.clear();   // v1.4.0: drop the episode chapters URL
+                }
                 break;
             case services::Notice::Kind::TrackCounted:
                 invalidatePlayStats();   // the one thing that changes the source
@@ -7814,7 +7819,7 @@ void UIManager::handleInput(int ch) {
                                             chapters_ep_art_is_feed_,
                                             chapters_ep_art_disk_,
                                             chapters_ep_chapters_url_);
-                            podcast_resume_pending_ = false;   // the choice wins
+                            if (engine_) engine_->services().episodeChosen();   // the choice wins
                         } else {
                             // Plain file or book: full playlist bookkeeping.
                             // addTrack dedups, so a playlist-origin row reuses its
@@ -10898,7 +10903,7 @@ UIManager::InfoSubject UIManager::infoPaneSubject() const {
     if (isPlayingPodcast() && audio_.state() != PlaybackState::Stopped
         && !(focus_ == Pane::Playlist && pl_cursor_ < (int)playlist_.size())) {
         s.source        = InfoSource::Podcast;
-        s.path          = podcast_playing_path_;
+        s.path          = playingEpisodePath();
         s.display_title = foldForDisplay(audio_.currentTrack().title);   // TrackInfo is raw
         s.duration_sec  = audio_.currentTrack().duration_sec;
         return s;
@@ -12416,15 +12421,21 @@ void UIManager::refreshPodcastArt(const std::string& url, bool is_feed,
 }
 
 // THE playing-item predicate. Episodes play as local files, so "what is playing" is
-// state-derived: an episode is playing iff we launched one (podcast_playing_path_ set)
+// state-derived: an episode is playing iff we launched one (playingEpisodePath() set)
 // and the audio layer is still on that exact file, and it is not a stream/CD. Every
 // consumer that must treat an episode differently from music routes through this - one
 // definition, no drift. Deliberately NOT path-based: an episode played as an ordinary
-// browser file is a file (Dos ruling D), and it never sets podcast_playing_path_.
+// browser file is a file (Dos ruling D), and it never sets playingEpisodePath().
 bool UIManager::isPlayingPodcast() const {
-    return !podcast_playing_path_.empty()
-        && !audio_.streamMode() && !audio_.cdMode()
-        && audio_.currentTrack().path == podcast_playing_path_;
+    return engine_ && engine_->services().playingEpisode();
+}
+const std::string& UIManager::playingEpisodeId() const {
+    static const std::string none;
+    return engine_ ? engine_->services().episodeId() : none;
+}
+const std::string& UIManager::playingEpisodePath() const {
+    static const std::string none;
+    return engine_ ? engine_->services().episodePath() : none;
 }
 
 // Play a cached episode file: standalone (NOT added to the playlist, so it never
@@ -12435,12 +12446,9 @@ void UIManager::playEpisodeFile(const std::string& local_path, const std::string
                                 const std::string& art_disk,
                                 const std::string& chapters_url) {
     send({ engineproto::Cmd::PlayPath, local_path });
-    podcast_playing_id_     = id;
-    podcast_playing_path_   = local_path;
-    if (engine_) engine_->services().markEpisode(local_path);
-    podcast_playing_pos_    = 0.0;
-    podcast_playing_dur_    = 0.0;              // refined from TagLib (track duration) each tick
-    podcast_resume_pending_ = true;             // silent one-shot seek to the saved position
+    // What an episode is (it does not scrobble, nothing is armed behind it, it
+    // stops at its end, its place is remembered) is the engine's from here.
+    if (engine_) engine_->services().markEpisode(local_path, id);
     // slice 5: the art shown in the Info pane while this episode plays.
     podcast_playing_art_url_     = art_url;
     podcast_playing_art_is_feed_ = art_is_feed;
@@ -12476,7 +12484,7 @@ void UIManager::resolvePlayingChapters(const std::string& local_path,
     // feed could fill kicks the refetch.
     refreshChaptersIfNeeded(local_path);
     if (current_chapters_.empty() && !chapters_url.empty()) {
-        chapters_want_ep_id_     = podcast_playing_id_;
+        chapters_want_ep_id_     = playingEpisodeId();
         chapters_want_url_       = chapters_url;
         chapters_want_base_      = local_path;
         chapters_want_is_browse_ = false;       // background nicety: silent on failure
@@ -12655,7 +12663,7 @@ void UIManager::deleteEpisodeDownload(int episode_index) {
         showTrackToast("Not downloaded", "", "");
         return;
     }
-    if (file == podcast_playing_path_) {
+    if (file == playingEpisodePath()) {
         showTrackToast("Stop the episode before deleting it", "", "");
         return;
     }
@@ -12764,8 +12772,8 @@ void UIManager::pollPodcastChapters() {
     // per-tick sidecar-aware refresh will pick the new document up when that pane
     // closes. The download-worker priming never reaches here (it writes the sidecar
     // directly, off this machinery), so a just-downloaded episode already has it.
-    if (ok && isPlayingPodcast() && key == podcast_playing_id_ &&
-        chapters_for_path_ == podcast_playing_path_) {
+    if (ok && isPlayingPodcast() && key == playingEpisodeId() &&
+        chapters_for_path_ == playingEpisodePath()) {
         // THE mid-episode swap, made deliberate. The playhead is the anchor: this
         // replaces chapter DATA only and never issues a seek, so the audio does not
         // move one sample. currentChapterIndex() is derived live from positionSec(),
@@ -12777,8 +12785,8 @@ void UIManager::pollPodcastChapters() {
         std::vector<Mp4Chapter> prev = current_chapters_;
         std::string prev_path = chapters_for_path_;
         chapters_for_path_.clear();          // force the memo to re-read the new sidecar
-        refreshChaptersIfNeeded(podcast_playing_path_,
-                                chaptersSidecarPath(podcast_playing_path_));
+        refreshChaptersIfNeeded(playingEpisodePath(),
+                                chaptersSidecarPath(playingEpisodePath()));
         if (current_chapters_.empty() && !prev.empty()) {
             current_chapters_  = std::move(prev);      // keep the working list
             chapters_for_path_ = prev_path;
@@ -12836,75 +12844,10 @@ void UIManager::pollPodcastChapters() {
     startChaptersFetch();   // a want that arrived mid-flight has been waiting on this join
 }
 
-// Per-tick resume latch (mirrors updateBookProgress): track the playing episode's
-// position, apply the silent one-shot resume, and flush progress on a transition.
-void UIManager::updatePodcastProgress() {
-    bool playing = (audio_.state() != PlaybackState::Stopped);
-    const auto& tr = audio_.currentTrack();
-    bool is_ep = playing && isPlayingPodcast();   // identity via the one predicate; `playing` gates the transition/flush
-
-    if (!is_ep) {
-        if (!podcast_playing_id_.empty()) {     // transition: stopped or switched away
-            flushPodcastProgress();
-            podcast_playing_id_.clear();
-            podcast_playing_path_.clear(); if (engine_) engine_->services().markEpisode("");
-            podcast_playing_pos_ = 0.0;
-            podcast_playing_dur_ = 0.0;
-            podcast_resume_pending_ = false;
-            podcast_playing_art_url_.clear();   // slice 5: drop the episode art
-            podcast_playing_art_disk_.clear();
-            podcast_playing_chapters_url_.clear();   // v1.4.0: drop the episode chapters URL
-        }
-        return;
-    }
-    if (podcast_resume_pending_) {
-        double saved = config_.podcastEpisodePos(podcast_playing_id_);
-        double pos   = audio_.positionSec();
-        if (saved <= 1.0)      podcast_resume_pending_ = false;        // nothing to resume
-        else if (pos < 2.0)  { audio_.seekTo(saved); podcast_resume_pending_ = false; }
-        else if (pos > 3.0)    podcast_resume_pending_ = false;        // already moved on
-        // else 2..3s: wait a tick for the decoder to settle
-    }
-    podcast_playing_pos_ = audio_.positionSec();
-    if (tr.duration_sec > 0) podcast_playing_dur_ = (double)tr.duration_sec;
-}
-
-// Persist the playing episode's resume position (mirrors flushBookProgress). Near
-// the start -> not-started (0). Within 15s of the end -> finished (played, 0).
-void UIManager::flushPodcastProgress() {
-    if (podcast_playing_id_.empty()) return;
-    double pos = podcast_playing_pos_, dur = podcast_playing_dur_;
-    if (pos < 5.0) {
-        config_.setPodcastEpisodePos(podcast_playing_id_, 0.0);
-    } else if (dur > 0.0 && pos > dur - 15.0) {
-        config_.setPodcastEpisodePos(podcast_playing_id_, 0.0);
-        config_.setPodcastEpisodePlayed(podcast_playing_id_, true);
-    } else {
-        config_.setPodcastEpisodePos(podcast_playing_id_, pos);
-    }
-    config_.save();
-}
-
-// Track-end hook (called from main's auto-advance callback BEFORE any playlist
-// advance): if the finished track is the podcast episode, mark it played and STOP -
-// no auto-advance into the music queue. Returns true if it consumed the event.
-bool UIManager::onEpisodeTrackEnd() {
-    const auto& tr = audio_.currentTrack();
-    if (podcast_playing_path_.empty() || tr.path != podcast_playing_path_) return false;
-    if (!podcast_playing_id_.empty()) {
-        config_.setPodcastEpisodePos(podcast_playing_id_, 0.0);
-        config_.setPodcastEpisodePlayed(podcast_playing_id_, true);
-        config_.save();
-    }
-    podcast_playing_id_.clear();
-    podcast_playing_path_.clear(); if (engine_) engine_->services().markEpisode("");
-    podcast_playing_pos_ = 0.0;
-    podcast_playing_dur_ = 0.0;
-    podcast_resume_pending_ = false;
-    audio_.stop();
-    requestRedraw();
-    return true;
-}
+// (updatePodcastProgress, flushPodcastProgress and onEpisodeTrackEnd moved to the
+// engine's services with their state: PlaybackServices::followEpisode,
+// flushEpisode and episodeTrackEnded. What is left here is the episode's art
+// and chapters, dropped when the engine says the episode is no longer playing.)
 
 // Podcast play-conflict popup (slice 4): a different episode is downloading and the
 // user pressed play. Offers wait-and-queue vs interrupt. Mirrors drawConvertScope's box.

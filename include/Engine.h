@@ -79,15 +79,11 @@ public:
     };
 
     // ── Hooks of the presentation layer (both optional) ─────────────────────
+    // (What a podcast episode is, the engine knows itself now: PlaybackServices.
+    // The two hooks that asked the UI are gone.)
     // Called from the advance policy, under the lock, on whichever thread
     // ticks. They must not draw.
-    std::function<bool()> on_episode_track_end;  // true: handled, do not advance (a podcast episode ended)
     std::function<void()> on_track_replayed;     // repeat-one is about to play the same track again
-    // True while the next track must NOT be armed although a file is playing: a
-    // podcast episode plays standalone and must never run on into the music
-    // playlist. The engine does not know what a podcast is; the UI does.
-    std::function<bool()> arming_blocked;
-
     // Asked before a CD track is started: is the disc in `drive` there (open it
     // if it has to be)? The CD and its picker are the UI's; without this hook
     // the engine refuses CD rows.

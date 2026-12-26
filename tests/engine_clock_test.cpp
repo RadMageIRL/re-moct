@@ -478,6 +478,9 @@ int main() {
             void   recordPlay(const std::string&) override {}
             double bookPosition(const std::string&) const override { return 0.0; }
             void   setBookPosition(const std::string&, double) override {}
+            double episodePosition(const std::string&) const override { return 0.0; }
+            void   setEpisodePosition(const std::string&, double) override {}
+            void   setEpisodePlayed(const std::string&, bool) override {}
             void   save() override {}
         } store;
         using What = scrobble::Decision::What;
@@ -514,7 +517,6 @@ int main() {
                     engine.on_status         = [](const engineproto::Status&) {};
                     engine.on_reply          = [](const engineproto::Reply&) {};
                     engine.on_track_replayed = [] {};
-                    engine.arming_blocked    = [] { return false; };
                     engine.cd_reopen         = [](const std::string&) { return false; };
                     (void)engine.status();                           // and everything it reads
                     (void)engine.services().nowPlaying();
@@ -524,7 +526,7 @@ int main() {
                 {
                     Engine::Guard g(engine);                         // detach: all of it taken away again
                     engine.on_status = nullptr; engine.on_reply = nullptr; engine.on_track_replayed = nullptr;
-                    engine.arming_blocked = nullptr; engine.cd_reopen = nullptr;
+                    engine.cd_reopen = nullptr;
                 }
                 Sleep(2);
                 cycles.fetch_add(1);
@@ -600,6 +602,9 @@ int main() {
             void   recordPlay(const std::string& p) override { plays.push_back(p); }
             double bookPosition(const std::string& p) const override { auto it = book.find(p); return it == book.end() ? 0.0 : it->second; }
             void   setBookPosition(const std::string& p, double sec) override { book[p] = sec; sets.push_back(sec); }
+            double episodePosition(const std::string&) const override { return 0.0; }
+            void   setEpisodePosition(const std::string&, double) override {}
+            void   setEpisodePlayed(const std::string&, bool) override {}
             void   save() override { ++saves; }
             std::vector<std::string> plays; std::map<std::string, double> book; std::vector<double> sets; int saves = 0;
         } ledger;
@@ -695,6 +700,130 @@ int main() {
                     (unsigned long long)(engine.ticks() - engine.clockTicks()));
         CHECK(engine.ticks() == engine.clockTicks());
         std::remove(BOOK.c_str());
+    }
+
+    // ── 8. A podcast episode, with no UI ─────────────────────────────────────
+    // What an episode is was the UI's knowledge: the engine asked it through two
+    // hooks (is one playing, did one just end). The engine knows it itself now.
+    // An episode is a file started by itself and marked; it does not scrobble,
+    // nothing is armed behind it, playback stops at its end, and where it was
+    // left is remembered under its id.
+    {
+        const std::string EP = "eng_episode.wav", EPL = "eng_episode_long.wav";
+        CHECK(writeWav(EP, 4.0, 300.0) && writeWav(EPL, 40.0, 310.0));
+        struct Pod : services::Store {
+            bool servicesWanted() const override { return true; }                 // an account is set up: an episode must still not be sent
+            services::Accounts accounts() const override { return {}; }
+            void   recordPlay(const std::string&) override {}
+            double bookPosition(const std::string&) const override { return 0.0; }
+            void   setBookPosition(const std::string&, double) override {}
+            double episodePosition(const std::string& id) const override { auto it = pos.find(id); return it == pos.end() ? 0.0 : it->second; }
+            void   setEpisodePosition(const std::string& id, double sec) override { pos[id] = sec; writes.push_back(id + "=" + std::to_string((int)sec)); }
+            void   setEpisodePlayed(const std::string& id, bool p) override { if (p) played.push_back(id); }
+            void   save() override { ++saves; }
+            std::map<std::string, double> pos; std::vector<std::string> writes, played; int saves = 0;
+        } pod;
+        using engineproto::Cmd;
+        AudioManager am;
+        am.setVolume(0.0f);
+        am.toggleMute();
+        am.crossfade_secs = 0.0f;
+        PlaylistManager pl;
+        pl.addCueAlbum(SHEET);                                                     // three rows of music: One, Two, Three
+        Engine engine(am, pl);
+        engine.installAdvancePolicy();
+        std::mutex mx;
+        std::vector<scrobble::Decision> sent;
+        engine.services().attachStore(&pod);
+        engine.services().send = [&](const scrobble::Decision& d) { std::lock_guard<std::mutex> lk(mx); sent.push_back(d); };
+        engine.startClock();
+        auto until = [&](auto pred, int ms) { const DWORD t0 = GetTickCount(); while ((long)(GetTickCount() - t0) < ms) { if (pred()) return true; Sleep(10); } return pred(); };
+        auto cmd   = [&](engineproto::Command c) { Engine::Guard g(engine); return engine.execute(c); };
+        auto pos   = [&] { Engine::Guard g(engine); return am.positionSec(); };
+        auto episode = [&](const std::string& path, const std::string& id) {       // what the UI does when an episode is started
+            Engine::Guard g(engine);
+            const bool ok = engine.execute({ Cmd::PlayPath, path }).started;
+            engine.services().markEpisode(path, id);
+            return ok;
+        };
+        auto notices = [&] { Engine::Guard g(engine); std::vector<std::string> v; for (const auto& n : engine.services().takeNotices()) if (n.kind == services::Notice::Kind::EpisodeLeft) v.push_back(n.text); return v; };
+        auto sentTitles = [&] { std::lock_guard<std::mutex> lk(mx); std::string all; for (const auto& d : sent) all += d.title + ";"; return all; };
+
+        // Music plays; an episode is started over it and plays to its end.
+        CHECK(cmd({ Cmd::PlayRow, "", 0.0, 0 }).started);
+        CHECK(until([&] { return sentTitles() == "One;"; }, 2000));                // music is announced
+        CHECK(episode(EP, "ep-short"));
+        {
+            Engine::Guard g(engine);
+            CHECK(engine.services().playingEpisode() && engine.services().episodeId() == "ep-short" && engine.services().episodePath() == EP);
+            const nowplaying::Record r = engine.services().nowPlaying();
+            CHECK(r.kind == nowplaying::Kind::Episode && r.named && r.keep == nowplaying::Keep::Episode);
+            CHECK(pl.current() == 0);                                              // the episode has no row and moved none
+        }
+        const std::uint64_t advances_before = engine.advances();
+        CHECK(until([&] { Engine::Guard g(engine); return am.state() == PlaybackState::Stopped; }, 8000));   // it ends: playback stops
+        Sleep(400);
+        {
+            Engine::Guard g(engine);
+            CHECK(am.state() == PlaybackState::Stopped);                           // and stays stopped: nothing ran on into the music
+            CHECK(pl.current() == 0);
+            CHECK(!engine.services().playingEpisode() && engine.services().episodeId().empty());
+            CHECK(pod.played == std::vector<std::string>{ "ep-short" });           // heard
+            CHECK(pod.pos["ep-short"] == 0.0 && pod.saves == 1);
+        }
+        CHECK(notices() == std::vector<std::string>{ "ended" });
+        CHECK(sentTitles() == "One;");                                             // the episode was never announced or counted
+        std::printf("   episode end: advances %llu -> %llu\n", (unsigned long long)advances_before, (unsigned long long)engine.advances());
+
+        // A longer one that was left at 8 seconds: sought there once.
+        { Engine::Guard g(engine); pod.pos["ep-long"] = 8.0; }
+        CHECK(episode(EPL, "ep-long"));
+        CHECK(until([&] { return pos() > 7.5; }, 3000));
+        CHECK(pos() < 12.0);
+        cmd({ Cmd::SeekTo, "", 2.0 }); Sleep(300);
+        CHECK(pos() < 4.0);                                                        // once means once
+        // Music takes over in the middle: the place is written, the episode is not "heard".
+        cmd({ Cmd::SeekTo, "", 12.0 }); Sleep(300);
+        CHECK(cmd({ Cmd::PlayRow, "", 0.0, 1 }).started);
+        CHECK(until([&] { Engine::Guard g(engine); return pod.saves == 2; }, 2000));
+        {
+            Engine::Guard g(engine);
+            CHECK(pod.pos["ep-long"] > 11.5 && pod.pos["ep-long"] < 15.0);
+            CHECK(pod.played.size() == 1);
+            CHECK(engine.services().episodeId().empty() && !engine.services().playingEpisode());
+        }
+        CHECK(notices() == std::vector<std::string>{ "" });
+        // Started again and a place chosen by hand at once: no seek to the remembered one.
+        CHECK(episode(EPL, "ep-long"));
+        { Engine::Guard g(engine); engine.services().episodeChosen(); }
+        Sleep(700);
+        CHECK(pos() < 3.0);
+        // Stopped near its end: heard, and it starts over the next time.
+        cmd({ Cmd::SeekTo, "", 30.0 }); Sleep(300);
+        cmd({ Cmd::Stop });
+        CHECK(until([&] { Engine::Guard g(engine); return pod.saves == 3; }, 2000));
+        { Engine::Guard g(engine); CHECK(pod.pos["ep-long"] == 0.0 && pod.played.size() == 2 && pod.played.back() == "ep-long"); }
+        // Stopped near its start: not begun, not heard.
+        CHECK(episode(EPL, "ep-third")); Sleep(400);
+        cmd({ Cmd::Stop });
+        CHECK(until([&] { Engine::Guard g(engine); return pod.saves == 4; }, 2000));
+        { Engine::Guard g(engine); CHECK(pod.pos["ep-third"] == 0.0 && pod.played.size() == 2); }
+        // At the end of the program: where the episode is now.
+        CHECK(episode(EPL, "ep-fourth"));
+        cmd({ Cmd::SeekTo, "", 9.0 }); Sleep(300);
+        { Engine::Guard g(engine); engine.services().flushEpisode(); CHECK(pod.saves == 5 && pod.pos["ep-fourth"] > 8.5 && pod.pos["ep-fourth"] < 12.0); }
+        // The mark is the file's: the same file played as a row of music is no episode.
+        cmd({ Cmd::Stop }); Sleep(200);
+        (void)notices();
+        { Engine::Guard g(engine); pl.addTrack(EPL); }
+        CHECK(cmd({ Cmd::PlayRow, "", 0.0, 3 }).started); Sleep(200);
+        { Engine::Guard g(engine); CHECK(!engine.services().playingEpisode() && engine.services().nowPlaying().kind == nowplaying::Kind::File); }
+        cmd({ Cmd::Stop });
+        engine.stopClock();
+        std::printf("E8 episode: heard=%zu position_writes=%zu saves=%d sent=%s ui_ticks=%llu\n", pod.played.size(), pod.writes.size(), pod.saves, sentTitles().c_str(),
+                    (unsigned long long)(engine.ticks() - engine.clockTicks()));
+        CHECK(engine.ticks() == engine.clockTicks());
+        for (const std::string& f : { EP, EPL }) std::remove(f.c_str());
     }
 
     for (const std::string& f : { IMG, SHEET, A, B, C }) std::remove(f.c_str());

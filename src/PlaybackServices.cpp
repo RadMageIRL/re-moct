@@ -160,11 +160,90 @@ void PlaybackServices::followBook() {
     }
 }
 
+// A podcast episode. UIManager::playEpisodeFile set these five; the art and the
+// chapters of the episode stay with the client.
+void PlaybackServices::markEpisode(const std::string& path, const std::string& id) {
+    episode_id_   = id;
+    episode_path_ = path;
+    episode_pos_  = 0.0;
+    episode_dur_  = 0.0;                     // refined from the track's duration each look
+    episode_resume_pending_ = true;          // silent one-shot seek to the saved position
+}
+
+void PlaybackServices::forgetEpisode() {
+    episode_id_.clear();
+    episode_path_.clear();
+    episode_pos_ = 0.0;
+    episode_dur_ = 0.0;
+    episode_resume_pending_ = false;
+}
+
+// Persist the playing episode's resume position (mirrors flushBook). Near the
+// start -> not-started (0). Within 15s of the end -> finished (played, 0).
+// UIManager::flushPodcastProgress, moved.
+void PlaybackServices::flushEpisode() {
+    if (!store_ || episode_id_.empty()) return;
+    const double pos = episode_pos_, dur = episode_dur_;
+    if (pos < 5.0) {
+        store_->setEpisodePosition(episode_id_, 0.0);
+    } else if (dur > 0.0 && pos > dur - 15.0) {
+        store_->setEpisodePosition(episode_id_, 0.0);
+        store_->setEpisodePlayed(episode_id_, true);
+    } else {
+        store_->setEpisodePosition(episode_id_, pos);
+    }
+    store_->save();
+}
+
+// UIManager::updatePodcastProgress, moved with its state.
+void PlaybackServices::followEpisode() {
+    const bool playing = (audio_.state() != PlaybackState::Stopped);
+    const auto& tr = audio_.currentTrack();
+    const bool is_ep = playing && playingEpisode();   // identity via the one predicate; `playing` gates the transition/flush
+
+    if (!is_ep) {
+        if (!episode_id_.empty()) {          // transition: stopped or switched away
+            flushEpisode();
+            forgetEpisode();
+            notice({ services::Notice::Kind::EpisodeLeft, "", "", "" });
+        }
+        return;
+    }
+    if (episode_resume_pending_) {
+        const double saved = store_->episodePosition(episode_id_);
+        const double pos   = audio_.positionSec();
+        if (saved <= 1.0)      episode_resume_pending_ = false;        // nothing to resume
+        else if (pos < 2.0)  { audio_.seekTo(saved); episode_resume_pending_ = false; }
+        else if (pos > 3.0)    episode_resume_pending_ = false;        // already moved on
+        // else 2..3s: wait a tick for the decoder to settle
+    }
+    episode_pos_ = audio_.positionSec();
+    if (tr.duration_sec > 0) episode_dur_ = (double)tr.duration_sec;
+}
+
+// Track-end (called from the advance policy BEFORE any playlist advance): if the
+// finished track is the podcast episode, mark it played and STOP - no
+// auto-advance into the music queue. UIManager::onEpisodeTrackEnd, moved.
+bool PlaybackServices::episodeTrackEnded() {
+    const auto& tr = audio_.currentTrack();
+    if (episode_path_.empty() || tr.path != episode_path_) return false;
+    if (store_ && !episode_id_.empty()) {
+        store_->setEpisodePosition(episode_id_, 0.0);
+        store_->setEpisodePlayed(episode_id_, true);
+        store_->save();
+    }
+    forgetEpisode();
+    audio_.stop();
+    notice({ services::Notice::Kind::EpisodeLeft, "ended", "", "" });
+    return true;
+}
+
 void PlaybackServices::tick(long now) {
     if (!store_) return;
     // The accounting runs whether or not an account is set up.
     countRow();
     followBook();
+    followEpisode();
     if (!store_->servicesWanted()) return;
     ++steps_;
     const nowplaying::Record rec = nowPlaying();

@@ -82,7 +82,6 @@ public:
     // Podcast episode finished (slice 3): if the ended track is the playing episode,
     // mark it played and stop, returning true so the auto-advance callback in main
     // does NOT advance into the music queue. Public: called from that callback.
-    bool onEpisodeTrackEnd();
     // A new pass of the SAME track began (the repeat-one loop). Public: called
     // from that same auto-advance callback. Scrobbling identifies a track by its
     // metadata, which is byte-identical across a loop, so without being told a
@@ -1263,11 +1262,10 @@ private:
     bool        lib_root_removing_ = false;   // true = it is already a root, so this removes
 
     // The podcast episode currently playing (resume latch + played-on-finish).
-    std::string  podcast_playing_id_;          // episode id of the playing local file
-    std::string  podcast_playing_path_;        // its local cache path
-    double       podcast_playing_pos_    = 0.0;// latched position (persisted on transition)
-    double       podcast_playing_dur_    = 0.0;// duration (for the finished threshold)
-    bool         podcast_resume_pending_ = false;  // one-shot silent seek to the saved pos
+    // (Which episode plays, its place and its one-time seek are the engine's:
+    // PlaybackServices. These two read them.)
+    const std::string& playingEpisodeId() const;
+    const std::string& playingEpisodePath() const;
 
     void startEpisodePlay(int episode_index);  // download-if-needed, then play
     void playEpisodeFile(const std::string& local_path, const std::string& id,
@@ -1363,8 +1361,6 @@ private:
                            bool& is_feed, std::string& disk) const;
     std::string feedArtDiskPath(const std::string& feed_url, const std::string& art_url) const;
     void pollPodcastDownload();                // UI thread, per-frame: finish -> play + linger
-    void updatePodcastProgress();              // per-tick resume latch (mirrors updateBookProgress)
-    void flushPodcastProgress();               // persist resume pos on transition / quit
     std::string episodeCachePath(const std::string& feed_url, const PodcastEpisode& ep);
     void migrateEpisodeCacheNames();           // feed entry: legacy Unicode cache names -> ASCII
 

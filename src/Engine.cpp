@@ -58,10 +58,10 @@ void Engine::tick() {
     audio_.pollEvents();
     // Arm only while a LOCAL FILE is actively sounding. CD and stream modes never
     // preload (their transitions are hard cuts by design), stopped has nothing to
-    // follow, and a podcast episode is standalone (arming_blocked; see Engine.h).
+    // follow, and a podcast episode is standalone (it must never run on into the music).
     // These guards were UIManager::reconcileNextArm's, moved with the call.
     if (audio_.state() != PlaybackState::Stopped && !audio_.streamMode() && !audio_.cdMode()
-        && !(arming_blocked && arming_blocked()))
+        && !services_.playingEpisode())
         ::reconcileNextArm(audio_, playlist_, armed_next_, failed_next_);
     ticks_.fetch_add(1, std::memory_order_relaxed);
     // The services look at what is playing 20 times a second: often enough for
@@ -183,7 +183,7 @@ void Engine::onTrackEnd() {
                                     : "track end handled from the UI loop");
     // Podcast episode finished: mark it played and STOP - no auto-advance
     // into the music queue. The hook is set once the UI exists.
-    if (on_episode_track_end && on_episode_track_end()) return;
+    if (services_.episodeTrackEnded()) return;
 
     // ── Gapless-splice advance: account, never restart ────────────
     // When crossfade is inactive at a boundary (crossfade_secs 0, or a

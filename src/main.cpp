@@ -329,7 +329,7 @@ int main(int argc, char* argv[]) {
             Engine& e;
             ~ClockScope() {
                 e.stopClock();
-                e.on_episode_track_end = nullptr; e.on_track_replayed = nullptr; e.arming_blocked = nullptr; e.cd_reopen = nullptr;
+                e.on_track_replayed = nullptr; e.cd_reopen = nullptr;
             }
         } clock_scope { engine };
         // The engine's own clock. REMOCT_X_CLOCK=off leaves it off: the engine is

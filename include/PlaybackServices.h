@@ -9,7 +9,10 @@
 //   - the record of what is playing (NowPlaying.h), made once for everybody,
 //   - the scrobble rule (ScrobbleRule.h) and the sending to Last.fm and
 //     ListenBrainz,
-//   - the accounting: play counts, and where an audiobook was left.
+//   - the accounting: play counts, and where an audiobook or a podcast episode
+//     was left,
+//   - what a podcast episode is: it plays by itself, never runs on into the
+//     music, and is stopped at its end.
 // The engine holds exactly one of these. A client holds none, so a client that
 // comes or goes can neither run the rule a second time nor reset it.
 //
@@ -57,6 +60,10 @@ public:
     virtual void   recordPlay(const std::string& path) = 0;
     virtual double bookPosition(const std::string& path) const = 0;
     virtual void   setBookPosition(const std::string& path, double seconds) = 0;
+    // The same for a podcast episode, by its id; and "this episode was heard".
+    virtual double episodePosition(const std::string& id) const = 0;
+    virtual void   setEpisodePosition(const std::string& id, double seconds) = 0;
+    virtual void   setEpisodePlayed(const std::string& id, bool played) = 0;
     virtual void   save() = 0;
 };
 
@@ -65,6 +72,8 @@ struct Notice {
     enum class Kind {
         AssumedDiscNotScrobbled,    // the CD's medium was assumed: this track is not scrobbled
         TrackCounted,               // a play was counted for a file: title, artist, album
+        EpisodeLeft,                // the podcast episode is no longer what plays. text: "ended" when it
+                                    // played to its end (playback was stopped), "" when something else took over
     };
     Kind        kind;
     std::string text;               // free for the kind's own use (TrackCounted: the title)
@@ -86,10 +95,20 @@ public:
     // whether the medium was only assumed. Replaces what was there.
     void setDiscTitles(std::map<int, nowplaying::DiscTrack> titles, bool assumed);
     void clearDiscTitles();
-    // The file at `path` is a podcast episode (it was started as one). An empty
-    // path takes the mark away.
-    void markEpisode(const std::string& path) { episode_path_ = path; }
+    // The file at `path` is the podcast episode `id`, and it was just started
+    // (Cmd::PlayPath). From here on the engine knows what an episode is: it does
+    // not scrobble, the next track is not armed behind it, playback stops at its
+    // end, and where it was left is remembered under its id.
+    void markEpisode(const std::string& path, const std::string& id);
     bool playingEpisode() const;
+    const std::string& episodeId() const   { return episode_id_; }
+    const std::string& episodePath() const { return episode_path_; }
+    // A place in the episode was chosen by hand: no seek to a remembered one.
+    void episodeChosen() { episode_resume_pending_ = false; }
+    void flushEpisode();                // write where it is now (at exit)
+    // A track ended. True when it was the episode: it is marked as heard,
+    // playback is stopped, and nothing else may advance.
+    bool episodeTrackEnded();
 
     // ── What is playing, read now ───────────────────────────────────────────
     nowplaying::Facts  facts() const;
@@ -136,10 +155,14 @@ private:
 
     std::map<int, nowplaying::DiscTrack> disc_titles_;
     bool                                 disc_assumed_ = false;
-    std::string                          episode_path_;
+    std::string                          episode_path_, episode_id_;
+    double                               episode_pos_ = 0.0, episode_dur_ = 0.0;
+    bool                                 episode_resume_pending_ = false;
 
     void countRow();
     void followBook();
+    void followEpisode();
+    void forgetEpisode();
     void notice(services::Notice n);
 
     int         counted_row_ = 0;       // the row the last look saw (the play-count trigger)

@@ -13,6 +13,7 @@
 
 #include "core/ILocalEndpoint.h"
 
+#include <mutex>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -187,6 +188,20 @@ int main() {
     { std::unique_ptr<ILocalConn> cli = connectLocal(NAME, why); std::unique_ptr<ILocalConn> srv = lis ? lis->accept(2000) : nullptr;
       CHECK(cli && srv); if (cli && srv) CHECK(cli->send("again", 5) && readAll(*srv, 5) == "again"); }
     lis.reset();
+
+    // A crowd: many clients at the same moment. Every one gets in; none is told
+    // that nobody listens.
+    {
+        ListenResult r4; std::string w4; auto crowd = listenLocal(NAME + "-crowd", r4, w4); CHECK(crowd && r4 == ListenResult::Ok);
+        std::atomic<bool> over { false }; std::atomic<int> in { 0 }, out { 0 }, served { 0 };
+        std::thread host([&] { while (!over.load()) if (auto c = crowd->accept(50)) ++served; });
+        std::vector<std::thread> v; std::mutex wm; std::string first_why;
+        for (int k = 0; k < 16; ++k) v.emplace_back([&] { for (int i = 0; i < 100; ++i) { std::string w; if (connectLocal(NAME + "-crowd", w)) ++in; else { ++out; std::lock_guard<std::mutex> l(wm); if (first_why.empty()) first_why = w.empty() ? "nobody listens" : w; } } });
+        for (auto& t : v) t.join();
+        over.store(true); host.join(); crowd->close();
+        std::printf("a crowd of 16: %d of 1600 got in%s%s\n", in.load(), out.load() ? ", the first other was told: " : "", first_why.c_str());
+        CHECK(in.load() == 1600 && out.load() == 0);
+    }
 
 #ifndef _WIN32
     // Linux only. A socket left behind by an engine that died: no lock is held,

@@ -235,16 +235,21 @@ private:
     std::atomic<bool> closed_ { false };
 };
 
+constexpr ULONGLONG kBusyMs = 5000;
 HANDLE openClientEnd(const std::wstring& path, DWORD& err) {
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    // There is one free instance at a time, and whoever is first has it. With
+    // many clients at once a client can come second again and again: it is the
+    // time that ends the attempts, not their number.
+    const ULONGLONG until = GetTickCount64() + kBusyMs;
+    for (;;) {
         const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
                                      FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
         if (h != INVALID_HANDLE_VALUE) { err = 0; return h; }
         err = GetLastError();
-        if (err != ERROR_PIPE_BUSY) return INVALID_HANDLE_VALUE;
-        WaitNamedPipeW(path.c_str(), 2000);                     // every instance is taken: wait for the next one
+        const ULONGLONG now = GetTickCount64();
+        if (err != ERROR_PIPE_BUSY || now >= until) return INVALID_HANDLE_VALUE;
+        WaitNamedPipeW(path.c_str(), static_cast<DWORD>(until - now));      // every instance is taken: wait for the next one
     }
-    return INVALID_HANDLE_VALUE;
 }
 
 } // namespace
@@ -302,6 +307,7 @@ std::unique_ptr<ILocalConn> connectLocal(const std::string& name, std::string& w
     const HANDLE h = openClientEnd(pipePath(name, sid_text), err);
     if (h == INVALID_HANDLE_VALUE) {
         if (err == ERROR_ACCESS_DENIED) why = "what listens there is not this user's";
+        if (err == ERROR_PIPE_BUSY)     why = "the engine is there, but it takes no new client";
         return nullptr;                                         // otherwise: nobody listens
     }
     if (!ownedBy(h, sid)) { CloseHandle(h); why = "what listens there is not this user's"; return nullptr; }

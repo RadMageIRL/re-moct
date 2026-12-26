@@ -17,9 +17,11 @@ permissions:
 env:
   SILENT: -DMA_ENABLE_ONLY_SPECIFIC_BACKENDS -DMA_ENABLE_NULL
   ENGINE_TESTS: >-
-    engine_clock_test engine_protocol_test engine_server_test engine_wire_test engine_cd_test
+    engine_protocol_test engine_wire_test engine_cd_test
     integrations_test local_endpoint_test player_wire_test remote_player_test
     remote_silence_test scrobble_rule_test settings_merge_test
+  # Built on Windows only, like the player's own tests that need the whole audio manager.
+  WINDOWS_TESTS: engine_clock_test engine_server_test
 
 jobs:
   linux:
@@ -111,6 +113,6 @@ jobs:
         run: |
           cmake -S . -B build-silent -G Ninja -DCMAKE_BUILD_TYPE=Release -DREMOCT_PDCURSES=ON \
                 -DCMAKE_C_FLAGS="$SILENT" -DCMAKE_CXX_FLAGS="$SILENT"
-          cmake --build build-silent --target $ENGINE_TESTS
+          cmake --build build-silent --target $ENGINE_TESTS $WINDOWS_TESTS
           cd build-silent
-          ctest --no-tests=error --output-on-failure --timeout 600 -R "^($(echo $ENGINE_TESTS | tr ' ' '|'))\$"
+          ctest --no-tests=error --output-on-failure --timeout 600 -R "^($(echo $ENGINE_TESTS $WINDOWS_TESTS | tr ' ' '|'))\$"

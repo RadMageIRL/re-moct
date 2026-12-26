@@ -1,3 +1,4 @@
+#include "AppIdentity.h"   // the names of this (experimental) build
 #include "LibraryScanner.h"
 #include "CueResolve.h"   // cue sheets that divide an album file into tracks
 
@@ -119,10 +120,10 @@ std::string configDir() {
 #ifdef _WIN32
     char buf[MAX_PATH] = {};
     DWORD len = GetEnvironmentVariableA("APPDATA", buf, MAX_PATH);
-    return (len > 0 && len < MAX_PATH) ? std::string(buf) + "\\RE-MOCT" : std::string(".");
+    return (len > 0 && len < MAX_PATH) ? std::string(buf) + "\\" REMOCT_APP_DIR : std::string(".");
 #else
     const char* home = std::getenv("HOME");
-    return home ? std::string(home) + "/.config/RE-MOCT" : std::string(".");
+    return home ? std::string(home) + "/.config/" REMOCT_APP_DIR : std::string(".");
 #endif
 }
 

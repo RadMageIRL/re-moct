@@ -1,3 +1,4 @@
+#include "AppIdentity.h"   // the names of this (experimental) build
 #include "CDRipper.h"
 #include "RipSelection.h"  // CD-S1: the disc/selection split
 #include "HtoaSpan.h"      // hidden track one audio: is there any, and where
@@ -169,7 +170,7 @@ std::string CDRipper::musicRoot() {
 // plan §5): <music>/re-moct/recordings — lowercase/plural to match re-moct's
 // own casing. R2's panel (and the R1 harness) call this for the default dir.
 std::string CDRipper::recordingsDir() {
-    return musicRoot() + kSep + "re-moct" + kSep + "recordings";
+    return musicRoot() + kSep + REMOCT_MUSIC_DIR + kSep + "recordings";
 }
 
 std::string CDRipper::buildOutputDir(const MBRelease& rel, int disc_number) {
@@ -184,7 +185,7 @@ std::string CDRipper::buildOutputDir(const MBRelease& rel, int disc_number) {
         char buf[32]; std::strftime(buf,sizeof(buf),"CD_Rip_%Y-%m-%d",tm);
         folder = buf;
     }
-    std::string dir = music + kSep + "re-moct" + kSep + folder;
+    std::string dir = music + kSep + REMOCT_MUSIC_DIR + kSep + folder;
 
     // The "Disc N" nesting, MOVED HERE from the worker. It used to be appended
     // ~300 lines into worker(), which is precisely why nothing before the rip

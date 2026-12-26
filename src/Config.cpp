@@ -1,3 +1,4 @@
+#include "AppIdentity.h"   // the names of this (experimental) build
 #include "Config.h"
 #include "StringUtils.h"
 #include "AwesomeThemes.h"   // kNumAwesomeThemes for clamping awesome_theme on load
@@ -31,10 +32,10 @@ std::string DigiConfig::configPath() {
 #ifdef _WIN32
     char buf[MAX_PATH] = {};
     DWORD len = GetEnvironmentVariableA("APPDATA", buf, MAX_PATH);
-    base = (len > 0 && len < MAX_PATH) ? std::string(buf) + "\\RE-MOCT" : ".";
+    base = (len > 0 && len < MAX_PATH) ? std::string(buf) + "\\" REMOCT_APP_DIR : ".";
 #else
     const char* home = getenv("HOME");
-    base = home ? std::string(home) + "/.config/RE-MOCT" : ".";
+    base = home ? std::string(home) + "/.config/" REMOCT_APP_DIR : ".";
 #endif
     try { fs::create_directories(base); } catch (...) {}
     return base + "/remoct.conf";
@@ -47,10 +48,10 @@ std::string DigiConfig::themePath() {
 #ifdef _WIN32
     char buf[MAX_PATH] = {};
     DWORD len = GetEnvironmentVariableA("APPDATA", buf, MAX_PATH);
-    base = (len > 0 && len < MAX_PATH) ? std::string(buf) + "\\RE-MOCT" : ".";
+    base = (len > 0 && len < MAX_PATH) ? std::string(buf) + "\\" REMOCT_APP_DIR : ".";
 #else
     const char* home = getenv("HOME");
-    base = home ? std::string(home) + "/.config/RE-MOCT" : ".";
+    base = home ? std::string(home) + "/.config/" REMOCT_APP_DIR : ".";
 #endif
     try { fs::create_directories(base); } catch (...) {}
     return base + "/theme.conf";

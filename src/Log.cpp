@@ -1,3 +1,4 @@
+#include "AppIdentity.h"   // the names of this (experimental) build
 #include "Log.h"
 
 // Portable since Phase 3 slice 1: the Win32 file-enumeration/time calls became
@@ -27,7 +28,7 @@ namespace fs = std::filesystem;
 // (The old per-subsystem helpers wrote "remoct_stream.log"; the consolidated
 // operational log is dated. Any stale remoct_stream.log from a prior build is
 // left untouched - it is not a dated file - and can be deleted by hand.)
-static const char* kPrefix = "remoct-";
+static const char* kPrefix = REMOCT_LOG_PREFIX;
 static const char* kSuffix = ".log";
 
 static std::atomic<bool> g_enabled{true};   // operational log: on by default

@@ -186,6 +186,9 @@ if(UNIX)
 endif()
 
 add_executable(remoct ${REMOCT_SOURCES})
+# The experimental build has a name of its own: in the task list, and as the value
+# under which PDCurses keeps its window settings in the registry.
+set_target_properties(remoct PROPERTIES OUTPUT_NAME remoct-x)
 
 target_include_directories(remoct PRIVATE
     ${CMAKE_SOURCE_DIR}/include

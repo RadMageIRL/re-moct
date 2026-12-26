@@ -12,6 +12,7 @@
 // keeping platform headers out of remoct's own headers is the slice-8 detox
 // property (audit: grep include/*.h for PortUtil).
 #pragma once
+#include "AppIdentity.h"   // the names of this (experimental) build
 #include <string>
 #include <cstdio>
 #include <cstdint>
@@ -131,7 +132,7 @@ inline std::string logDir() {
     else if (const char* h = std::getenv("HOME"); h && *h)
         base = std::string(h) + "/.local/state";
     else return tempDir();                    // last resort: scratch
-    std::string dir = base + "/re-moct";
+    std::string dir = base + "/" REMOCT_STATE_DIR;
     ::mkdir(base.c_str(), 0755);              // best-effort parents
     ::mkdir(dir.c_str(), 0755);
     return dir + "/";

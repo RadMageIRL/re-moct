@@ -5,6 +5,7 @@
 #ifdef _WIN32
 #  include <windows.h>
 #endif
+#include "AppIdentity.h"   // the names of this (experimental) build
 #include "CursesSeam.h"
 
 #include "UIManager.h"
@@ -340,7 +341,7 @@ UIManager::UIManager(PlaylistManager& playlist, AudioManager& audio,
     // PDCursesMod wingui (Option C): the GDI port opens its own window - give it
     // the RE-MOCT caption. Colour / transparent-bg parity (PDC_ORIGINAL_COLORS
     // vs use_default_colors) is tuned on the Task-4 visual re-probe, not here.
-    PDC_set_title("RE-MOCT");
+    PDC_set_title(REMOCT_WINDOW_TITLE);
     applyOsTitleBarTheme();   // dark/light window chrome to match the OS
     // Hide wingui's "Font" menu bar (a light Win32 menu that ignores the dark
     // title bar; the font is config-driven now) via wingui's OWN toggle rather
@@ -12483,7 +12484,7 @@ std::string UIManager::episodeCacheFile(const std::string& feed_url, const Podca
     // for the episode-list glyph, and CDRipper::musicRoot() is a COM SHGetKnownFolderPath
     // call - a per-frame COM churn while scrolling a large feed. Thread-safe static init.
     static const std::string kMusicRoot = CDRipper::musicRoot();
-    fs::path dir = fs::path(kMusicRoot) / "re-moct" / "podcasts" / feed_slug;
+    fs::path dir = fs::path(kMusicRoot) / REMOCT_MUSIC_DIR / "podcasts" / feed_slug;
     return (dir / (base + ext)).string();
 }
 
@@ -12518,7 +12519,7 @@ void UIManager::migrateEpisodeCacheNames() {
     const std::string feed_title = config_.podcastFeedTitle(podcast_feed_url_);
     const std::string raw_slug   = sanitizePathComponent(feed_title.empty() ? podcast_feed_url_ : feed_title);
     const std::string ascii_slug = pathSafeAscii(raw_slug);
-    const fs::path    pods       = utf8Path(CDRipper::musicRoot()) / "re-moct" / "podcasts";
+    const fs::path    pods       = utf8Path(CDRipper::musicRoot()) / REMOCT_MUSIC_DIR / "podcasts";
     const fs::path    dir        = pods / utf8Path(ascii_slug);
     if (ascii_slug != raw_slug) {              // whole feed dir under a legacy name?
         fs::path legacy_dir = pods / utf8Path(raw_slug);
@@ -12571,7 +12572,7 @@ std::string UIManager::feedArtDiskPath(const std::string& feed_url, const std::s
             ext = e;
         }
     }
-    fs::path dir = fs::path(CDRipper::musicRoot()) / "re-moct" / "podcasts" / feed_slug;
+    fs::path dir = fs::path(CDRipper::musicRoot()) / REMOCT_MUSIC_DIR / "podcasts" / feed_slug;
     return (dir / ("cover" + ext)).string();
 }
 

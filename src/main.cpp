@@ -1,5 +1,6 @@
 // RE-MOCT – entry point
 
+#include "AppIdentity.h"   // the names of this (experimental) build
 #include <iostream>
 #include <stdexcept>
 #include <csignal>
@@ -67,7 +68,7 @@ static const char* const kUsage =
 // ONCE. NOTE: the .lnk BASENAME ("RE-MOCT") is also load-bearing - the media card shows
 // the display name of the shortcut whose AUMID matches, so a future rename of the file
 // would silently change the card name. Keep the constant and the basename in sync.
-static const wchar_t* const kRemoctAumid = L"RE-MOCT";
+static const wchar_t* const kRemoctAumid = REMOCT_AUMID_W;
 
 // PKEY_AppUserModel_ID = {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, PID 5. Defined here so
 // we don't depend on propkey.h's INITGUID plumbing under MinGW.
@@ -90,7 +91,7 @@ static void ensureStartMenuShortcut() noexcept {
 
     wchar_t lnk[MAX_PATH];
     if (_snwprintf(lnk, MAX_PATH,
-                   L"%ls\\Microsoft\\Windows\\Start Menu\\Programs\\RE-MOCT.lnk", appdata) < 0)
+                   L"%ls\\Microsoft\\Windows\\Start Menu\\Programs\\" REMOCT_SHORTCUT_W, appdata) < 0)
         return;
 
     HRESULT hrco = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -127,7 +128,7 @@ static void ensureStartMenuShortcut() noexcept {
             link->SetPath(exe);
             wchar_t dir[MAX_PATH]; wcscpy(dir, exe);
             if (wchar_t* slash = wcsrchr(dir, L'\\')) { *slash = 0; link->SetWorkingDirectory(dir); }
-            link->SetDescription(L"RE-MOCT - Music On Console Terminal");
+            link->SetDescription(REMOCT_SHORTCUT_DESC_W);
 
             IPropertyStore* ps = nullptr;
             if (SUCCEEDED(link->QueryInterface(IID_IPropertyStore, (void**)&ps))) {

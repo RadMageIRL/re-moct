@@ -9,6 +9,7 @@
 // thread and merely fire() the registered handler (enqueue); the same drain
 // applies them. Outbound updates are UI-thread too, so the bus has ONE user and
 // no concurrency. If the session bus is unavailable the impl is inert (no crash).
+#include "AppIdentity.h"   // the names of this (experimental) build
 #include "core/IMediaControl.h"
 #include "NoopMediaControl.h"
 
@@ -48,8 +49,8 @@ public:
     // The remoct cache dir (created), or "" if neither XDG_CACHE_HOME nor HOME.
     static std::string cacheDir() {
         std::string dir;
-        if (const char* x = getenv("XDG_CACHE_HOME"); x && *x) dir = std::string(x) + "/remoct";
-        else if (const char* h = getenv("HOME"); h && *h) dir = std::string(h) + "/.cache/remoct";
+        if (const char* x = getenv("XDG_CACHE_HOME"); x && *x) dir = std::string(x) + "/" REMOCT_CACHE_DIR;
+        else if (const char* h = getenv("HOME"); h && *h) dir = std::string(h) + "/.cache/" REMOCT_CACHE_DIR;
         else return {};
         if (auto slash = dir.rfind('/'); slash != std::string::npos)
             mkdir(dir.substr(0, slash).c_str(), 0700);   // parent, ignore EEXIST
@@ -179,7 +180,7 @@ public:
     }
     static int p_identity(sd_bus*, const char*, const char*, const char*,
                           sd_bus_message* reply, void*, sd_bus_error*) {
-        return sd_bus_message_append(reply, "s", "RE-MOCT");
+        return sd_bus_message_append(reply, "s", REMOCT_MPRIS_IDENTITY);
     }
     static int p_rate(sd_bus*, const char*, const char*, const char*,
                       sd_bus_message* reply, void*, sd_bus_error*) {
@@ -288,7 +289,7 @@ private:
                 "org.mpris.MediaPlayer2", root_vtable, this) < 0 ||
             sd_bus_add_object_vtable(bus_, &s_player_, kPath,
                 kPlayer, player_vtable, this) < 0 ||
-            sd_bus_request_name(bus_, "org.mpris.MediaPlayer2.remoct", 0) < 0) {
+            sd_bus_request_name(bus_, REMOCT_MPRIS_NAME, 0) < 0) {
             sd_bus_unref(bus_); bus_ = nullptr; return;
         }
     }

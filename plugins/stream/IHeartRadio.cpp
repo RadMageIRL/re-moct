@@ -1,3 +1,4 @@
+#include "AppIdentity.h"   // the names of this (experimental) build
 #include "IHeartRadio.h"
 #include "core/IHttp.h"
 #include "StationCache.h"
@@ -23,7 +24,7 @@ std::string IHeartRadio::tempDir() {
 }
 
 std::string IHeartRadio::sidecarPath() {
-    return tempDir() + "re-moct-iheart-stations.json";
+    return tempDir() + REMOCT_STATION_LIST;
 }
 
 // ── URL parsing ──────────────────────────────────────────────────────────────

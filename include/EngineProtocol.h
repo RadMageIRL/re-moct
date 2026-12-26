@@ -47,6 +47,7 @@ enum class Cmd : int {
     QueueRemove,   // index: position in the queue, from 0
     QueueClear,
     GetStatus,
+    VolumeBy,      // number: percent points, signed (added after the first sixteen; their numbers stand)
 };
 
 struct Command {
@@ -151,6 +152,9 @@ inline bool validate(const Command& c, std::string& why) {
             return true;
         case Cmd::SetVolume:
             if (!std::isfinite(c.number) || c.number < 0.0 || c.number > 200.0) { why = "the volume is 0 to 200"; return false; }
+            return true;
+        case Cmd::VolumeBy:
+            if (!std::isfinite(c.number) || std::fabs(c.number) > 200.0) { why = "the volume step is out of range"; return false; }
             return true;
         case Cmd::SetRepeat:
             if (c.index < 0 || c.index > 2) { why = "repeat is off, one or all"; return false; }

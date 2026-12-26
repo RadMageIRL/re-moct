@@ -2,6 +2,7 @@
 #include <memory>
 class Engine;                    // Engine.h
 namespace cue { struct Album; }   // CueResolve.h; the browser holds one by pointer
+#include "EngineProtocol.h"
 #include "TextInput.h"
 #include "CursesSeam.h"
 #include <algorithm>
@@ -72,6 +73,7 @@ public:
     // once, before run(). The UI holds the engine's lock for all of its loop
     // except the wait for a key.
     void attachEngine(Engine* e);
+    void transport(engineproto::Cmd c, double number = 0.0, int index = -1, bool flag = false);
 
     void run();
     void requestRedraw() { redraw_needed_.store(true); }

@@ -1141,7 +1141,7 @@ void UIManager::flushPendingSeek() {
     auto d = seek_.resolve((int)playlist_.current(), audio_.positionSec());
     if (!d) return;
     last_seek_apply_ = std::chrono::steady_clock::now();
-    audio_.seekBy(*d);              // the one seekBy home (the MP3 bit-reservoir fix)
+    transport(engineproto::Cmd::SeekBy, *d);   // the one seekBy home (the MP3 bit-reservoir fix), now a command
     redraw_needed_.store(true);
 }
 
@@ -1232,6 +1232,16 @@ void UIManager::publishMedia(const std::string& artist, const std::string& track
 // command interface (EngineProtocol.h) since step B2c. What they do was moved
 // to Engine::execute unchanged; what stays here is the UI's own part, the
 // cursor that follows the playing row.
+// A transport key of the UI: said as a command, executed by the engine. The UI
+// holds the engine's lock here, so the command runs at once and what the next
+// line reads is already the new state.
+void UIManager::transport(engineproto::Cmd c, double number, int index, bool flag) {
+    if (!engine_) return;
+    engineproto::Command k;
+    k.cmd = c; k.number = number; k.index = index; k.flag = flag;
+    engine_->execute(k);
+}
+
 void UIManager::manualNext() {
     if (!engine_) return;
     const engineproto::Reply r = engine_->execute({ engineproto::Cmd::Next });
@@ -3268,7 +3278,7 @@ void UIManager::jumpChapter(int dir) {
     // genuinely unchaptered file - as a plain +/-5s seek.
     if (current_chapters_.empty() ||
         chapters_for_path_ != audio_.currentTrack().path) {
-        audio_.seekBy(dir < 0 ? -5.0 : 5.0);
+        transport(engineproto::Cmd::SeekBy, dir < 0 ? -5.0 : 5.0);
         redraw_needed_.store(true);
         return;
     }
@@ -3276,15 +3286,15 @@ void UIManager::jumpChapter(int dir) {
     if (ci < 0) ci = 0;
     if (dir > 0) {
         if (ci + 1 < (int)current_chapters_.size())
-            audio_.seekTo(current_chapters_[(size_t)ci + 1].start_sec);
+            transport(engineproto::Cmd::SeekTo, current_chapters_[(size_t)ci + 1].start_sec);
         // else already in the last chapter -> stay put
     } else {
         double curStart = current_chapters_[(size_t)ci].start_sec;
         double pos      = audio_.positionSec();
         if (ci == 0 || pos - curStart > 3.0)
-            audio_.seekTo(curStart);                                       // restart current
+            transport(engineproto::Cmd::SeekTo, curStart);                                       // restart current
         else
-            audio_.seekTo(current_chapters_[(size_t)ci - 1].start_sec);    // previous
+            transport(engineproto::Cmd::SeekTo, current_chapters_[(size_t)ci - 1].start_sec);    // previous
     }
     redraw_needed_.store(true);
 }
@@ -7834,7 +7844,7 @@ void UIManager::handleInput(int ch) {
             case 'e': case 27:   // E freed for eject (was a pure dupe of e)
                 right_pane_ = RightPane::Playlist; return;
             case 17: audio_.stop(); running_ = false; return;
-            case ' ': audio_.togglePause(); return;
+            case ' ': transport(engineproto::Cmd::Toggle); return;
             case KEY_LEFT:  case 'h':
                 if (eq_cursor_ > 0) { --eq_cursor_; } return;
             case KEY_RIGHT: case 'l':
@@ -7886,7 +7896,7 @@ void UIManager::handleInput(int ch) {
         switch (ch) {
             case 'Q': case 27: right_pane_ = RightPane::Playlist; return;
             case 17: audio_.stop(); running_ = false; return;
-            case ' ': audio_.togglePause(); return;
+            case ' ': transport(engineproto::Cmd::Toggle); return;
             case 'j': case 'J': case KEY_DOWN:
                 if (q_cursor_ < playlist_.queueSize() - 1) ++q_cursor_;
                 return;
@@ -7913,7 +7923,7 @@ void UIManager::handleInput(int ch) {
         switch (ch) {
             case 'X': case 27: right_pane_ = RightPane::Playlist; return;
             case 17: audio_.stop(); running_ = false; return;
-            case ' ': audio_.togglePause(); return;
+            case ' ': transport(engineproto::Cmd::Toggle); return;
             case 'j': case 'J': case KEY_DOWN:
                 if (device_cursor_ < (int)device_list_.size()-1) ++device_cursor_;
                 return;
@@ -7987,8 +7997,8 @@ void UIManager::handleInput(int ch) {
             case KEY_PPAGE: help_scroll_ -= help_page; redraw_needed_.store(true); return;  // PgUp
             case KEY_HOME:  help_scroll_ = 0;          redraw_needed_.store(true); return;
             case KEY_END:   help_scroll_ = INT_MAX;    redraw_needed_.store(true); return;  // draw clamps to max_scroll
-            case ' ': audio_.togglePause(); return;
-            case 's': audio_.stop(); return;
+            case ' ': transport(engineproto::Cmd::Toggle); return;
+            case 's': transport(engineproto::Cmd::Stop); return;
             default: return;
         }
     }
@@ -8070,14 +8080,14 @@ void UIManager::handleInput(int ch) {
                             config_.addRecentTrack(chapters_for_path_);
                         }
                     }
-                    audio_.seekTo(chosen_start);
+                    transport(engineproto::Cmd::SeekTo, chosen_start);
                     redraw_needed_.store(true);
                 }
                 return;
             case ',': jumpChapter(-1); return;
             case '.': jumpChapter(+1); return;
-            case ' ': audio_.togglePause(); return;
-            case 's': audio_.stop(); return;
+            case ' ': transport(engineproto::Cmd::Toggle); return;
+            case 's': transport(engineproto::Cmd::Stop); return;
             default: return;
         }
     }
@@ -8174,8 +8184,8 @@ void UIManager::handleInput(int ch) {
                     redraw_needed_.store(true);
                 }
                 return;
-            case ' ': audio_.togglePause(); return;
-            case 's': audio_.stop(); return;
+            case ' ': transport(engineproto::Cmd::Toggle); return;
+            case 's': transport(engineproto::Cmd::Stop); return;
             default: return;
         }
     }
@@ -8185,8 +8195,8 @@ void UIManager::handleInput(int ch) {
         // Normal mode
         switch (ch) {
             case 17: audio_.stop(); running_ = false; return;
-            case ' ': audio_.togglePause(); return;
-            case 's': audio_.stop(); return;
+            case ' ': transport(engineproto::Cmd::Toggle); return;
+            case 's': transport(engineproto::Cmd::Stop); return;
             case 'i': case 'I': case 27:
                 right_pane_ = RightPane::Playlist;
                 info_cached_path_.clear();
@@ -8308,10 +8318,10 @@ void UIManager::handleInput(int ch) {
     if (right_pane_ == RightPane::Visualizer) {
         switch (ch) {
             case 17: audio_.stop(); running_ = false; break;
-            case ' ':           audio_.togglePause(); break;
-            case 's': case 'S': audio_.stop(); break;
-            case '-': case '_': audio_.adjustVolume(-0.05f); break;
-            case '=': case '+': audio_.adjustVolume(+0.05f); break;
+            case ' ':           transport(engineproto::Cmd::Toggle); break;
+            case 's': case 'S': transport(engineproto::Cmd::Stop); break;
+            case '-': case '_': transport(engineproto::Cmd::VolumeBy, -5.0); break;
+            case '=': case '+': transport(engineproto::Cmd::VolumeBy, +5.0); break;
             case 'n': case 'N':
                 if (auto p = playlist_.next(); p.has_value()) {
                     audio_.play(p.value());
@@ -8892,7 +8902,7 @@ void UIManager::handleInput(int ch) {
             showTrackToast("Theme reloaded", DigiConfig::themePath(), "");
             break;
         case ' ':
-            audio_.togglePause(); break;
+            transport(engineproto::Cmd::Toggle); break;
         case 't': case 'T':
             show_remaining_ = !show_remaining_; break;
         case 'Z': {
@@ -9206,7 +9216,7 @@ void UIManager::handleInput(int ch) {
             }
             break;
         case 's':
-            audio_.stop(); break;
+            transport(engineproto::Cmd::Stop); break;
         case 'S': {
             // Shift+S: save the playlist pane to a container - the SaveM3U bar (type
             // name + path, the extension picks the format). If the browser cursor is on
@@ -9248,10 +9258,10 @@ void UIManager::handleInput(int ch) {
             // pushes the audio-side flag and clears the armed next on entering
             // One - this handler no longer syncs manually, so no route into a
             // mode change can forget.
-            playlist_.cycleRepeat();
+            transport(engineproto::Cmd::SetRepeat, 0.0, (int(playlist_.repeatMode()) + 1) % 3);
             break;
         case 'z':
-            playlist_.toggleShuffle(); break;
+            transport(engineproto::Cmd::SetShuffle, 0.0, -1, !playlist_.shuffle()); break;
         case 'u':   // convert-core: mark/unmark the focused browser file
             if (focus_ == Pane::DirBrowser) {
                 std::string p = browserEntryPath(dir_cursor_);
@@ -9437,9 +9447,9 @@ void UIManager::handleInput(int ch) {
             }
             break;
         case '-': case '_':
-            audio_.adjustVolume(-0.05f); break;
+            transport(engineproto::Cmd::VolumeBy, -5.0); break;
         case '=': case '+':
-            audio_.adjustVolume(+0.05f); break;
+            transport(engineproto::Cmd::VolumeBy, +5.0); break;
         case '<':
             audio_.setBalance(std::clamp(audio_.balance() - 0.1f, -1.0f, 1.0f)); break;
         case '>':

@@ -60,6 +60,12 @@ int main() {
     CHECK(bad({ Cmd::SetVolume, "", 200.5 }) == "the volume is 0 to 200");
     CHECK(bad({ Cmd::SetVolume, "", nan }) == "the volume is 0 to 200");
 
+    CHECK(ok({ Cmd::VolumeBy, "", 5.0 }) && ok({ Cmd::VolumeBy, "", -5.0 }) && ok({ Cmd::VolumeBy, "", -200.0 }));
+    CHECK(bad({ Cmd::VolumeBy, "", 200.5 }) == "the volume step is out of range");
+    CHECK(bad({ Cmd::VolumeBy, "", nan }) == "the volume step is out of range");
+    // The numbers of the commands are the protocol: a later one is added at the end.
+    CHECK(static_cast<int>(Cmd::Play) == 1 && static_cast<int>(Cmd::GetStatus) == 16 && static_cast<int>(Cmd::VolumeBy) == 17);
+
     // Indices.
     CHECK(ok({ Cmd::SetRepeat, "", 0, 0 }) && ok({ Cmd::SetRepeat, "", 0, 1 }) && ok({ Cmd::SetRepeat, "", 0, 2 }));
     CHECK(bad({ Cmd::SetRepeat, "", 0, 3 }) == "repeat is off, one or all");
@@ -70,6 +76,8 @@ int main() {
 
     // A command number that is none.
     Command junk; junk.cmd = static_cast<Cmd>(9999);
+    CHECK(bad(junk) == "unknown command");
+    junk.cmd = static_cast<Cmd>(18);
     CHECK(bad(junk) == "unknown command");
     junk.cmd = static_cast<Cmd>(0);
     CHECK(bad(junk) == "unknown command");

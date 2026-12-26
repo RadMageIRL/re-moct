@@ -460,6 +460,7 @@ engineproto::Reply Engine::execute(const engineproto::Command& c) {
             else                         audio_.seekBy(c.number);
             break;
         case Cmd::SetVolume:  audio_.setVolume((float)(c.number / 100.0)); break;
+        case Cmd::VolumeBy:   audio_.adjustVolume((float)(c.number / 100.0)); break;
         case Cmd::SetShuffle: playlist_.setShuffle(c.flag); break;
         case Cmd::SetRepeat:  playlist_.setRepeat(c.index == 1 ? RepeatMode::One : c.index == 2 ? RepeatMode::All : RepeatMode::Off); break;
         case Cmd::Play:       playNamed(c.text, r); break;

@@ -59,9 +59,10 @@ media control, the recorder's title feed, resume positions, the sleep timer, pla
 
 ## Step 3, as far as it goes: commands, status and events in one process
 
-`include/EngineProtocol.h` is plain data and one validator: sixteen commands (play, pause,
+`include/EngineProtocol.h` is plain data and one validator: seventeen commands (play, pause,
 resume, toggle, stop, next, previous, seek to, seek by, volume, shuffle, repeat, queue add,
-queue remove, queue clear, status), a reply, and a status record. `validate()` is the one
+queue remove, queue clear, status, and volume by a step, which was added last and took the
+next free number), a reply, and a status record. `validate()` is the one
 gate; every command passes it before the engine acts, also when the sender is in the same
 process. The protocol number is 1. A field or a command may be added; nothing is renamed.
 
@@ -72,17 +73,30 @@ process. The protocol number is 1. A field or a command may be added; nothing is
   playlist revision, play instance) is announced when it changes, at once after a command and
   otherwise looked at 20 times a second. The position is not announced; it is asked for.
 
-**What the UI sends through it today:** manual next and previous (the `n` and `p` keys and
-the OS media keys), and play, pause, toggle and stop from the OS media keys. That is the
-whole of `UIManager::manualNext`, `manualPrevious` and the media router's sinks, whose logic
-moved into `Engine::execute` unchanged.
+**What the UI sends through it today** (`UIManager::transport`, `manualNext`,
+`manualPrevious`, the media router's sinks):
 
-**What it does not send through it yet:** everything else. The UI still calls the audio
-manager directly from the keys for pause, stop, seek, volume and play (64 places counted
-for these alone, against 3 that go through the engine), sets shuffle, repeat and the queue
-on the playlist itself, and reads the playlist by row every frame. The
-commands for all of these exist and are tested without a UI (`tests/engine_clock_test.cpp`,
-block 5); moving the keys over is mechanical work that has not been done.
+| Key or source | Command |
+|---|---|
+| `Space`, in every pane | toggle |
+| `s` | stop |
+| `-` and `=` | volume by -5 and +5 |
+| `[` and `]`, through the UI's seek coalescer | seek by |
+| `,` and `.` in a file with chapters, and a chapter chosen from the list | seek to |
+| `r`, `z` | repeat, shuffle |
+| `n`, `p` | next, previous |
+| OS media keys (MPRIS, Windows media transport) | resume, pause, toggle, stop, next, previous |
+
+The logic of each of these moved into `Engine::execute` or was already one call.
+
+**What it does not send through it yet:** every place that *starts* something. The UI calls
+`AudioManager::play` and `beginStream` itself at 19 places (Enter on a row, on a file, on a
+station, on a podcast episode, on a CD track, on a search result), each with its own
+preparation, and it adds to the queue itself, with the row's metadata. It also stops playback
+itself at 18 places for reasons of its own (quit, eject, a deleted file, a failed stream), and
+seeks at two when it restores a resume position. And it reads the playlist by row every frame.
+`play` and `queue add` exist as commands and are tested without a UI
+(`tests/engine_clock_test.cpp`, block 5), but the UI's own starts carry more than a name.
 
 A CD row is started through a hook the UI sets (`cd_reopen`), because the drive, its picker
 and the ripper are still the UI's. Without that hook the engine refuses CD rows.

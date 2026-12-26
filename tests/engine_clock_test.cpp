@@ -340,6 +340,10 @@ int main() {
         CHECK(send({ Cmd::Toggle }).result == Result::Ok && now().state == "paused");
         CHECK(send({ Cmd::Toggle }).result == Result::Ok && now().state == "playing");
         CHECK(send({ Cmd::SetVolume, "", 30.0 }).result == Result::Ok && now().volume == 30);
+        CHECK(send({ Cmd::VolumeBy, "", 5.0 }).result == Result::Ok && now().volume == 35);
+        CHECK(send({ Cmd::VolumeBy, "", -5.0 }).result == Result::Ok && now().volume == 30);
+        CHECK(send({ Cmd::VolumeBy, "", -200.0 }).result == Result::Ok && now().volume == 0);      // stops at the floor
+        CHECK(send({ Cmd::SetVolume, "", 30.0 }).result == Result::Ok && now().volume == 30);
         CHECK(send({ Cmd::SetRepeat, "", 0, 2 }).result == Result::Ok && now().repeat == "all");
         CHECK(send({ Cmd::SetRepeat, "", 0, 0 }).result == Result::Ok && now().repeat == "off");
         CHECK(send({ Cmd::SetShuffle, "", 0, -1, true }).result == Result::Ok && now().shuffle);

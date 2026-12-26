@@ -23,6 +23,8 @@ public:
     bool remote() const override { return false; }
     void lock() override   { engine_.lock(); }
     void unlock() override { engine_.unlock(); }
+    int  letGo() override  { return engine_.letGo(); }
+    void takeBack(int n) override { engine_.takeBack(n); }
     void pump() override   { engine_.tick(); }
     bool onEngineThread() const override { return Engine::onClockThread(); }
 
@@ -31,9 +33,6 @@ public:
     void setDiscTitles(std::map<int, nowplaying::DiscTrack> t, bool assumed) override { engine_.services().setDiscTitles(std::move(t), assumed); }
     void clearDiscTitles() override { engine_.services().clearDiscTitles(); }
     void endOfPlayer() override { engine_.services().flushBook(); engine_.services().flushEpisode(); }
-    void setHooks(std::function<bool(const std::string&)> cd_reopen) override { engine_.cd_reopen = std::move(cd_reopen); }
-    void clearHooks() override { engine_.cd_reopen = nullptr; }
-
     const PlaylistManager& playlist() const override { return playlist_; }
     PlaylistGate& edit() override                    { return engine_.edit(); }
     bool savePlaylist(const std::string& p) override { return playlist_.savePlaylist(p); }

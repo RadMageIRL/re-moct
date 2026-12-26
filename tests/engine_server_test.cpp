@@ -293,8 +293,8 @@ int main() {
       CHECK(c.sendText(enginewire::encode(Command{ Cmd::Stop, "" })));                            // no hello of its own
       CHECK(c.byeReason().find("the first message must be a hello") == 0 && c.closedWithin(3000)); }
     { Client c; CHECK(c.open(NAME)); (void)c.next();
-      CHECK(c.sendText(R"({"t":"hello","protocol":2,"version":"9.9"})"));
-      CHECK(c.byeReason() == "the client (9.9) is newer: it speaks protocol 2, this side speaks 1" && c.closedWithin(3000)); }
+      CHECK(c.sendText(R"({"t":"hello","protocol":3,"version":"9.9"})"));
+      CHECK(c.byeReason() == "the client (9.9) is newer: it speaks protocol 3, this side speaks 2" && c.closedWithin(3000)); }
     { Client c; CHECK(c.open(NAME)); (void)c.next();                                              // says nothing at all
       const DWORD t0 = GetTickCount();
       CHECK(c.byeReason(9000) == "no hello");
@@ -346,9 +346,9 @@ int main() {
         using What = scrobble::Decision::What;
         auto count = [&](What w, const char* title) { std::lock_guard<std::mutex> lk(mx); int n = 0; for (const auto& d : sent) n += (d.what == w && d.title == title); return n; };
         Client c; CHECK(c.greet(NAME));
+        std::size_t plays_before = 0; { Engine::Guard g(engine); plays_before = ledger.plays.size(); }
         CHECK(c.ask({ Cmd::Play, LSHEET, 0.0, -1, true }).result == Result::Ok);         // the album, in place of what was there
         // Clients that connect, greet, subscribe, ask, command and vanish, some with a goodbye and some without.
-        std::size_t plays_before = 0; { Engine::Guard g(engine); plays_before = ledger.plays.size(); }
         std::atomic<bool> churn { true }; std::atomic<int> cycles { 0 }, failures { 0 };
         std::thread crowd([&] {
             int i = 0;
@@ -386,9 +386,9 @@ int main() {
                     np1, np2, sc1, sc2, plays, cycles.load(), failures.load(), (unsigned long long)server.accepted());
         CHECK(np1 == 1 && np2 == 1 && sc1 == 1 && sc2 == 1);
         CHECK(cycles.load() >= 30 && failures.load() == 0);
-        // One play was counted in that time: the album moving on to its second track.
+        // Two plays were counted: the album that was started, and its second track.
         // Nothing was counted because a client came or went.
-        CHECK(plays == plays_before + 1);
+        CHECK(plays == plays_before + 2);
     }
 
     // ── 7. Shutdown ──────────────────────────────────────────────────────────

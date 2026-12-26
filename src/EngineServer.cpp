@@ -29,6 +29,11 @@ struct EngineServer::Client {
     std::atomic<bool>                 subscribed { false };
     std::atomic<bool>                 reader_done { false }, writer_done { false };
     int                               number = 0;          // for the log
+    // An attached interface: what it has been told (its reader thread's own).
+    std::string        situation;                              // the last one it was sent
+    std::uint64_t      notices = 0;                            // the last one it was sent
+    bool               had_frame = false;
+    std::atomic<bool>  rips { false };                         // it said that a rip of its own owns the drive
 };
 
 EngineServer::EngineServer(Engine& engine, const PlaylistManager& playlist, std::string version, std::string app)
@@ -103,6 +108,8 @@ void EngineServer::reap() {
         }
     }
     for (auto& c : gone) {
+        // An interface that ended in the middle of a rip: its ripper ended with it.
+        if (c->rips.exchange(false)) { engineproto::Command k; k.cmd = engineproto::Cmd::CdRipEnds; engine_.post(k); }
         if (c->reader.joinable()) c->reader.join();
         if (c->writer.joinable()) c->writer.join();
     }
@@ -229,6 +236,17 @@ void EngineServer::handle(const std::shared_ptr<Client>& c, const std::string& t
     }
     if (enginewire::kindOf(text) == "bye") { c->closing.store(true); c->cv.notify_all(); return; }   // it said it is leaving
 
+    {
+        playerwire::Ask a;
+        const bool good = playerwire::decodeAsk(text, a, why);
+        if (a.kind != playerwire::Ask::Kind::None) {
+            if (good) ask(c, a);
+            else { playerwire::Answer r; r.id = a.id; r.message = why; enqueue(c, playerwire::encodeAnswer(r)); }
+            return;
+        }
+        why.clear();
+    }
+
     Request rq;
     if (!enginewire::decodeRequest(text, rq, why)) {
         // A message that is no request at all ends the connection. A request
@@ -259,6 +277,8 @@ void EngineServer::handle(const std::shared_ptr<Client>& c, const std::string& t
             }
             engineproto::Command cmd = rq.cmd;
             cmd.id = sid;
+            if (cmd.cmd == engineproto::Cmd::CdQuietReader) c->rips.store(true);
+            if (cmd.cmd == engineproto::Cmd::CdRipEnds)     c->rips.store(false);
             if (!engine_.post(cmd)) {
                 { std::lock_guard<std::mutex> lk(mtx_); pending_.erase(sid); }
                 reply(engineproto::Result::Refused, "the engine is busy");
@@ -277,16 +297,18 @@ void EngineServer::handle(const std::shared_ptr<Client>& c, const std::string& t
         case Request::Kind::Rows: {
             std::vector<enginewire::Row> rows;
             int total = 0;
+            std::uint64_t rev = 0;
             {
                 Engine::Guard g(engine_);
                 const bool queue = rq.kind == Request::Kind::QueueList;
                 total = queue ? playlist_.queueSize() : static_cast<int>(playlist_.size());
+                rev   = queue ? playlist_.queueRevision() : playlist_.rowsRevision();
                 for (int i = rq.from; i < total && static_cast<int>(rows.size()) < enginewire::kMaxRowsPerList; ++i) {
                     const PlaylistEntry& e = queue ? playlist_.queueAt(i) : playlist_.at(static_cast<std::size_t>(i));
                     rows.push_back({ e.path, e.display_title, e.duration_sec });
                 }
             }
-            enqueue(c, enginewire::encodeList(rq.id, rq.kind == Request::Kind::QueueList ? "queue" : "rows", rq.from, total, rows));
+            enqueue(c, enginewire::encodeList(rq.id, rq.kind == Request::Kind::QueueList ? "queue" : "rows", rq.from, total, rows, rev));
             break;
         }
         case Request::Kind::QueueSave: {
@@ -301,6 +323,88 @@ void EngineServer::handle(const std::shared_ptr<Client>& c, const std::string& t
             shutdown_.store(true);
             break;
     }
+}
+
+// What an attached interface asks for. All of it is answered here, on the
+// client's own reader thread, with the engine's lock held for as long as it
+// takes to look or to change: the same lock an interface in the engine's process
+// holds when it does the same thing.
+void EngineServer::ask(const std::shared_ptr<Client>& c, playerwire::Ask& a) {
+    using K = playerwire::Ask::Kind;
+    if (a.kind == K::Frame) {
+        PlayerState st; std::vector<services::Notice> notices; std::vector<float> x; int n = 0;
+        if (a.viz) x.resize(static_cast<std::size_t>(kVizSamples));
+        {
+            Engine::Guard g(engine_);
+            if (a.cover && engine_.cover_wanted) engine_.cover_wanted();
+            st = engine_.playerState();
+            // What happened before it came is not told to it.
+            if (!c->had_frame) { c->had_frame = true; c->notices = engine_.services().noticeCount(); }
+            else notices = engine_.services().noticesSince(c->notices);
+            if (a.viz) n = engine_.copySamples(x.data(), kVizSamples);
+        }
+        st.clients = clients();
+        // Written, compared and packed without the lock.
+        std::string now = playerwire::situationOf(st);
+        const bool changed = now != c->situation;
+        enqueue(c, playerwire::encodeFrame(a.id, st, changed ? now : std::string(), notices, n > 0 ? playerwire::packSamples(x.data(), n) : std::string()));
+        if (changed) c->situation = std::move(now);
+        return;
+    }
+    playerwire::Answer r; r.id = a.id; r.ok = true;
+    switch (a.kind) {
+        case K::Edit: { Engine::Guard g(engine_); edit(a, r); break; }
+        case K::Cover: {
+            StationCover v;
+            { Engine::Guard g(engine_); if (engine_.cover_now) v = engine_.cover_now(); }
+            r.version = v.version;
+            if (!v.bytes || static_cast<std::size_t>(a.index) >= v.bytes->size()) { r.ok = false; r.message = "there is no cover"; break; }
+            const auto from = static_cast<std::size_t>(a.index), n = std::min(playerwire::kCoverPiece, v.bytes->size() - from);
+            r.total = v.bytes->size();
+            r.bytes.assign(reinterpret_cast<const char*>(v.bytes->data()) + from, n);
+            break;
+        }
+        case K::Devices: { Engine::Guard g(engine_); r.names = engine_.devices(); break; }
+        case K::Record: {
+            Engine::Guard g(engine_);
+            const engineproto::Reply x = engine_.beginRecording(a.record, a.title, a.path);
+            r.ok = x.result == engineproto::Result::Ok; r.message = x.message;
+            break;
+        }
+        case K::DiscTitles: { Engine::Guard g(engine_); if (a.titles.empty() && !a.assumed) engine_.services().clearDiscTitles(); else engine_.services().setDiscTitles(std::move(a.titles), a.assumed); break; }
+        case K::SettingsChanged: { Engine::Guard g(engine_); if (engine_.settings_changed) engine_.settings_changed(); break; }
+        case K::SettingsWrite:   { Engine::Guard g(engine_); if (engine_.settings_write) engine_.settings_write(); break; }
+        default: r.ok = false; r.message = "unknown request"; break;
+    }
+    enqueue(c, playerwire::encodeAnswer(r));
+}
+
+// One change to the playlist, through the same gate an interface in this process
+// uses. The engine's lock is held.
+void EngineServer::edit(const playerwire::Ask& a, playerwire::Answer& r) {
+    PlaylistEdit& e = engine_.edit();
+    const auto at = static_cast<std::size_t>(a.index < 0 ? 0 : a.index);
+    auto row = [&](std::size_t n) { if (n == std::string::npos) { r.ok = false; r.message = "it can not be added"; } else r.row = static_cast<long long>(n); };
+    auto rows = [&] { std::vector<std::size_t> v; v.reserve(a.rows.size()); for (const auto n : a.rows) v.push_back(static_cast<std::size_t>(n)); return v; };
+    auto inside = [&](std::size_t n, std::size_t size) { if (n < size) return true; r.ok = false; r.message = "no such row"; return false; };
+    if      (a.op == "add_track")    row(e.addTrack(a.path));
+    else if (a.op == "add_indexed")  row(e.addIndexedTrack(a.path, a.artist, a.title, a.duration));
+    else if (a.op == "add_stream")   row(e.addStream(a.path, a.title));
+    else if (a.op == "add_cd")       row(e.addCDTrack(a.path, a.title, a.duration));
+    else if (a.op == "add_cue")      { int n = 0; row(e.addCueAlbum(a.path, &n)); r.count = n; }
+    else if (a.op == "add_folder")   e.addDirectoryAsync(a.path);
+    else if (a.op == "load")         r.count = e.loadPlaylist(a.path, &r.missing);
+    else if (a.op == "remove")       { if (inside(at, playlist_.size())) e.removeAt(at); }
+    else if (a.op == "remove_rows")  { if (a.rows.empty() || inside(static_cast<std::size_t>(a.rows.back()), playlist_.size())) e.removeRows(rows()); }
+    else if (a.op == "clear")        e.clear();
+    else if (a.op == "up")           { if (inside(at, playlist_.size())) e.moveUp(at); }
+    else if (a.op == "down")         { if (inside(at, playlist_.size())) e.moveDown(at); }
+    else if (a.op == "sort")         e.cycleSort();
+    else if (a.op == "title")        { if (inside(at, playlist_.size())) e.setDisplayTitle(at, a.title); }
+    else if (a.op == "queue_add")    { PlaylistEntry x; x.path = a.path; x.display_title = a.title; x.duration_sec = a.duration; e.queueAdd(x); }
+    else if (a.op == "queue_remove") { if (inside(at, static_cast<std::size_t>(playlist_.queueSize()))) e.queueRemoveAt(static_cast<int>(at)); }
+    else if (a.op == "queue_remove_rows") { if (a.rows.empty() || inside(static_cast<std::size_t>(a.rows.back()), static_cast<std::size_t>(playlist_.queueSize()))) e.queueRemoveRows(rows()); }
+    else if (a.op == "queue_clear")  e.queueClear();
 }
 
 // From the engine's tick, with the engine's lock held: find who asked, hand the

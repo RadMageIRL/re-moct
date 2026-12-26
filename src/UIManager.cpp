@@ -421,10 +421,7 @@ UIManager::UIManager(PlayerPort& player, DigiConfig& config,
     // (The three saved station settings are given to the player by the program,
     // with the volume and the equaliser: an engine with no interface needs them too.)
 
-    // What an engine in this process asks its interface: whether the disc in a
-    // drive is there. Called under the engine's lock, on whichever thread ticks;
-    // it does not draw. The program clears it before this interface goes.
-    audio_.setHooks([this](const std::string& drive) { return reopenCDForAction(drive); });
+    if (audio_.remote()) pickUpWhatPlays();
 
     // Slice 13: say ONCE that play counts were merged, and where the backup is.
     // A migration the user did not ask for should say so and get out of the way -
@@ -578,7 +575,7 @@ void UIManager::servicePendingMove() {
     if (right_pane_ == RightPane::Visualizer || vizStripShown())
         computeVizBins();
     drawAnimatedPanes();   // stages; the single flush is ours
-    doupdate();
+    show();
 }
 
 #ifdef PDCURSES
@@ -703,12 +700,12 @@ void UIManager::resizeWindows() {
         for (int c = 0; c < screen_cols_; ++c)
             mvaddch(r, c, ' ');
     wnoutrefresh(stdscr);
-    doupdate();
+    show();
 #endif
 
     if (screen_rows_ < 9 || screen_cols_ < 40) {
         wnoutrefresh(stdscr);
-        doupdate();
+        show();
         redraw_needed_.store(true);
         return;
     }
@@ -716,7 +713,7 @@ void UIManager::resizeWindows() {
     createWindows();
     redraw_needed_.store(false);
     drawAll();
-    doupdate();  // extra flush to guarantee frame hits the terminal
+    show();  // extra flush to guarantee frame hits the terminal
 }
 
 #ifdef REMOCT_PROBE
@@ -1284,74 +1281,20 @@ void UIManager::ejectDrive(const std::string& drive_entry) {
 // fully unloaded and the caller must bail. (Slice 3)
 bool UIManager::reopenCDForAction(const std::string& drive) {
     if (audio_.cdMode()) return true;          // handle already open & active
-    if (drive.empty())   return false;         // no disc known to reopen
+    // The engine tries, tells a busy drive from an empty one, and takes the rows
+    // of a disc that is gone (Engine::openAgain). Why it failed arrives as a notice.
+    if (!audio_.openCDAgain(drive)) return false;
+    // THE SILENT-SWAP HOLE. The TOC is that of whatever is in the drive now: a
+    // disc changed while stopped must not keep the previous disc's release, which
+    // would resolve a medium of the wrong album by track count.
+    dropReleaseIfDiscChanged();
+    return true;
+}
 
-    // Bounded retry + failure discrimination (Slice 3 re-gate): a reopen right
-    // after file playback can hit a TRANSIENT openCD failure (WASAPI uninit->init
-    // settling). A bare single attempt escalated that blip into the destructive
-    // eject purge below, which unloaded a physically-present disc on a
-    // CD->file->CD round-trip. checkMedia() cannot discriminate here - after a
-    // failed open() dev_ is null, so it short-circuits false without asking the
-    // drive. Two discriminators instead:
-    //   1) retry: a transient busy clears within an attempt or two; a real empty
-    //      tray fails every attempt. 3 attempts / ~200 ms apart, only inside an
-    //      explicit user action (never a poll) - two brief retries cannot become
-    //      an audible seek-storm. Do not grow these bounds.
-    //   2) failure point: CDSource::lastOpenFail(). DeviceOpen = the OS handle
-    //      couldn't be acquired (busy/contention - NOT proof of an empty tray);
-    //      TocRead/NoAudioTracks = the drive answered and there is no readable
-    //      audio disc (confirmed empty).
-    // Purge only on a CONFIRMED empty tray. When in doubt, leave the rows alone:
-    // a stale row self-heals on the next action; nuking a loaded disc does not.
-    // Every failed attempt is logged so a misbehaving drive is diagnosed from
-    // the log, not from catching a flashing toast by eye.
-    bool confirmed_no_disc = false;
-    for (int attempt = 1; attempt <= 3; ++attempt) {
-        if (attempt > 1)
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        if (audio_.openCD(drive)) {          // reopened: TOC re-read, device re-init'd
-            if (attempt > 1)
-                Log::writef("cd", "reopen %s: recovered on attempt %d/3 (transient)",
-                            drive.c_str(), attempt);
-            // THE SILENT-SWAP HOLE. This path re-reads the TOC of whatever is in
-            // the drive now, and cleared nothing - so a disc changed while
-            // stopped kept the previous disc's release, which then resolved a
-            // medium of the wrong album by track count.
-            dropReleaseIfDiscChanged();
-            return true;
-        }
-        auto fail = audio_.cdSource().lastOpenFail();
-        const char* why =
-            (fail == CDSource::OpenFail::DeviceOpen)    ? "io.open (device handle)" :
-            (fail == CDSource::OpenFail::TocRead)       ? "readToc"                 :
-            (fail == CDSource::OpenFail::NoAudioTracks) ? "no audio tracks"         :
-                                                          "unknown";
-        Log::writef("cd", "reopen %s: attempt %d/3 failed at %s",
-                    drive.c_str(), attempt, why);
-        // Latest attempt wins: only a drive that ANSWERED (handle ok, no TOC /
-        // no audio) confirms an empty tray. A DeviceOpen failure leaves it
-        // unconfirmed even if an earlier attempt said otherwise.
-        confirmed_no_disc = (fail == CDSource::OpenFail::TocRead ||
-                             fail == CDSource::OpenFail::NoAudioTracks);
-    }
-
-    if (!confirmed_no_disc) {
-        // Device busy / handle contention - not proof the disc is gone. Keep the
-        // rows, keep cd_drive_letter_, tell the user, and let the next action
-        // retry. (Pre-Slice-3 behaviour for a failed openCD was exactly this
-        // benign: playCDTrack returned false and nothing was destroyed.)
-        Log::writef("cd", "reopen %s: all attempts busy - disc state kept", drive.c_str());
-        showTrackToast("CD drive busy", "Try again", "");
-        redraw_needed_.store(true);
-        return false;
-    }
-
-    // Confirmed empty tray -> ejected while stopped. This is the only
-    // eject-while-stopped detection point now that the poll purge is gone.
-    // Unload fully so no stale "loaded" state (rows / [CD] tag / album /
-    // cached release) survives for a disc that is physically gone.
-    Log::writef("cd", "reopen %s: confirmed no disc - unloading", drive.c_str());
-    purgeCDRows(drive);
+// The disc is gone, and the engine has taken its rows: nothing of it may stay
+// "loaded" here (the [CD] tag, the album, the release that was looked up).
+void UIManager::discGone(const std::string& drive, bool while_playing) {
+    if (drive != cd_drive_letter_ && !cd_drive_letter_.empty()) return;     // another drive than the one shown
     cd_drive_letter_.clear();
     cd_poll_ticks_ = 0;
     cd_fail_count_ = 0;
@@ -1369,9 +1312,91 @@ bool UIManager::reopenCDForAction(const std::string& drive) {
         clearCdIdentity();
     }
     cd_ripper_.cancel();
-    showTrackToast("CD ejected", "Disc removed", "");
+    pl_cursor_ = std::min(pl_cursor_, std::max(0, (int)playlist_.size() - 1));
+    if (while_playing) ui_overlay_ = UIOverlay::None;
+    else               showTrackToast("CD ejected", "Disc removed", "");
+    redraw_needed_.store(true);   // scroll: invariant reveals the clamped cursor
+}
+
+// Ctrl+Q. In the player it is its end, as always. Attached to an engine it is a
+// question, because there are two things it could mean.
+void UIManager::leave() {
+    if (audio_.remote() && audio_.alive()) {
+        // REMOCT_X_LEAVE=stop: a test hook of the experimental build. Answers the
+        // question with "stop", so that a test made for the player runs unchanged.
+        if (const char* e = std::getenv("REMOCT_X_LEAVE"); e && std::string(e) == "stop") { audio_.shutdownEngine(); running_ = false; return; }
+        ui_overlay_ = UIOverlay::Leave; redraw_needed_.store(true);
+        return;
+    }
+    transport(engineproto::Cmd::Stop);
+    running_ = false;
+}
+
+void UIManager::drawLeave() {
+    const int BOX_W = 62, BOX_H = 9;
+    const int y0 = std::max(0, (screen_rows_ - BOX_H) / 2), x0 = std::max(0, (screen_cols_ - BOX_W) / 2);
+    WINDOW* w = newwin(BOX_H, BOX_W, y0, x0);
+    if (!w) return;
+    wbkgd(w, config_.awesome_mode ? COLOR_PAIR(CP_DIM) : COLOR_PAIR(0));
+    werase(w);
+    const char* title = " LEAVE ";
+    panelFrame(w, title, true);
+    if (!config_.awesome_mode) mvwaddstr(w, 0, (BOX_W - (int)strlen(title)) / 2, title);
+    mvwaddstr(w, 2, 3, "The engine is a program of its own and can play on.");
+    mvwaddstr(w, 4, 3, "[D] Detach - close this interface, the music goes on");
+    mvwaddstr(w, 5, 3, "[S] Stop the engine and exit");
+    mvwaddstr(w, 6, 3, "[Esc] Cancel");
+    show(w);
+    delwin(w);
+}
+
+// Attached to an engine that was there before: what this side keeps for itself
+// about what plays is taken from the engine's record.
+void UIManager::pickUpWhatPlays() {
+    pl_cursor_ = (int)playlist_.current();       // the scroll follows at the first draw
+    for (const auto& e : playlist_.entries()) {   // a loaded disc is known by its rows
+        std::string drive; int track = 0;
+        if (parseCDPath(e.path, drive, track)) { cd_drive_letter_ = drive; break; }
+    }
+    if (audio_.playingEpisode()) {
+        const auto x = audio_.episodeExtras();
+        podcast_playing_art_url_      = x.art;
+        podcast_playing_art_is_feed_  = x.art_is_feed;
+        podcast_playing_art_disk_     = x.art_disk;
+        podcast_playing_chapters_url_ = x.chapters;
+        resolvePlayingChapters(audio_.episodePath(), x.chapters);
+    }
+}
+
+static std::string browserFileLabel(const std::string& path);   // defined with the browser
+
+// Another process of this user wrote the settings (the engine its play counts,
+// another interface a favourite): what is shown of them is made again.
+void UIManager::settingsAdopted() {
+    invalidatePlayStats();
+    // A list of favourites, stations or books that is on the screen gets the rows
+    // that were added and loses the ones that were taken away. Nobody is moved out
+    // of the list he stands in, the cursor stays on its row, and an order that
+    // changed (a book that was played goes to the front) waits for the next visit,
+    // as it does in the player.
+    const std::vector<std::string>* now = in_favs_ ? &config_.fav_tracks : in_books_ ? &config_.audiobooks
+                                        : (in_radio_ && !in_radio_search_) ? &config_.radio_stations : nullptr;
+    if (now && !dir_entries_.empty() && dir_entries_[0] == "[Back]") {
+        std::vector<std::string> have(dir_entries_.begin() + 1, dir_entries_.end()), want(*now);
+        std::sort(have.begin(), have.end()); std::sort(want.begin(), want.end());
+        if (have != want) {
+            const std::string at = dir_cursor_ >= 0 && dir_cursor_ < (int)dir_entries_.size() ? dir_entries_[(size_t)dir_cursor_] : std::string();
+            dir_entries_.assign(1, "[Back]"); dir_display_.assign(1, "[Back]");
+            for (const std::string& e : *now) {
+                dir_entries_.push_back(e);
+                const std::string shown = in_radio_ ? stationLabel(e) : in_books_ ? fs::path(e).filename().string() : browserFileLabel(e);
+                dir_display_.push_back(foldForDisplay(shown.empty() ? e : shown));
+            }
+            const auto it = std::find(dir_entries_.begin(), dir_entries_.end(), at);
+            dir_cursor_ = it != dir_entries_.end() ? (int)(it - dir_entries_.begin()) : std::clamp(dir_cursor_, 0, (int)dir_entries_.size() - 1);
+        }
+    }
     redraw_needed_.store(true);
-    return false;
 }
 
 void UIManager::run() {
@@ -1570,31 +1595,7 @@ void UIManager::run() {
         // see it). Eject-while-stopped is instead detected on the next lazy reopen
         // (reopenCDForAction -> openCD fails on an empty tray).
 
-        // When CD is playing, use the reader thread's media_removed_ flag
-        if (audio_.cdMode() && audio_.cdSource().mediaRemoved()) {
-            purgeCDRows(cd_drive_letter_);
-            audio_.closeCD(true);        // and a waiting track end is forgotten
-            cd_drive_letter_.clear();
-            cd_fail_count_ = 0;
-            cd_poll_ticks_ = 0;
-            mb_lookup_.cancel();
-            mb_fetching_.store(false);
-            {
-                std::lock_guard<std::mutex> lk(mb_mutex_);
-                mb_error_.clear();
-                mb_release_ = {};
-                mb_release_disc_id_.clear();   // the stamp describes the release; it goes too
-                // Disc-scoped: a medium chosen for THIS disc says nothing about the next
-                // one, and a stale override would silently mislabel it.
-                mb_disc_override_ = 0;
-                mb_pick_.cands.clear();
-                clearCdIdentity();
-            }
-            cd_ripper_.cancel();
-            ui_overlay_ = UIOverlay::None;
-            pl_cursor_ = std::min(pl_cursor_, std::max(0, (int)playlist_.size() - 1));
-            redraw_needed_.store(true);   // scroll: invariant reveals the clamped cursor
-        }
+        // (A disc pulled out while it plays is noticed by the engine: Notice::CdGone.)
         // (Rows a loader read in the background are installed by the engine and
         // told here as a notice.)
         // Clear MB error message after ~5 seconds (62 ticks * 80ms)
@@ -1745,6 +1746,10 @@ void UIManager::run() {
         }
         // Told to end from outside (remoct-x shutdown): as Ctrl+Q and yes.
         if (quit_requested && quit_requested()) { transport(engineproto::Cmd::Stop); running_ = false; }
+        // The engine this interface is attached to is gone. The program says why.
+        if (!audio_.alive()) running_ = false;
+        if (on_pass) on_pass();
+        if (config_.adopt()) settingsAdopted();
 
         // The play count is the engine's (PlaybackServices: countRow). What it
         // counted arrives as a notice, with the rest of what the engine has to say.
@@ -1918,7 +1923,7 @@ void UIManager::tickFrame() {
             if (y + 1 < screen_rows_) mvaddnstr(y + 1, x2, m2, screen_cols_);
         }
         wnoutrefresh(stdscr);
-        doupdate();
+        show();
         redraw_needed_.store(false);
     } else
     if (redraw_needed_.load()) {
@@ -1951,9 +1956,35 @@ void UIManager::tickFrame() {
             drawOverlay();
         } else {
         drawAnimatedPanes();
-        doupdate();
+        show();
         }
     }
+    dumpScreen();
+}
+
+// REMOCT_X_SCREEN=<file>: a test hook of the experimental build. What is on the
+// screen is written there as text, at most twice a second, whole or not at all.
+// On Windows the interface is a window, and a window can not be read from outside.
+void UIManager::dumpScreen() {
+    static const char* file = std::getenv("REMOCT_X_SCREEN");
+    if (!file || !*file) return;
+    static uint32_t last = 0;
+    const uint32_t now = port::tickMs();
+    if (last != 0 && (int32_t)(now - last) < 500) return;
+    last = now ? now : 1;
+    std::string out;
+    for (int y = 0; y < screen_rows_; ++y) {
+        std::string line;
+        for (int x = 0; x < screen_cols_; ++x) {
+            const uint32_t ch = (uint32_t)(mvwinch(curscr, y, x) & A_CHARTEXT);
+            line += ch >= 0x20 && ch < 0x7F ? (char)ch : (ch < 0x20 ? ' ' : '#');      // ASCII is enough to know a screen by
+        }
+        while (!line.empty() && line.back() == ' ') line.pop_back();
+        out += line + "\n";
+    }
+    const std::string tmp = std::string(file) + ".tmp";
+    { std::ofstream f(tmp, std::ios::binary | std::ios::trunc); f << out; }
+    std::error_code ec; fs::rename(tmp, file, ec);
 }
 
 // wingui-move-repaint: fires from a timer inside Windows' modal move/size loop
@@ -2013,6 +2044,7 @@ void UIManager::drawOverlay() {
     else if (ui_overlay_ == UIOverlay::ConvertConfirm) drawConvertConfirm();
     else if (ui_overlay_ == UIOverlay::PlaylistFormat) drawPlaylistFormat();
     else if (ui_overlay_ == UIOverlay::PodcastPlayConflict) drawPodcastPlayConflict();
+    else if (ui_overlay_ == UIOverlay::Leave)               drawLeave();
     else if (ui_overlay_ == UIOverlay::LibraryRoot)         drawLibraryRootConfirm();
     else if (ui_overlay_ == UIOverlay::PodcastIndexCreds)   drawPodcastIndexCreds();
 }
@@ -2166,6 +2198,17 @@ void UIManager::repaintAfterOverlay() {
         if (w) touchwin(w);
 }
 
+// Every write of the interface to the terminal goes out here, WITHOUT the engine's
+// lock: a terminal that takes nothing (a stopped one, a dead connection) keeps this
+// thread in the write for as long as it likes, and the music must not notice. What
+// was staged is the interface's own; the engine may move on meanwhile, as it may
+// while the interface waits for a key. The wait for a key itself writes too.
+void UIManager::show(WINDOW* w) {
+    if (w) wnoutrefresh(w);
+    PlayerPort::Release away(audio_);
+    doupdate();
+}
+
 void UIManager::drawAll() {
     // Backdrop: refresh stdscr first so the inter-pane gutter, outer insets, and any
     // cell no subwindow covers show the themed base (Awesome) or terminal default
@@ -2209,7 +2252,7 @@ void UIManager::drawAll() {
         wnoutrefresh(win_viz_);
     wnoutrefresh(win_progress_);
     wnoutrefresh(win_cmdline_);
-    doupdate();
+    show();
 }
 
 void UIManager::drawRipConfirm() {   // slice 6: common (ncurses + portable CDSource)
@@ -2467,7 +2510,7 @@ void UIManager::drawRipConfirm() {   // slice 6: common (ncurses + portable CDSo
     mvwhline(w, mode_y + 6, 1, ACS_HLINE, BOX_W - 2);
     mvwprintw(w, mode_y + 7, 3, "Out  %s", disp_dir.c_str());
 
-    wrefresh(w);
+    show(w);
     delwin(w);
 }
 
@@ -2648,7 +2691,7 @@ void UIManager::drawRecPanel() {
         mvwaddstr(w, BOX_H - 2, 3, "[X] Stop          [N/Esc] Close (keeps recording)");
     }
 
-    wrefresh(w);
+    show(w);
     delwin(w);
 }
 
@@ -6217,6 +6260,16 @@ void UIManager::drainEngineNotices() {
                     podcast_playing_chapters_url_.clear();   // v1.4.0: drop the episode chapters URL
                 }
                 break;
+            case services::Notice::Kind::CdOpenedAgain:
+                dropReleaseIfDiscChanged();
+                break;
+            case services::Notice::Kind::CdBusy:
+                showTrackToast("CD drive busy", "Try again", "");
+                redraw_needed_.store(true);
+                break;
+            case services::Notice::Kind::CdGone:
+                discGone(n.text, n.text2 == "playing");
+                break;
             case services::Notice::Kind::TrackCounted:
                 invalidatePlayStats();   // the one thing that changes the source
                 if (config_.toast_enabled)
@@ -6443,6 +6496,13 @@ void UIManager::handleInput(int ch) {
             return;
         }
         return;                              // modal: swallow everything else
+    }
+    if (ui_overlay_ == UIOverlay::Leave) {
+        if (ch == 'd' || ch == 'D') running_ = false;                       // the connection is closed with a goodbye by the program
+        else if (ch == 's' || ch == 'S') { audio_.shutdownEngine(); running_ = false; }
+        else if (ch == 27 || ch == 'n' || ch == 'N') ui_overlay_ = UIOverlay::None;
+        redraw_needed_.store(true);
+        return;
     }
     if (ui_overlay_ == UIOverlay::PodcastPlayConflict) {
         int idx = podcast_conflict_index_;
@@ -7070,7 +7130,7 @@ void UIManager::handleInput(int ch) {
         switch (ch) {
             case 'e': case 27:   // E freed for eject (was a pure dupe of e)
                 right_pane_ = RightPane::Playlist; return;
-            case 17: transport(engineproto::Cmd::Stop); running_ = false; return;
+            case 17: leave(); return;
             case ' ': transport(engineproto::Cmd::Toggle); return;
             case KEY_LEFT:  case 'h':
                 if (eq_cursor_ > 0) { --eq_cursor_; } return;
@@ -7122,7 +7182,7 @@ void UIManager::handleInput(int ch) {
     if (right_pane_ == RightPane::Queue) {
         switch (ch) {
             case 'Q': case 27: right_pane_ = RightPane::Playlist; return;
-            case 17: transport(engineproto::Cmd::Stop); running_ = false; return;
+            case 17: leave(); return;
             case ' ': transport(engineproto::Cmd::Toggle); return;
             case 'j': case 'J': case KEY_DOWN:
                 if (q_cursor_ < playlist_.queueSize() - 1) ++q_cursor_;
@@ -7149,7 +7209,7 @@ void UIManager::handleInput(int ch) {
     if (right_pane_ == RightPane::Devices) {
         switch (ch) {
             case 'X': case 27: right_pane_ = RightPane::Playlist; return;
-            case 17: transport(engineproto::Cmd::Stop); running_ = false; return;
+            case 17: leave(); return;
             case ' ': transport(engineproto::Cmd::Toggle); return;
             case 'j': case 'J': case KEY_DOWN:
                 if (device_cursor_ < (int)device_list_.size()-1) ++device_cursor_;
@@ -7216,7 +7276,7 @@ void UIManager::handleInput(int ch) {
         (void)hc;
         int help_page = std::max(1, (hr - 2) - 1);
         switch (ch) {
-            case 17: transport(engineproto::Cmd::Stop); running_ = false; return;
+            case 17: leave(); return;
             case 'j': case 'J': case KEY_DOWN: ++help_scroll_; redraw_needed_.store(true); return;
             case 'k': case 'K': case KEY_UP:   --help_scroll_; redraw_needed_.store(true); return;
             case KEY_NPAGE: help_scroll_ += help_page; redraw_needed_.store(true); return;  // PgDn
@@ -7232,7 +7292,7 @@ void UIManager::handleInput(int ch) {
     // Bookmarks popup - j/k navigate, Enter jump, x delete, B close
     if (right_pane_ == RightPane::Chapters) {
         switch (ch) {
-            case 17: transport(engineproto::Cmd::Stop); running_ = false; return;
+            case 17: leave(); return;
             case ';': case 27: right_pane_ = RightPane::Playlist; return;
             case 'j': case 'J': case KEY_DOWN:
                 ++chapter_cursor_; redraw_needed_.store(true); return;
@@ -7320,7 +7380,7 @@ void UIManager::handleInput(int ch) {
     // Focus-aware search results - pick-to-jump (mirrors the Bookmarks popup)
     if (right_pane_ == RightPane::SearchResults) {
         switch (ch) {
-            case 17: transport(engineproto::Cmd::Stop); running_ = false; return;
+            case 17: leave(); return;
             case 27: case '\\':   // Esc / \ close without jumping
                 right_pane_ = RightPane::Playlist;
                 search_results_.clear();
@@ -7378,7 +7438,7 @@ void UIManager::handleInput(int ch) {
 
     if (right_pane_ == RightPane::Bookmarks) {
         switch (ch) {
-            case 17: transport(engineproto::Cmd::Stop); running_ = false; return;
+            case 17: leave(); return;
             case 'B': right_pane_ = RightPane::Playlist; return;
             case 27:  right_pane_ = RightPane::Playlist; return;
             case 'j': case 'J': case KEY_DOWN:
@@ -7419,7 +7479,7 @@ void UIManager::handleInput(int ch) {
     if (right_pane_ == RightPane::TrackInfo) {
         // Normal mode
         switch (ch) {
-            case 17: transport(engineproto::Cmd::Stop); running_ = false; return;
+            case 17: leave(); return;
             case ' ': transport(engineproto::Cmd::Toggle); return;
             case 's': transport(engineproto::Cmd::Stop); return;
             case 'i': case 'I': case 27:
@@ -7538,7 +7598,7 @@ void UIManager::handleInput(int ch) {
     // When visualizer is showing, only global keys work
     if (right_pane_ == RightPane::Visualizer) {
         switch (ch) {
-            case 17: transport(engineproto::Cmd::Stop); running_ = false; break;
+            case 17: leave(); break;
             case ' ':           transport(engineproto::Cmd::Toggle); break;
             case 's': case 'S': transport(engineproto::Cmd::Stop); break;
             case '-': case '_': transport(engineproto::Cmd::VolumeBy, -5.0); break;
@@ -7562,7 +7622,7 @@ void UIManager::handleInput(int ch) {
 
     switch (ch) {
         case 17:  // Ctrl+Q - quit
-            transport(engineproto::Cmd::Stop); running_ = false; break;
+            leave(); break;
         // Ctrl+A / Ctrl+K un-gated for Linux (slice-5 follow-up, Dos-found: both
         // keys dead on Linux - the whole case was compiled out, not the tty).
         // Both are portable and depend on NO unported subsystem: IHeartDeepLog is
@@ -12301,7 +12361,7 @@ void UIManager::drawPodcastPlayConflict() {
     mvwaddstr(w, 5, 3, "[W] Wait - queue this to play next");
     mvwaddstr(w, 6, 3, "[P] Play now - interrupt the download (it restarts later)");
     mvwaddstr(w, 7, 3, "[Esc] Cancel");
-    wrefresh(w);
+    show(w);
     delwin(w);
 }
 
@@ -12334,7 +12394,7 @@ void UIManager::drawLibraryRootConfirm() {
     }
     mvwaddstr(w, 7, 3, lib_root_removing_ ? "[Y] Remove it    [Esc] Cancel"
                                           : "[Y] Add it       [Esc] Cancel");
-    wrefresh(w);
+    show(w);
     delwin(w);
 }
 
@@ -12361,7 +12421,7 @@ void UIManager::drawPodcastIndexCreds() {
     mvwaddstr(w, 6, 3, "[S] Open that page in your browser");
     mvwaddstr(w, 7, 3, "[E] Enter key and secret now");
     mvwaddstr(w, 8, 3, "[Esc] Cancel");
-    wrefresh(w);
+    show(w);
     delwin(w);
 }
 
@@ -12419,7 +12479,7 @@ void UIManager::drawConvertScope() {
         : "[5] Playlist file: " +
           foldForDisplay(std::filesystem::path(convert_pl_file_).filename().string()));
     mvwaddstr(w, 10, 3, "[1-5] pick   [Esc] cancel");
-    wrefresh(w); delwin(w);
+    show(w); delwin(w);
 }
 
 // Shift+S on a playlist file: pick a container to reformat it into, with the dst
@@ -12458,7 +12518,7 @@ void UIManager::drawPlaylistFormat() {
     mvwaddnstr(w, 8, 3, ("To: " + foldForDisplay(dst.string())).c_str(), BOX_W - 5);
     mvwaddnstr(w, 9, 3, "[S] Save as... (pane -> name + path)", BOX_W - 5);
     mvwaddstr(w, BOX_H - 2, 3, "[1-3/Up/Down] format   [Enter] write   [Esc] cancel");
-    wrefresh(w); delwin(w);
+    show(w); delwin(w);
 }
 
 // convert-core: pick the output format + quality (single-select + the shared
@@ -12535,7 +12595,7 @@ void UIManager::drawConvertConfirm() {
         }
     }
     mvwaddstr(w, BOX_H - 2, 3, "[Enter] convert   [Esc] cancel");
-    wrefresh(w); delwin(w);
+    show(w); delwin(w);
 }
 
 // ─── The release / medium picker (^R) ────────────────────────────────────────
@@ -12831,7 +12891,7 @@ void UIManager::drawArtPick() {
     }
     mvwhline(w, BOX_H - 2, 1, ACS_HLINE, BOX_W - 2);
     mvwaddstr(w, BOX_H - 1, 2, "Up/Down:choose   Enter:use this art   Esc:keep the current");
-    wrefresh(w);
+    show(w);
 }
 
 void UIManager::handleArtPickInput(int ch) {
@@ -13037,7 +13097,7 @@ void UIManager::drawMBPick() {
     mvwhline(w, BOX_H - 2, 1, ACS_HLINE, BOX_W - 2);
     mvwaddstr(w, BOX_H - 1, 2,
               "Up/Down:choose   Enter:use it   Esc:cancel (nothing applied)");
-    wrefresh(w);
+    show(w);
 }
 
 // Input for both stages. Escape CANCELS rather than falling back to candidate 1:
@@ -13257,7 +13317,7 @@ void UIManager::drawMBSearch() {
     mvwhline(w, BOX_H - 2, 1, ACS_HLINE, BOX_W - 2);
     mvwaddstr(w, BOX_H - 1, 2, "Tab:field  Enter:search/select  Up/Down:list  Esc:close");
 
-    wrefresh(w);
+    show(w);
     // Don't delwin - window is cached in mb_search_win_ and reused each frame
 }
 

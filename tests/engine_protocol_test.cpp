@@ -90,7 +90,7 @@ int main() {
     CHECK(static_cast<int>(Cmd::RepinMode) == 35 && static_cast<int>(Cmd::DeepLog) == 36 && static_cast<int>(Cmd::RecordStop) == 37);
     CHECK(static_cast<int>(Cmd::CdOpen) == 38 && static_cast<int>(Cmd::CdClose) == 39 && static_cast<int>(Cmd::CdQuietReader) == 40);
     CHECK(static_cast<int>(Cmd::EpisodeMark) == 41 && static_cast<int>(Cmd::EpisodeChosen) == 42 && static_cast<int>(Cmd::BookChosen) == 43);
-    CHECK(static_cast<int>(Cmd::RowMoved) == 44 && static_cast<int>(Cmd::CdRipEnds) == 45 && static_cast<int>(Cmd::EpisodeArt) == 46 && static_cast<int>(Cmd::EpisodeChapters) == 47);
+    CHECK(static_cast<int>(Cmd::RowMoved) == 44 && static_cast<int>(Cmd::CdRipEnds) == 45 && static_cast<int>(Cmd::EpisodeArt) == 46 && static_cast<int>(Cmd::EpisodeChapters) == 47 && static_cast<int>(Cmd::CdOpenAgain) == 48);
     for (const Cmd c : { Cmd::SetReplayGain, Cmd::EqEnable, Cmd::EqReset, Cmd::PreferDigital, Cmd::ProbeMinted, Cmd::DeepLog,
                          Cmd::RecordStop, Cmd::CdClose, Cmd::CdQuietReader, Cmd::EpisodeChosen, Cmd::CdRipEnds, Cmd::EpisodeArt, Cmd::EpisodeChapters }) CHECK(ok({ c }));
     CHECK(ok({ Cmd::SetBalance, "", -1.0 }) && ok({ Cmd::SetBalance, "", 1.0 }) && ok({ Cmd::SetBalance, "", 0.0 }));
@@ -127,7 +127,7 @@ int main() {
     // A command number that is none.
     Command junk; junk.cmd = static_cast<Cmd>(9999);
     CHECK(bad(junk) == "unknown command");
-    junk.cmd = static_cast<Cmd>(48);
+    junk.cmd = static_cast<Cmd>(49);
     CHECK(bad(junk) == "unknown command");
     junk.cmd = static_cast<Cmd>(0);
     CHECK(bad(junk) == "unknown command");
@@ -149,7 +149,7 @@ int main() {
     b = a; b.playlist_revision = 7;      CHECK(!sameSituation(a, b));
     b = a; b.play_generation = 2;        CHECK(!sameSituation(a, b));
     b = a; b.recording = true;           CHECK(!sameSituation(a, b));
-    CHECK(Status().protocol == kProtocolVersion && kProtocolVersion == 1);
+    CHECK(Status().protocol == kProtocolVersion && kProtocolVersion == 2);
 
     if (g_fail == 0) std::printf("engine_protocol_test: ALL PASS (%d checks)\n", g_checks);
     else             std::printf("engine_protocol_test: %d FAILURE(S) of %d checks\n", g_fail, g_checks);

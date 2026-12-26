@@ -21,6 +21,7 @@
 #endif
 
 #include "LocalPlayer.h"
+#include "RemotePlayer.h"
 #include "UIManager.h"
 #include "AudioManager.h"
 #include "PlaylistManager.h"
@@ -315,6 +316,74 @@ static int detachDaemon(int, char*[], int& ready_fd) {
 }
 #endif
 
+// CUE sheets: both settings are read by the resolver, wherever it is asked.
+static void applyCueSettings(const DigiConfig& config) {
+    cue::sheetsPreferredSetting().store(config.cue_hide_sources);
+    cue::Encoding enc = cue::Encoding::Utf8;
+    cue::forcedEncodingSetting().store(
+        cue::encodingFromName(config.cue_encoding, enc) ? static_cast<int>(enc) : -1);
+}
+
+// `remoct-x attach`: the RE-MOCT interface on an engine that runs in another
+// process of this user. The same interface as the player's (UIManager); only what
+// is behind the port is another (RemotePlayer.h). It has no audio device and no
+// playlist of its own, and it opens no endpoint.
+static int runAttached() {
+    enginelink::Link link;
+    if (const int rc = enginecli::connect(link, enginecli::endpointName(REMOCT_IPC_PREFIX), REMOCT_VERSION); rc != enginecli::kOk) return rc;
+    std::string why;
+    bool lost = false;
+    try {
+        RemotePlayer player(std::move(link));
+        if (!player.ready(why)) { std::cerr << "remoct-x: " << why << "\n"; return enginecli::kTimeout; }
+        win32_console_init();
+#ifdef __linux__
+        tlschain::logTo() = +[](const std::string& s) { Log::write("tls", s); };
+        std::signal(SIGPIPE, SIG_IGN);           // an engine that goes away is told by a return value
+#endif
+        // The settings: the engine writes what it has not written, then they are
+        // read. What this interface changes it writes itself, merged into the file
+        // (SettingsMerge.h), and says so; what the engine owns it never writes.
+        player.settleSettings();
+        DigiConfig config;
+        config.attached_client = true;
+        config.load();
+        applyCueSettings(config);
+        std::uint64_t told = config.saves(), known = player.settingsRevision();
+        auto looked = std::chrono::steady_clock::now();
+        auto lookAfterSettings = [&] {
+            if (const auto now = std::chrono::steady_clock::now(); now - looked > std::chrono::milliseconds(400)) {
+                looked = now;
+                if (config.unsaved()) config.save();
+            }
+            if (config.saves() != told) { told = config.saves(); player.settingsWritten(); known = player.settingsRevision(); }
+            if (player.settingsRevision() != known) { known = player.settingsRevision(); config.poke(); }
+        };
+        std::string last_dir;
+        {
+            UIManager ui(player, config, config.last_dir);
+            g_ui = &ui;
+            ui.on_pass = lookAfterSettings;
+            std::signal(SIGSEGV, handle_sigsegv);
+            Log::write("engine", "interface attached");
+            ui.run();
+            last_dir = ui.currentDir();
+        }
+        g_ui = nullptr;
+        config.last_dir = last_dir;
+        config.save();
+        if (player.alive()) lookAfterSettings();
+        lost = !player.alive() && !player.askedToEnd();
+        why  = player.lostWhy();
+    } catch (const std::exception& ex) {
+        endwin();
+        std::cerr << "[RE-MOCT] fatal: " << ex.what() << '\n';
+        return EXIT_FAILURE;
+    }
+    if (lost) { std::cerr << "remoct-x: the interface was closed: " << why << "\n"; return enginecli::kNoEngine; }
+    return enginecli::kOk;
+}
+
 int main(int argc, char* argv[]) {
     // Informational flags are answered FIRST, before any initialisation: they must
     // print to a plain stdout and exit, never opening an audio device, stamping the
@@ -336,8 +405,10 @@ int main(int argc, char* argv[]) {
 
     // ── A command to a running engine? Then this process is no player. ──────
     // (experimental-detachengine, the command line client: EngineCli.h)
-    if (argc > 1 && enginecli::isClientCommand(argv[1]))
-        return enginecli::run(argc, argv, enginecli::endpointName(REMOCT_IPC_PREFIX), REMOCT_VERSION);
+    if (argc > 1 && enginecli::isClientCommand(argv[1])) {
+        const int rc = enginecli::run(argc, argv, enginecli::endpointName(REMOCT_IPC_PREFIX), REMOCT_VERSION);
+        return rc == enginecli::kIsAttach ? runAttached() : rc;
+    }
 
     // ── --daemon: the engine with no UI ─────────────────────────────────────
     bool daemon_mode = false, daemon_foreground = false;
@@ -393,6 +464,7 @@ int main(int argc, char* argv[]) {
         AudioManager    audio;
         PlaylistManager playlist;
         DigiConfig      config;
+        std::atomic<std::uint64_t> settings_changed_by_others { 0 };
 
         // Repeat-mode ownership (XF): the playlist is the authority; this
         // callback is the ONE sync point for the derived audio-side flag.
@@ -419,13 +491,7 @@ int main(int argc, char* argv[]) {
         // Bit-perfect: config-only, no key and no menu, so it is applied here and
         // never written back - nothing in the UI can change it (DESIGN-bit-perfect).
         audio.setBitPerfect(config.bit_perfect);
-        // CUE sheets: both settings are read by the resolver, wherever it is asked.
-        cue::sheetsPreferredSetting().store(config.cue_hide_sources);
-        {
-            cue::Encoding enc = cue::Encoding::Utf8;
-            cue::forcedEncodingSetting().store(
-                cue::encodingFromName(config.cue_encoding, enc) ? static_cast<int>(enc) : -1);
-        }
+        applyCueSettings(config);
         // Restore EQ
         audio.setEqEnabled(config.eq_enabled);
         for (int b = 0; b < AudioManager::EQ_BANDS; ++b)
@@ -483,6 +549,9 @@ int main(int argc, char* argv[]) {
         engine.on_facts     = [&integrations](Integrations::Facts f) { integrations.look(std::move(f)); };
         engine.cover_now    = [&integrations] { return integrations.stationCover(); };
         engine.cover_wanted = [&integrations] { integrations.wantStationCover(); };
+        // The settings file has more than one writer when an interface is attached.
+        engine.settings_revision = [&config, changed = &settings_changed_by_others] { return config.saves() + changed->load(); };
+        engine.settings_changed  = [&config, changed = &settings_changed_by_others] { config.poke(); changed->fetch_add(1); };
 
         // ── Command-line args ─────────────────────────────────────────────
         for (int i = 1; i < argc; ++i) {
@@ -526,6 +595,8 @@ int main(int argc, char* argv[]) {
             config.save();
         };
 
+        engine.settings_write = [&] { writeSession(config.last_dir); };
+
         // What both ways of running write at their end.
         std::string last_dir_at_exit = config.last_dir;
 
@@ -553,6 +624,7 @@ int main(int argc, char* argv[]) {
             auto last_write = std::chrono::steady_clock::now();
             while (!g_stop.load() && !server.shutdownRequested()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                { Engine::Guard g(engine); if (config.adopt()) Log::write("engine", "settings read again: somebody else wrote them"); }
                 if (std::chrono::steady_clock::now() - last_write < std::chrono::seconds(30)) continue;
                 last_write = std::chrono::steady_clock::now();
                 Engine::Guard g(engine);
@@ -583,7 +655,6 @@ int main(int argc, char* argv[]) {
                 Engine& e;
                 ~ClockScope() {
                     e.stopClock();
-                    e.cd_reopen = nullptr;
                 }
             } clock_scope { engine };
             // The engine's own clock. REMOCT_X_CLOCK=off leaves it off: the engine is

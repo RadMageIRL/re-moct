@@ -142,6 +142,7 @@ inline constexpr CmdName kCmdNames[] = {
     { engineproto::Cmd::CdRipEnds, "cd_rip_ends" },
     { engineproto::Cmd::EpisodeArt, "episode_art" },
     { engineproto::Cmd::EpisodeChapters, "episode_chapters" },
+    { engineproto::Cmd::CdOpenAgain, "cd_open_again" },
 };
 inline const char* nameOf(engineproto::Cmd c) {
     for (const CmdName& n : kCmdNames) if (n.cmd == c) return n.name;
@@ -249,10 +250,11 @@ inline std::string encode(const engineproto::Status& s, std::uint64_t id = 0, in
     return detail::dump(j);
 }
 
-inline std::string encodeList(std::uint64_t id, const std::string& what, int from, int total, const std::vector<Row>& rows) {
+// `rev`: the number of the list this piece is of. Pieces with different numbers are not one list.
+inline std::string encodeList(std::uint64_t id, const std::string& what, int from, int total, const std::vector<Row>& rows, std::uint64_t rev = 0) {
     detail::json items = detail::json::array();
     for (const Row& r : rows) items.push_back({ {"path", r.path}, {"title", r.title}, {"duration", r.duration} });
-    detail::json j{ {"t", "list"}, {"id", id}, {"what", what}, {"from", from}, {"total", total}, {"items", std::move(items)} };
+    detail::json j{ {"t", "list"}, {"id", id}, {"what", what}, {"from", from}, {"total", total}, {"items", std::move(items)}, {"rev", rev} };
     return detail::dump(j);
 }
 
@@ -402,7 +404,7 @@ inline std::string encodeRequest(const char* name, std::uint64_t id, const std::
     return detail::dump(j);
 }
 
-struct List { std::uint64_t id = 0; std::string what; int from = 0, total = 0; std::vector<Row> rows; };
+struct List { std::uint64_t id = 0; std::string what; int from = 0, total = 0; std::vector<Row> rows; std::uint64_t rev = 0; };
 inline bool decodeList(const std::string& text, List& out, std::string& why) {
     detail::json j;
     if (!detail::parseObject(text, j, why) || !detail::typeIs(j, "list", why)) return false;
@@ -415,6 +417,7 @@ inline bool decodeList(const std::string& text, List& out, std::string& why) {
     if (const auto it = j.find("what"); it != j.end()) { if (!it->is_string()) { why = "what is not text"; return false; } l.what = it->get<std::string>(); }
     if (const auto it = j.find("from"); it != j.end()) { if (!detail::wholeNumber(*it, 0, 10000000, v)) { why = "from is not a row"; return false; } l.from = static_cast<int>(v); }
     if (const auto it = j.find("total"); it != j.end()) { if (!detail::wholeNumber(*it, 0, 10000000, v)) { why = "total is not a count"; return false; } l.total = static_cast<int>(v); }
+    if (const auto it = j.find("rev"); it != j.end()) { if (!detail::wholeNumber(*it, 0, (1LL << 62), v)) { why = "rev is not a count"; return false; } l.rev = static_cast<std::uint64_t>(v); }
     const auto ii = j.find("items");
     if (ii == j.end() || !ii->is_array()) { why = "a list without items"; return false; }
     if (ii->size() > static_cast<std::size_t>(kMaxRowsPerList)) { why = "too many rows in one list"; return false; }

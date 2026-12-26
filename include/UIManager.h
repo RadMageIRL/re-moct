@@ -51,7 +51,7 @@ enum class RightPane { Playlist, Visualizer, Help, TrackInfo, Bookmarks, Lyrics,
 enum class SearchSource { Playlist, Browser };   // which list \-search targets (from focus_)
 
 // Modal overlays drawn on top of the normal layout
-enum class UIOverlay { None, RipConfirm, MBSearch, MBPick, ArtPick, RecPanel, ConvertScope, ConvertConfirm, PlaylistFormat, PodcastPlayConflict, PodcastIndexCreds, LibraryRoot };
+enum class UIOverlay { None, RipConfirm, MBSearch, MBPick, ArtPick, RecPanel, ConvertScope, ConvertConfirm, PlaylistFormat, PodcastPlayConflict, PodcastIndexCreds, LibraryRoot, Leave };
 
 class UIManager {
 public:
@@ -64,6 +64,9 @@ public:
     // The player this interface shows and drives: an engine in this process or in
     // another one (PlayerPort.h). The interface holds its lock for all of its
     // loop except the wait for a key.
+    // Called once per pass of the loop, with the player's lock held (the program's:
+    // attached, it looks after the settings file there).
+    std::function<void()> on_pass;
     // Asked once per pass of the loop: has somebody outside told the program to end?
     std::function<bool()> quit_requested;
     void transport(engineproto::Cmd c, double number = 0.0, int index = -1, bool flag = false);
@@ -1165,6 +1168,13 @@ private:
     void deleteEpisodeDownload(int episode_index);           // remove the cached file (state kept)
     bool episodeQueued(const std::string& id) const;         // in the pending queue?
     std::string episodeCacheFile(const std::string& feed_url, const PodcastEpisode& ep) const;  // pure, no mkdir
+    void show(WINDOW* w = nullptr);         // the one way to the terminal, without the engine's lock
+    void dumpScreen();                         // a test hook: the screen as text
+    void leave();                              // Ctrl+Q: the end of the player, or (attached) the question
+    void drawLeave();                          // detach / stop the engine / cancel
+    void pickUpWhatPlays();                    // attached: an engine that was playing before this interface came
+    void settingsAdopted();                    // somebody else wrote the settings
+    void discGone(const std::string& drive, bool while_playing);
     void drawPodcastPlayConflict();             // the [W]ait / [P]lay-now / [Esc] popup
     // Slice 11: the add/remove-a-library-root confirm. A popup rather than a silent
     // toggle because adding a root starts a scan (15.8 s for 2,155 files, measured),

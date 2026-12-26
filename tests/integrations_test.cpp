@@ -36,8 +36,8 @@ using Bytes = std::vector<std::uint8_t>;
 struct FakeCard : core::IMediaControl {
     std::mutex m;
     std::vector<core::MediaMeta> shown; std::vector<core::MediaStatus> status;
-    int clears = 0, pumps = 0, positions = 0, slow_ms = 0; double pos = 0, dur = 0;
-    core::MediaStatus last = core::MediaStatus::Stopped;
+    int clears = 0; std::atomic<int> pumps { 0 }, positions { 0 }, slow_ms { 0 }; std::atomic<double> pos { 0 }, dur { 0 };
+    std::atomic<core::MediaStatus> last { core::MediaStatus::Stopped };
     Bytes logo;
     std::function<void(core::MediaEvent)> handler;
     void updateNowPlaying(const core::MediaMeta& x, core::MediaStatus s, double, double) override { std::lock_guard<std::mutex> l(m); shown.push_back(x); status.push_back(s); }
@@ -47,6 +47,7 @@ struct FakeCard : core::IMediaControl {
     void setCommandHandler(std::function<void(core::MediaEvent)> h) override { std::lock_guard<std::mutex> l(m); handler = std::move(h); }
     void pump() override { std::lock_guard<std::mutex> l(m); ++pumps; }
     void press(core::MediaCommand c, double s = 0) { std::function<void(core::MediaEvent)> h; { std::lock_guard<std::mutex> l(m); h = handler; } if (h) h({ c, s }); }
+    Bytes defaultArt() { std::lock_guard<std::mutex> l(m); return logo; }
     std::size_t count() { std::lock_guard<std::mutex> l(m); return shown.size(); }
     core::MediaMeta back() { std::lock_guard<std::mutex> l(m); return shown.empty() ? core::MediaMeta{} : shown.back(); }
     int cleared() { std::lock_guard<std::mutex> l(m); return clears; }
@@ -90,7 +91,7 @@ struct Rig {
         w.station = [this](const std::string& a, const std::string& t, const std::string& u) { if (look_ms) std::this_thread::sleep_for(std::chrono::milliseconds(look_ms)); std::lock_guard<std::mutex> l(m); station.push_back(a + "|" + t + "|" + u); return station_answer; };
         w.episode = [this](const std::string& u, bool feed, const std::string& d) { std::lock_guard<std::mutex> l(m); episode.push_back(u + (feed ? "|feed|" : "|own|") + d); return Bytes{ 7, 7 }; };
         w.song_url = [this](const std::string& a, const std::string& t) { std::lock_guard<std::mutex> l(m); song.push_back(a + "|" + t); return url_answer; };
-        w.album_url = [this](const std::string& a, const std::string& t) { std::lock_guard<std::mutex> l(m); album.push_back(a + "|" + t); return url_answer; };
+        w.album_url = [this](const std::string& a, const std::string& t) { if (look_ms) std::this_thread::sleep_for(std::chrono::milliseconds(look_ms)); std::lock_guard<std::mutex> l(m); album.push_back(a + "|" + t); return url_answer; };
         w.logo = [] { return Bytes{ 4, 4, 4, 4 }; };
         it = std::make_unique<Integrations>(std::move(w));
         it->start();
@@ -116,7 +117,7 @@ struct Rig {
 
 static void theCard() {
     Rig r;
-    CHECK(until([&] { return !r.card.logo.empty(); }) && r.card.logo.size() == 4);
+    CHECK(until([&] { return !r.card.defaultArt().empty(); }) && r.card.defaultArt().size() == 4);
     r.file("/a.flac", "A", "One", "Al", 1);
     r.look(); r.passes(3);
     CHECK(r.card.count() == 0 && r.card.positions == 0);                       // switched off: nothing is shown, nothing is read
@@ -159,6 +160,12 @@ static void theKeys() {
     std::this_thread::sleep_for(std::chrono::milliseconds(120));
     r.card.press(C::SeekByRel, 5); r.card.press(C::SeekByRel, 5); CHECK(until([&] { std::lock_guard<std::mutex> l(r.m); return !r.posted.empty(); })); r.passes(5);
     double sum = 0; for (const auto& k : r.takePosted()) { CHECK(k.cmd == Cmd::SeekBy); sum += k.number; } CHECK(sum == 10.0);
+    // A slider that is dragged for a while: ten seeks a second at the most, not one per move.
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    const auto drag = std::chrono::steady_clock::now(); int moves = 0;
+    while (std::chrono::steady_clock::now() - drag < std::chrono::milliseconds(900)) { r.card.press(C::SeekToAbs, 20.0 + ++moves); r.look(); r.passes(1); }
+    std::this_thread::sleep_for(std::chrono::milliseconds(120)); r.look(); r.passes(3);
+    { const std::size_t n = r.takePosted().size(); std::printf("a slider dragged for 900 ms: %d moves, %d seeks\n", moves, (int)n); CHECK(n >= 1 && n <= 11 && (moves < 15 || (int)n < moves)); }
     // While a rip owns the drive the keys do nothing, and nothing is made up for later.
     r.f.rip_active = true; r.look(); r.passes(2); r.card.press(C::Next); r.passes(3);
     r.f.rip_active = false; r.look(); r.passes(3); CHECK(r.takePosted().empty());
@@ -193,6 +200,18 @@ static void theStation() {
     r.look_ms = 150; r.stationOn("Slow - Search"); r.look(); r.passes(2); r.stationOn("Next - One"); r.look();
     CHECK(until([&] { return r.it->stationCover().key == "Next\tOne" && r.it->stationCover().resolved; }));
     { std::lock_guard<std::mutex> l(r.m); CHECK(r.station.back() == "Next|One|"); }
+}
+
+// The cover comes seconds after the song began: the song's clock is not started again by it.
+static void discordClock() {
+    Rig r; r.look_ms = 2300; r.f.discord_on = true; r.file("/a.flac", "Artist", "Song", "Album", 1); r.f.rec.position = 30; r.look();
+    CHECK(until([&] { return r.pipe.activities().size() == 2; }));
+    const auto a = r.pipe.activities(); CHECK(a.size() == 2 && has(a[1], "http://img/") && startOf(a[0]) > 0 && startOf(a[0]) == startOf(a[1]));
+    // The same for a station that names its picture a little later.
+    Rig q; q.f.discord_on = true; q.stationOn("Artist - Song"); q.look(); CHECK(until([&] { return !q.pipe.activities().empty(); }));
+    const long began = startOf(q.pipe.activities()[0]); std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    q.f.station_art = "http://st/late.jpg"; q.look();
+    CHECK(until([&] { const auto v = q.pipe.activities(); return has(v.back(), "late.jpg"); })); CHECK(began > 0 && startOf(q.pipe.activities().back()) == began);
 }
 
 static void discord() {
@@ -246,7 +265,7 @@ static void neverWaits() {
 }
 
 int main() {
-    theCard(); theKeys(); theStation(); discord(); neverWaits();
+    theCard(); theKeys(); theStation(); discordClock(); discord(); neverWaits();
     { Integrations::Ways w; FakeCard c; FakePipe p; w.media = &c; w.discord_ipc = &p; w.logo = [] { return Bytes{}; }; Integrations i(std::move(w)); i.stop(); i.start(); i.start(); i.stop(); i.stop(); i.start(); }   // ends in any order
     CHECK(g_real.load() == 0);
     if (g_fail == 0) std::printf("integrations_test: ALL PASS (%d checks)\n", g_checks);

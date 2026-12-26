@@ -37,7 +37,8 @@
 #include <unordered_map>
 #include <vector>
 
-class AudioManager;
+#include "PlayerWire.h"
+
 class PlaylistManager;
 
 class EngineServer {
@@ -81,6 +82,9 @@ private:
     void reap();
     void onReply(const engineproto::Reply& r);                     // engine's tick, engine lock held
     void onStatus(const engineproto::Status& s);                   // the same
+    // The requests of an attached interface (PlayerWire.h), on its reader thread.
+    void ask(const std::shared_ptr<Client>& c, playerwire::Ask& a);
+    void edit(const playerwire::Ask& a, playerwire::Answer& r);
 
     Engine&                engine_;
     const PlaylistManager& playlist_;

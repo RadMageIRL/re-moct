@@ -5,6 +5,41 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0-dev.1-x.detach.3] - experimental, not released
+
+**An experiment on a branch of its own (`experimental-detachengine`), like the entry below it.**
+
+### Added (experimental)
+
+- **The RE-MOCT interface runs on an engine in another process:** `remoct-x attach`. All of it:
+  playlist, browser, library, equaliser, spectrum, covers, recording, podcasts. `Ctrl+Q` asks
+  whether to detach or to stop the engine. Detach, close the window or lose the terminal, and
+  the music goes on; attach again and it is there where it is by then.
+- **The media card, the media keys and Discord work with no interface there.** They are the
+  engine's, once, however many interfaces are attached. On Windows too.
+- **A CD plays on with no interface there** (tested with an imitation of a drive only).
+
+### Changed (experimental)
+
+- There is one interface and one description of a player that it works with; the small attached
+  view of x.detach.2 is gone.
+- The settings file may have several writers: each keeps what the others wrote.
+- The media card shows title and artist also when neither a scrobbler nor Discord is set up.
+- After the last track of a CD the player stops. On Linux the next track of a CD starts by
+  itself. A rip that is started while the disc plays no longer has the next track start.
+- The engine with no UI uses the saved station settings.
+- A terminal that takes no output for minutes no longer stops the playlist. x.detach.2 said so
+  too, but it held only for a test hook: the interface kept the engine waiting while it wrote.
+- A CD track that has just begun is no longer skipped. The end of the track before could be
+  signalled a second time.
+- On Windows, when many interfaces and commands arrive at the same moment, each gets in. One
+  that came second three times in a row was told that no engine is running.
+
+### Not in it
+
+- A rip, a conversion and a download belong to the interface they were started in and end with it.
+- An engine of x.detach.2 and an interface of this version do not work together, and say so.
+
 ## [1.7.0-dev.1-x.detach.2] - experimental, not released
 
 **An experiment on a branch of its own (`experimental-detachengine`). It is not part of the

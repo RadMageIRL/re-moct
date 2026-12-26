@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <memory>
 #include <map>
 #include <iosfwd>
@@ -286,6 +287,13 @@ struct DigiConfig {
     // yet. True when anything was read. For a moment when nothing holds a
     // reference into these lists: the top of a loop.
     bool adopt();
+    // Something was changed here and not saved. (The interface notes a recent
+    // track or a book in memory and leaves the writing to the end of the run; in
+    // the engine's own process the engine sees it there. An attached interface
+    // has to write it, or the engine never learns of it.)
+    bool unsaved() const { return known_ && serialize() != base_; }
+    // How often this process wrote the file. Any thread.
+    std::uint64_t saves() const { return saves_->load(); }
 
 private:
     std::string serialize() const;                 // the whole file as this process would write it
@@ -300,5 +308,6 @@ private:
     // again gives other bytes (Windows); an unchanged one keeps the ones it has.
     struct Blob { std::string plain, blob; };
     mutable std::map<std::string, Blob> blobs_;
+    std::shared_ptr<std::atomic<std::uint64_t>> saves_ = std::make_shared<std::atomic<std::uint64_t>>(0);
     std::shared_ptr<std::atomic<bool>> poked_ = std::make_shared<std::atomic<bool>>(false);   // (shared, so that the struct can be copied)
 };

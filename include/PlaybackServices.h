@@ -88,6 +88,10 @@ struct Notice {
         PlaylistLoaded,             // rows that a loader read in the background were installed
         EpisodeLeft,                // the podcast episode is no longer what plays. text: "ended" when it
                                     // played to its end (playback was stopped), "" when something else took over
+        CdOpenedAgain,              // a loaded disc that was closed is open again. text: the drive. It may be another disc
+        CdBusy,                     // the drive could not be opened; the disc is not known to be gone. text: the drive
+        CdGone,                     // the disc is gone; its rows were taken out. text: the drive. text2: "playing" when it was pulled out while it played
+        Last = CdGone,              // (the highest number: a client knows none above it)
     };
     Kind        kind;
     std::string text;               // free for the kind's own use (TrackCounted: the title)
@@ -124,6 +128,7 @@ public:
     void setEpisodeChapters(const std::string& url) { extras_.chapters = url; }
     const EpisodeExtras& episodeExtras() const { return extras_; }
     // A place in the episode was chosen by hand: no seek to a remembered one.
+    void tell(services::Notice n) { notice(std::move(n)); }        // the engine's own
     void episodeChosen() { episode_resume_pending_ = false; }
     void flushEpisode();                // write where it is now (at exit)
     // A track ended. True when it was the episode: it is marked as heard,
@@ -214,6 +219,7 @@ private:
     bool        book_resume_pending_ = false;
 
     scrobble::Rule                rule_;
+    bool                          nameless_said_ = false;
     std::vector<services::Notice> notices_;        // the newest 64; the last has the number notice_count_
     std::uint64_t                 notice_count_ = 0, taken_ = 0;
     unsigned long                 steps_ = 0;

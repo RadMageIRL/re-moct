@@ -30,6 +30,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 namespace platform::win {
@@ -84,9 +85,11 @@ public:
     Conn(HANDLE h, bool /*server_end*/) : h_(h) {
         rd_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         wr_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     }
     ~Conn() override {
         close();
+        if (reading_) { DWORD n = 0; CancelIoEx(h_, &rov_); GetOverlappedResult(h_, &rov_, &n, TRUE); }   // the system lets go of the buffer
         // The handle is closed and the pipe is NOT disconnected first: a
         // disconnect throws away what the other side has not read yet, and the
         // last thing written to a client is the sentence that says why it is
@@ -95,6 +98,7 @@ public:
         CloseHandle(h_);
         if (rd_) CloseHandle(rd_);
         if (wr_) CloseHandle(wr_);
+        if (stop_) CloseHandle(stop_);
     }
 
     bool send(const void* data, std::size_t len) override {
@@ -120,35 +124,50 @@ public:
         return true;
     }
 
+    // One read is always under way, into a buffer of this side's; a call waits
+    // for it no longer than it may and leaves it standing when nothing came. So
+    // data is given on at the moment it arrives. (The first version looked every
+    // 5 ms, which on Windows is a timer tick or two: 10 to 30 ms a round trip,
+    // nothing for a command line and too much for an interface.)
     int recv(void* out, std::size_t max, int timeout_ms) override {
-        const DWORD t0 = GetTickCount();
-        for (;;) {
+        if (have_ == 0) {
             if (closed_.load()) return -1;
-            DWORD avail = 0;
-            if (!PeekNamedPipe(h_, nullptr, 0, nullptr, &avail, nullptr)) return -1;     // the other side is gone
-            if (avail > 0) {
-                OVERLAPPED ov{}; ov.hEvent = rd_;
+            if (!reading_) {
+                rov_ = OVERLAPPED{}; rov_.hEvent = rd_;
                 ResetEvent(rd_);
-                DWORD n = 0;
-                const DWORD want = avail < max ? avail : static_cast<DWORD>(max);
-                if (!ReadFile(h_, out, want, nullptr, &ov) && GetLastError() != ERROR_IO_PENDING) return -1;
-                if (!GetOverlappedResult(h_, &ov, &n, TRUE) || n == 0) return -1;
-                return static_cast<int>(n);
+                if (!ReadFile(h_, buf_, sizeof buf_, nullptr, &rov_) && GetLastError() != ERROR_IO_PENDING) return -1;     // the other side is gone
+                reading_ = true;
             }
-            if (static_cast<int>(GetTickCount() - t0) >= timeout_ms) return 0;
-            Sleep(5);
+            const HANDLE what[2] = { rd_, stop_ };
+            const DWORD w = WaitForMultipleObjects(2, what, FALSE, timeout_ms < 0 ? 0 : static_cast<DWORD>(timeout_ms));
+            if (w == WAIT_TIMEOUT) return 0;
+            if (w != WAIT_OBJECT_0) return -1;                                    // closed from another thread
+            reading_ = false;
+            DWORD n = 0;
+            if (!GetOverlappedResult(h_, &rov_, &n, TRUE) || n == 0) return -1;
+            have_ = n; from_ = 0;
         }
+        const DWORD n = have_ < max ? have_ : static_cast<DWORD>(max);
+        std::memcpy(out, buf_ + from_, n);
+        from_ += n; have_ -= n;
+        return static_cast<int>(n);
     }
 
     void close() override {
         if (closed_.exchange(true)) return;
-        CancelIoEx(h_, nullptr);                                // wakes a write that waits
+        SetEvent(stop_);                                        // wakes a read that waits
+        CancelIoEx(h_, nullptr);                                // and a write
     }
 
 private:
     HANDLE            h_;
-    HANDLE            rd_ = nullptr, wr_ = nullptr;
+    HANDLE            rd_ = nullptr, wr_ = nullptr, stop_ = nullptr;
     std::atomic<bool> closed_ { false };
+    // The reading thread's own.
+    OVERLAPPED        rov_ {};
+    bool              reading_ = false;
+    DWORD             have_ = 0, from_ = 0;
+    char              buf_[16384];
 };
 
 class Listener final : public core::ILocalListener {

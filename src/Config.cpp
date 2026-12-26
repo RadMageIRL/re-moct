@@ -831,4 +831,5 @@ void DigiConfig::save() const {
     if (readWhole(dest, now)) seen_ = std::move(now);
     base_ = mine; known_ = true; behind_ = others;   // others' changes are in the file and not in memory: adopt() takes them over
     if (others) poked_->store(true);
+    saves_->fetch_add(1);
 }

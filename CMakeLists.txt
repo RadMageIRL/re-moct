@@ -68,8 +68,8 @@ set(REMOCT_SOURCES
     src/PlaybackServices.cpp      # experimental-detachengine: what is playing, the scrobble rule
     src/ScrobbleSender.cpp        # experimental-detachengine: the rule's decisions to Last.fm and ListenBrainz
     src/EngineServer.cpp          # experimental-detachengine: the engine, reachable by other processes of the same user
+    src/RemotePlayer.cpp          # experimental-detachengine: an engine in another process, as the interface sees it
     src/EngineCli.cpp             # experimental-detachengine: the command line as a client of a running engine
-    src/AttachView.cpp            # experimental-detachengine: a terminal view of a running engine (remoct-x attach)
     src/PlaylistManager.cpp
     src/LibraryScanner.cpp        # library slice 3: the [Library] section now drives it
     src/Config.cpp

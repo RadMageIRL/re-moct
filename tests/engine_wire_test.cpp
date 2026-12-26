@@ -79,7 +79,7 @@ static void test_commands() {
         Cmd c; CHECK(cmdOf(n.name, c) && c == n.cmd && std::string(nameOf(n.cmd)) == n.name);
         for (const CmdName& m : kCmdNames) CHECK(&n == &m || std::string(n.name) != m.name);
     }
-    CHECK(sizeof(kCmdNames) / sizeof(kCmdNames[0]) == 47);                     // one for every command of the protocol
+    CHECK(sizeof(kCmdNames) / sizeof(kCmdNames[0]) == 48);                     // one for every command of the protocol
     { Cmd c; CHECK(!cmdOf("", c) && !cmdOf("Play", c) && !cmdOf("play ", c) && !cmdOf("shutdown", c)); }
     CHECK(std::string(nameOf(static_cast<Cmd>(9999))).empty());
 
@@ -181,7 +181,7 @@ static void test_status() {
     s.stream = false; s.recording = true; s.playlist_revision = 99; s.play_generation = 1234567890123ULL;
     Status b; std::string why;
     CHECK(decodeStatus(encode(s), b, why));
-    CHECK(b.protocol == 1 && b.version == s.version && b.state == "playing" && b.path == s.path && b.title == s.title && b.artist == "Guest" && b.album == "Nights");
+    CHECK(b.protocol == engineproto::kProtocolVersion && b.version == s.version && b.state == "playing" && b.path == s.path && b.title == s.title && b.artist == "Guest" && b.album == "Nights");
     CHECK(b.position == 12.25 && b.duration == 240.0 && b.volume == 135 && b.shuffle && b.repeat == "all");
     CHECK(b.queue_length == 2 && b.playlist_length == 40 && b.playlist_index == 7 && !b.stream && b.recording);
     CHECK(b.playlist_revision == 99 && b.play_generation == 1234567890123ULL);
@@ -208,7 +208,7 @@ static void test_status() {
 static void test_hello_and_bye() {
     Hello h; std::string why;
     CHECK(decodeHello(hello("1.7.0-dev.1-x.detach.2", "remoct-x"), h, why) && h.protocol == engineproto::kProtocolVersion && h.version == "1.7.0-dev.1-x.detach.2" && h.app == "remoct-x");
-    CHECK(protocolMismatch(1, h, "engine").empty());
+    CHECK(protocolMismatch(engineproto::kProtocolVersion, h, "engine").empty());
     { Hello old; old.protocol = 1; old.version = "1.7.0";
       CHECK(protocolMismatch(2, old, "engine") == "the engine (1.7.0) is older: it speaks protocol 1, this side speaks 2"); }
     { Hello young; young.protocol = 3;

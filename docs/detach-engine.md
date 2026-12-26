@@ -22,6 +22,11 @@ A playback engine that owns the playback state and keeps playing when its termin
 away, with the terminal UI and a command line as clients. Standalone use stays one process
 and stays the default.
 
+**Where it stands:** the full RE-MOCT interface runs on an engine in another process
+(`remoct-x attach`). There is one interface, `UIManager`, and it knows a player only through
+`include/PlayerPort.h`; whether the engine is in its own process or in another one is decided
+by what the program puts behind that. See "The interface and its port".
+
 ## Why it is done in small steps
 
 Counted in the tree this branch started from: the UI calls 72 functions of the audio
@@ -36,7 +41,9 @@ for a key, then the work). There is no place to cut that with one stroke. So the
    (done: every start, every transport key, every change to the playlist and the queue; see
    below).
 4. Only then a local transport (named pipe, Unix socket), the command line, attach and detach
-   (built: see "Other processes" below; the attached view is a small one, and why is said there).
+   (done: see "Other processes" below).
+5. Everything else the UI did to the audio manager, as commands and as one record of state, and
+   the interface at the other end of the pipe (done: "The interface and its port").
 
 Each step leaves a program that passes the whole test suite and behaves as before when
 used standalone.
@@ -50,14 +57,14 @@ thread of the engine's own calls it every 10 ms in between.
 
 The audio manager's control side and the playlist were written for one control thread. So
 there is one lock: the UI thread holds it for its whole loop except while it waits for a
-key, a window callback that runs UI code during that wait takes it too, and the clock takes
+key and while it writes to the terminal (`UIManager::show`, the one way there; a terminal
+that takes nothing can keep a write waiting for minutes, and the music must not notice), a window callback that runs UI code during that wait takes it too, and the clock takes
 it for one tick. The audio callback takes no lock, as before.
 
 `REMOCT_X_CLOCK=off` in the environment leaves the clock thread off: the engine is then
 driven by the UI loop alone, as the program was before this step.
 
-Still driven by the UI loop only, because the code still lives in the UI: OS media control
-and Discord. Everything else that has to happen with nobody watching is the engine's (below).
+Nothing that has to happen while music plays is driven by the UI loop any more.
 
 ## The services
 
@@ -78,11 +85,9 @@ together inside the function and then used four times.
 **One rule per engine, none in a client.** The rule's state left the UI object. A client
 that comes or goes can neither run it a second time nor reset it.
 
-**What stays with a client**, and reads the engine's record: logins (they are dialogues),
-cover art, the OS media card, Discord, and every message to the user. The card and Discord
-are presentations of the record with art lookups of their own; with no client there is
-neither. That is a limit of this step and it is named here, not hidden: on Linux the card
-could live in the engine, on Windows it needs the program's window.
+**What stays with a client**: logins (they are dialogues), drawing covers, and every message
+to the user. The media card, Discord and the search for covers are the engine's: see "The
+media card and Discord".
 
 **What a podcast episode is, the engine knows itself.** It used to ask the UI through two
 hooks ("is an episode playing", "did an episode just end"); both are gone. An episode is a
@@ -115,9 +120,9 @@ scrobbles, which is the safe side.
 **Kept exactly:** every threshold, the junk filters, the three ways the same track becomes a
 new listen (a new play instance, repeat one, a stop in between), the three things that never
 scrobble (an episode, an unmatched CD track, a CD whose medium was assumed), and the wording
-of the log lines. Also kept, although it is an oddity: with no account and no Discord the
-function did nothing at all, so the OS media card gets no title then. That is how 1.6.5
-behaves; it is recorded as a finding and not changed here.
+of the log lines. One oddity is NOT kept: with no account and no Discord the old function did
+nothing at all, so the media card had no title then. In this build the card depends on its
+own switch and on nothing else.
 
 ## Step 3, as far as it goes: commands, status and events in one process
 
@@ -127,7 +132,7 @@ queue remove, queue clear, status; then volume by a step, play a row, play a fil
 and play a station, which were added later and took the next free numbers), a reply, and a
 status record. `validate()` is the one
 gate; every command passes it before the engine acts, also when the sender is in the same
-process. The protocol number is 1. A field or a command may be added; nothing is renamed.
+process. The protocol number is 2 (1 was the experiment before the attached interface). A field or a command may be added; nothing is renamed.
 
 - `Engine::execute(command)`: for a caller that holds the lock.
 - `Engine::post(command)`: from any thread. The command waits in a queue of at most 64 and is
@@ -181,15 +186,73 @@ in the UI used to tell the play-count trigger themselves), and a track that is q
 what was armed behind the playing one, so that a crossfade can not pass the queue by (one
 place did).
 
-**What the UI still does to the audio manager directly**, counted by making its reference
-`const` for one compile and putting it back: 54 places, none of them transport. The
-equaliser (14), the stream recorder (9), the CD drive (9), station settings (6), the output
-device (3), balance (3), ReplayGain (1), and a few latches it reads by taking them. These are
-settings and devices. They are the reason the full interface can not be put at the other
-end of a pipe yet.
+## The interface and its port
 
-A CD row is started through a hook the UI sets (`cd_reopen`), because the drive, its picker
-and the ripper are still the UI's. Without that hook the engine refuses CD rows.
+`UIManager` holds a `PlayerPort&` and nothing else of the player: it includes neither the
+audio manager nor the engine, so a direct access does not compile. The port has the names the
+interface always used, so its code reads as it did. Four kinds of things go through it:
+
+| | |
+|---|---|
+| **State** | some sixty readers. In the same process they read the audio manager at that moment; at the other end of a pipe they read a copy of `PlayerState`, one plain record the engine fills (`Engine::playerState`) |
+| **Commands** | the numbered ones of `EngineProtocol.h`, 48 now: beside transport the balance, speed, ReplayGain, equaliser, output device, station settings, the drive, the marks for episodes and books. Four carry more than a command can and are calls of their own: a recording's options, the disc titles, a change to the playlist, the list of devices |
+| **Notices** | things that happened once: a station that was reached or not or died, a recording that stopped, a play that was counted, a disc that was opened again, is busy or is gone. Each has a number and every client has its own place in the list, so each client sees each notice once and none takes it from another |
+| **The playlist** | read-only, and a gate for changes (`include/PlaylistGate.h`) |
+
+| Implementation | What is behind it |
+|---|---|
+| `include/LocalPlayer.h` | the engine in this process: the player as it always was |
+| `include/RemotePlayer.h`, `src/RemotePlayer.cpp` | an engine in another process of the same user |
+
+**How a remote interface is kept up to date.** It asks for one `frame` per pass of its loop,
+and only when the last one has come. A frame has the values that move, the rest of the record
+only when it changed since that client's last frame, the notices it has not seen, and the last
+2048 samples (16 bit) when a spectrum is on the screen. So an interface that stands still
+costs the engine nothing, a slow one gets fewer frames, and the audio thread is never
+involved. Between two frames the position goes on by the clock.
+
+**The playlist** is a copy. The engine's list has a revision, and the revision of its last
+change that was not "rows were added at the end": a copy that is not older than that fetches
+only the rows it lacks. A change is one request; the copy is right again when the call
+returns, so the interface's next line reads the new list, as it does in one process.
+
+**The settings file** has more than one writer now, so a save is a merge under a lock
+(`include/SettingsMerge.h`): what this process changed since it last agreed with the file goes
+in, by key and for lists by entry; what others wrote stays. With one writer the file is
+written byte for byte as before. An attached interface never writes what the engine owns
+(rows, volume, equaliser, play counts). **No secret goes over the pipe**: a login made in an
+interface reaches the engine through the file, in the protected form it has there.
+
+## The media card and Discord
+
+`include/Integrations.h`: one object per engine, none in an interface. So the card and the
+media keys work with no interface there, and one that comes or goes can neither double them
+nor take them away. It has a thread of its own: the engine's tick hands it a small record of
+facts and never waits for a session bus, for Discord's pipe or for a cover service. What the
+keys ask for comes back as commands. Both follow their own switches in the settings, as before.
+
+Finding a cover (`include/ArtFetch.h`: a file's own picture, a podcast's address, a station's
+song) is the engine's, once, for the card, for a recording and for an interface that shows it;
+drawing it is the interface's. On Windows the card belongs to a window: the player's own, or
+one the engine makes and never shows.
+
+## A CD
+
+The engine owns the drive for playback. Opening the loaded disc again after a stop (three
+tries, and the rule that tells a busy drive from an empty tray), taking away the rows of a
+disc that is gone, and noticing one that is pulled out are `Engine::openAgain` and
+`Engine::dropDisc`; the interface is told by notices. So a disc plays on with no interface
+there. Reading MusicBrainz, choosing a release and **ripping stay with the interface**: the
+ripper opens the drive itself, as it always did, and the interface tells the engine that a rip
+owns the drive. While it does, the media keys do nothing. If the interface dies in a rip, the
+engine is told by the end of the connection.
+
+Three things about a CD behaved otherwise in the program this branch started from, and are
+changed here: after the last track the player stayed "playing"; on Linux the next track of a
+disc did not start by itself; and a rip that was started while the disc played could have the
+next track start beside it.
+
+**None of this was tried with a real drive.** The tests use an imitation of one.
 
 ## Isolation from an installed RE-MOCT
 
@@ -205,15 +268,15 @@ installation. Every name it uses on the machine is defined once, in `include/App
 | Windows AppUserModelID, Start menu shortcut | `RE-MOCT`, `RE-MOCT.lnk` | `RE-MOCT-X`, `RE-MOCT-X.lnk` |
 | executable (also the name under which the window settings are kept) | `remoct` | `remoct-x` |
 | iHeart station list in the temporary folder | `re-moct-iheart-stations.json` | `re-moct-x-iheart-stations.json` |
-| IPC endpoints | none | prefix `remoct-x` (not built yet) |
+| the endpoint | none | `remoct-x` |
 
 It reads no settings of a normal installation and writes none.
 
-## Other processes: the endpoint, the wire, the command line, the attached view
+## Other processes: the endpoint, the wire, the command line, the attached interface
 
 ```text
 remoct-x (player)        remoct-x attach      remoct-x pause, status, queue ...
-  UI + engine in one         a view               one command, one answer
+  UI + engine in one      the same UI            one command, one answer
   process, as always           |                         |
         |                      +------------+------------+
         |                                   |
@@ -247,7 +310,13 @@ version), `cmd`, `reply`, `status`, `list`, and `bye`. On the wire a command has
 `volume_by` `shuffle` `repeat` `queue_add` `queue_remove` `queue_clear` `play_row`
 `play_path` `play_stream` `sleep` `mute_toggle` `add` `remove` `clear` `status`, and five
 that only make sense on a connection: `subscribe` `rows` `queue_list` `queue_save`
-`shutdown`.
+`shutdown`. The settings of the player and the drive have names of the same kind (`balance`,
+`eq_gain`, `cd_open`, ...).
+
+An attached interface says a few more (`include/PlayerWire.h`): `frame`, `edit` (a change to
+the playlist), `record`, `devices`, `cover` (in pieces of 256 KB), `disc_titles`,
+`settings_changed`, `settings_write`; it is answered with `frame` and `answer`. Every field of
+the state record is named once in that file, and writing and reading walk the same list.
 
 A field that is not known is ignored, so that a newer side can say more. A known field of
 the wrong type is an error, and every command passes the same validator as a command from
@@ -279,8 +348,8 @@ It ends when a client says `shutdown`, or on SIGTERM or SIGINT (Ctrl+C in the fo
 SIGHUP is ignored. At its end it writes the session as the player does: playlist, current
 row, volume, modes, and where a book or an episode is.
 
-What it does not have, because these are still the UI's: the OS media card and media keys,
-Discord, cover art, and anything about a CD in the drive. A CD row is refused.
+It has the media card, the media keys and Discord, a CD plays on it, and it writes the session
+half a minute after a change too, so that an engine that is killed loses little.
 
 ### The command line
 
@@ -300,7 +369,7 @@ file that happens to be called `play` is still reachable as `./play`.
 | `queue next SOURCE` | after the current track, then on with the playlist |
 | `queue list [--json]`, `queue remove N`, `queue clear`, `queue save FILE` | the playlist; N as the list shows it |
 | `shutdown` | end the engine in order |
-| `attach` | the view below |
+| `attach` | the interface on the running engine, see below |
 
 "The queue" on the command line is the playlist: what is lined up, in order. RE-MOCT's own
 smaller queue ("play this next") is `queue next`.
@@ -326,24 +395,25 @@ that is refused counts nothing.
 | 5 | the engine speaks another protocol |
 | 6 | the engine did not answer in time |
 
-### The attached view: `remoct-x attach`
+### The interface on a running engine: `remoct-x attach`
 
-A small terminal client: what plays, the position, the playlist, the transport keys
-(`Space` `s` `n` `p` `[` `]` `-` `=` `r` `z`, `Enter` on a row, `Del`). `d` detaches: the
-view ends, the music goes on. `Ctrl+Q` asks: detach and continue playback, stop playback
-and exit (which ends the engine), or cancel. A terminal that goes away is a detach.
-Several views and any number of command lines can be attached at once; each is told when
-the situation changes.
+The RE-MOCT interface, all of it, on the engine that is running for this user. It picks up
+what plays: the playlist and its row, the place in the track, the modes, volume and equaliser,
+a loaded disc, an episode with its picture and chapters.
 
-**It is not the RE-MOCT interface, and it says so on its first line.** The full interface
-holds the engine in its own process and still calls the audio manager at 54 places for
-things that are no transport (the equaliser, the recorder, the drive, the output device).
-Until those are commands too, it can not be put at the other end of a pipe. So:
+- **`Ctrl+Q` asks**: `D` detaches (the interface ends, the music goes on), `S` stops the engine
+  and ends, `Esc` stays. In the player `Ctrl+Q` ends the player, as always, and nothing is left
+  running.
+- A terminal that goes away, a window that is closed, an interface that is killed: the engine
+  has one client less and plays on.
+- The engine ends or is lost: the interface restores the terminal, says why and ends with exit
+  code 3.
+- Several interfaces and command lines can be attached at once, to an engine with no UI and to
+  a player alike. Each shows what the others do.
 
-- the player (`remoct-x`) is as it always was, with its engine inside. Quitting it stops
-  the music; nothing is left running;
-- playback that outlives a terminal is `remoct-x --daemon` with the command line and the
-  attached view.
+What is the interface's own is lost with it: which pane is open, a search, the album that was
+looked up for a CD (its titles stay in the rows and with the engine), the name of the
+equaliser preset, a download, a conversion and a rip that were running in it.
 
 ## Test hooks of this build
 
@@ -352,12 +422,26 @@ Until those are commands too, it can not be put at the other end of a pipe. So:
 | `REMOCT_X_CLOCK=off` | the engine's clock thread is not started; the UI loop drives the engine alone, as before step 1 |
 | `REMOCT_X_NO_ENDPOINT=1` | the player opens no endpoint: no other process can reach it, and a second one is not turned away. A player as it was before the endpoint existed |
 | `REMOCT_X_ENDPOINT=<name>` | another name for the endpoint (letters, digits, `-`, `_`): a test's engine beside a real one |
-| `REMOCT_X_STALL=<after>,<for>` | `<after>` seconds into the run the UI thread stands still for `<for>` seconds with the lock given up. What the log shows in between was done without the UI |
+| `REMOCT_X_LEAVE=stop` | an attached interface does not ask at `Ctrl+Q`: it stops the engine and ends, so that a test made for the player runs unchanged on it |
+| `REMOCT_X_SCREEN=<file>` | what is on the screen is written there as text twice a second (a window on Windows can not be read from outside) |
+| `REMOCT_X_STALL=<after>,<for>` | `<after>` seconds into the run the UI thread stands still for `<for>` seconds with the lock given up. What the log shows in between was done without the UI. It is not what a blocked terminal does: that is tested with a real one |
 
-## Not built yet
+### A build that can not be heard
 
-OS media control and Discord are still driven by the UI loop, and so is everything about a
-CD in the drive; an engine with no UI has none of them. The full interface as a client of
-an engine in another process is not built: what stands in the way is counted above.
-A future web front end is an idea only; the command and event interface is to be kept
-open for it (versioned, fields added and never renamed), and nothing of it is built.
+Muted is not silent: a test at volume 0 still opens and closes the sound device, and a hundred
+of them in a row disturb whatever else is playing. Tests are run from a build that has only
+miniaudio's silent device in it. No source changes for it:
+
+    cmake -S . -B build-x-silent -G Ninja -DREMOCT_PDCURSES=ON \
+      -DCMAKE_C_FLAGS="-DMA_ENABLE_ONLY_SPECIFIC_BACKENDS -DMA_ENABLE_NULL" \
+      -DCMAKE_CXX_FLAGS="-DMA_ENABLE_ONLY_SPECIFIC_BACKENDS -DMA_ENABLE_NULL"
+
+The silent device runs at the speed of the clock, so positions, track changes and scrobbles are
+real. What it does not show is anything about a real device: exclusive mode, a device that is
+unplugged, the sound itself.
+
+## Not built
+
+Starting an engine by itself when a command finds none. Asking an engine to rip or to convert:
+both run in the interface that was asked. A web front end is an idea only; the interface to
+the engine is versioned and kept open for one, and nothing of it is built.

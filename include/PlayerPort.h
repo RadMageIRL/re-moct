@@ -101,10 +101,14 @@ public:
     // False when the engine is gone; `why` in a sentence. In-process: always there.
     virtual bool alive() const { return true; }
     virtual std::string lostWhy() const { return {}; }
+    // Remote only: end the engine too. In-process it ends with this program.
+    virtual bool shutdownEngine() { return false; }
 
     // ── The engine's lock (in-process only) ─────────────────────────────────
     virtual void lock()   {}
     virtual void unlock() {}
+    virtual int  letGo()       { return 0; }       // altogether; says how often it was held
+    virtual void takeBack(int) {}
     struct Guard {
         explicit Guard(PlayerPort& p) : p_(p) { p_.lock(); }
         ~Guard() { p_.unlock(); }
@@ -112,10 +116,10 @@ public:
     private: PlayerPort& p_;
     };
     struct Release {
-        explicit Release(PlayerPort& p) : p_(p) { p_.unlock(); }
-        ~Release() { p_.lock(); }
+        explicit Release(PlayerPort& p) : p_(p), n_(p.letGo()) {}
+        ~Release() { p_.takeBack(n_); }
         Release(const Release&) = delete; Release& operator=(const Release&) = delete;
-    private: PlayerPort& p_;
+    private: PlayerPort& p_; int n_;
     };
 
     // True on a thread of the engine's own. For the "nothing draws here" guard.
@@ -140,9 +144,6 @@ public:
     // Where the book or episode that plays is, written now: this interface ends
     // and the player with it. Remote: nothing, the player goes on.
     virtual void endOfPlayer() = 0;
-    // What the engine asks an interface in its own process. Remote: ignored.
-    virtual void setHooks(std::function<bool(const std::string& drive)> cd_reopen) = 0;
-    virtual void clearHooks() = 0;
 
     // The old setters, said as commands. One line each, so that the interface's
     // code reads as it did.
@@ -163,6 +164,11 @@ public:
     // The drive. closeCD(true) also forgets a track end that is waiting.
     bool openCD(const std::string& drive) {
         engineproto::Command k; k.cmd = engineproto::Cmd::CdOpen; k.text = drive;
+        return execute(k).result == engineproto::Result::Ok;
+    }
+    // The loaded disc, closed by a stop: open it again. False: a notice says why.
+    bool openCDAgain(const std::string& drive) {
+        engineproto::Command k; k.cmd = engineproto::Cmd::CdOpenAgain; k.text = drive;
         return execute(k).result == engineproto::Result::Ok;
     }
     void closeCD(bool forget_track_end = false) { command(engineproto::Cmd::CdClose, 0.0, -1, forget_track_end); }

@@ -67,6 +67,10 @@ static void rule() {
     CHECK(merge("book=/a|b.m4b|10\n", "book=/c.m4b|0\nbook=/a|b.m4b|10\n", "book=/a|b.m4b|77.5\n", false) == "book=/c.m4b|0\nbook=/a|b.m4b|77.5\n");
     CHECK(merge("stat=/a|3|100\n", "stat=/a|3|100\nstat=/b|1|5\n", "stat=/a|4|200\n", false) == "stat=/a|4|200\nstat=/b|1|5\n");
     CHECK(merge("pod_ep=x\t5\t0\npod_ep=y\t1\t0\n", "pod_ep=x\t5\t1\npod_ep=y\t1\t0\n", "pod_ep=x\t5\t0\npod_ep=y\t9\t0\n", false) == "pod_ep=x\t5\t1\npod_ep=y\t9\t0\n");
+    // Both sides changed one entry: it stands once, and mine is what stands.
+    CHECK(merge("book=/a|10\n", "book=/a|20\n", "book=/a|30\n", false) == "book=/a|20\n");
+    CHECK(merge("pod_ep=x\t1\t0\n", "pod_ep=x\t2\t0\n", "pod_ep=x\t3\t1\n", false) == "pod_ep=x\t2\t0\n");
+    CHECK(merge("station=u\tA\n", "station=u\tB\n", "station=u\tC\n", false) == "station=u\tB\n");
     // What the engine owns, an attached interface does not write, whatever it has.
     for (const char* k : { "track", "stat", "playlist_current", "volume", "repeat_mode", "shuffle", "eq_enabled", "eq_0", "eq_9" }) {
         const std::string key = k;
@@ -139,6 +143,11 @@ static void twoHolders(const std::string& conf) {
     ui.removeFavTrack("/f1"); ui.save();
     engine.poke(); CHECK(engine.adopt()); CHECK(engine.fav_tracks.size() == 1 && engine.fav_tracks[0] == "/f2");
     engine.save(); CHECK(!hasLine(readFile(conf), "fav=/f1"));
+    // What is noted in memory only is known to be unwritten, and nothing else is.
+    CHECK(!ui.unsaved()); ui.addAudiobook("/new.m4b"); CHECK(ui.unsaved()); ui.save(); CHECK(!ui.unsaved()); CHECK(hasLine(readFile(conf), "book=/new.m4b|0"));
+    engine.poke(); engine.adopt(); CHECK(engine.isSavedBook("/new.m4b")); engine.setBookPos("/new.m4b", 31.5); engine.save();
+    ui.poke(); ui.adopt(); CHECK(ui.bookPos("/new.m4b") == 31.5); ui.save(); CHECK(hasLine(readFile(conf), "book=/new.m4b|31.5"));
+    { DigiConfig fresh; fresh.addFavTrack("/x"); CHECK(!fresh.unsaved()); }                     // it never had the file: nothing to say
     // A login made in the interface reaches the engine through the file; a logout too.
     ui.listenbrainz_token = "tok"; ui.lastfm_session = "ses"; ui.save();
     engine.poke(); CHECK(engine.adopt()); CHECK(engine.listenbrainz_token == "tok" && engine.lastfm_session == "ses");

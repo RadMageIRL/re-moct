@@ -44,6 +44,7 @@
 #include "EngineProtocol.h"
 #include "Integrations.h"        // Facts and StationCover only: the engine calls it through the three functions below
 #include "PlaybackServices.h"
+#include "PlayerState.h"
 #include "PlaylistEdit.h"
 
 #include <atomic>
@@ -65,26 +66,29 @@ public:
     Engine& operator=(const Engine&) = delete;
 
     // ── The engine lock ──────────────────────────────────────────────────────
-    void lock()   { mtx_.lock(); }
-    void unlock() { mtx_.unlock(); }
+    void lock()   { mtx_.lock(); if (depth_++ == 0) owner_.store(std::this_thread::get_id()); }
+    void unlock() { if (--depth_ == 0) owner_.store(std::thread::id{}); mtx_.unlock(); }
+    // Gives it up altogether, however often this thread holds it (not at all is
+    // allowed too), and takes it back as often.
+    int  letGo() {
+        if (owner_.load() != std::this_thread::get_id()) return 0;
+        const int n = depth_;
+        for (int i = 0; i < n; ++i) unlock();
+        return n;
+    }
+    void takeBack(int n) { for (int i = 0; i < n; ++i) lock(); }
     struct Guard {                               // holds it for a scope
         explicit Guard(Engine& e) : e_(e) { e_.lock(); }
         ~Guard() { e_.unlock(); }
         Guard(const Guard&) = delete; Guard& operator=(const Guard&) = delete;
     private: Engine& e_;
     };
-    struct Release {                             // gives it up for a scope (the wait for a key)
-        explicit Release(Engine& e) : e_(e) { e_.unlock(); }
-        ~Release() { e_.lock(); }
+    struct Release {                             // gives it up for a scope (the wait for a key, a write to the terminal)
+        explicit Release(Engine& e) : e_(e), n_(e.letGo()) {}
+        ~Release() { e_.takeBack(n_); }
         Release(const Release&) = delete; Release& operator=(const Release&) = delete;
-    private: Engine& e_;
+    private: Engine& e_; int n_;
     };
-
-    // ── A hook of the presentation layer (optional) ─────────────────────────
-    // Asked before a CD track is started: is the disc in `drive` there (open it
-    // if it has to be)? The CD and its picker are the UI's; without this hook
-    // the engine refuses CD rows.
-    std::function<bool(const std::string& drive)> cd_reopen;
 
     // ── The system around the engine (Integrations.h), set by the program ───
     // Given the facts at every look of the services; must copy and return.
@@ -95,6 +99,10 @@ public:
     Integrations::Facts facts() const;                      // the caller holds the lock
     // From the integrations' thread: the cover for the recorder's current cut. Takes the lock.
     void recorderArt(const std::string& raw_now_playing, const std::vector<std::uint8_t>& bytes);
+    // The disc of `drive` was closed by a stop: open it for a play, a rip or a
+    // lookup. True: it is open. On false a notice says why, and when the tray is
+    // known to be empty the disc's rows are gone. May take most of a second.
+    bool openAgain(const std::string& drive);
     // A rip owns the drive (Cmd::CdQuietReader to Cmd::CdRipEnds).
     bool ripActive() const { return rip_active_; }
 
@@ -112,6 +120,15 @@ public:
     // sameSituation): state, track, row, volume, modes, queue. Not for the
     // position, which is asked for.
     std::function<void(const engineproto::Status&)> on_status;
+
+    // Everything an interface shows of the player, and the last samples for its
+    // spectrum. The caller holds the lock.
+    PlayerState playerState();
+    int copySamples(float* dst, int n) { return audio_.copySamples(dst, n); }
+    // The settings file (set by the program): its number, which moves when anybody
+    // wrote it; somebody else wrote it; write what is unwritten now.
+    std::function<std::uint64_t()> settings_revision;
+    std::function<void()>          settings_changed, settings_write;
 
     // The services of the engine: what is playing, the scrobble rule. One per
     // engine, none in a client. Used with the lock held.
@@ -156,7 +173,7 @@ private:
     void onPreloadNext();                        // after a crossfade swap: account for what it consumed
     void onTrackEnd();                           // a track ended: account, or start the next
     void playPath(const std::string& path);
-    bool startRow(const std::string& path, engineproto::Reply& r);   // a playlist or queue row, CD rows through cd_reopen
+    bool startRow(const std::string& path, engineproto::Reply& r);   // a playlist or queue row, CD rows through openAgain
     void playNamed(const std::string& text, engineproto::Reply& r, bool start);
     void queueNamed(const std::string& text, engineproto::Reply& r);
     std::mutex                       q_mtx_;          // only for the command queue, never held with work
@@ -167,10 +184,13 @@ private:
     AudioManager&    audio_;
     PlaylistManager& playlist_;
     std::recursive_mutex mtx_;
+    int                  depth_ = 0;              // how often the holder holds it; only the holder looks
+    std::atomic<std::thread::id> owner_ {};
     PlaybackServices services_;
     PlaylistEdit     edit_;
     std::vector<AudioManager::DeviceInfo> devices_;    // the last list given
     bool             rip_active_ = false;
+    void dropDisc(const std::string& drive, bool while_playing);       // its rows, its place in the queue, and word of it
     std::chrono::steady_clock::time_point last_services_at_ {};
 
     // UI-thread mirrors no more: the engine owns what is armed (see NextArm.h

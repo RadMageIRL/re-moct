@@ -308,6 +308,15 @@ void PlaybackServices::tick(long now) {
     if (!store_->servicesWanted()) return;
     ++steps_;
     const nowplaying::Record rec = nowPlaying();
+    // Said once in the log: something plays that has no artist or no title (an ad
+    // break, a file without tags). A station whose line can not be split is no news.
+    if (!nameless_said_ && rec.kind != nowplaying::Kind::Nothing && !rec.named) {
+        const std::string line = audio_.streamMode() ? audio_.streamNowPlaying() : std::string("(file)");
+        if (!audio_.streamMode() || line.find(" - ") != std::string::npos) {
+            nameless_said_ = true;
+            Log::write("scrob", "skip: empty artist/track (radio=" + std::to_string(rec.radio ? 1 : 0) + ") np=\"" + line + "\"");
+        }
+    }
     for (const scrobble::Decision& d : rule_.step(rec, now)) {
         if (d.what == scrobble::Decision::What::AssumedDisc) {
             notice({ services::Notice::Kind::AssumedDiscNotScrobbled, "", "", "" });

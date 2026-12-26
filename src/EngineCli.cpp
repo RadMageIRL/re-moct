@@ -3,7 +3,6 @@
 #include "EngineCli.h"
 
 #include "CuePath.h"
-#include "AttachView.h"
 #include "EngineLink.h"
 #include "StringUtils.h"
 
@@ -203,11 +202,13 @@ const char* usage() {
         "  sleep MINUTES                stop after that long (0: no sleep timer)\n"
         "  mute                         sound off or on again\n"
         "  shutdown                     end the engine in order\n"
-        "  attach                       a view of the running engine in this terminal: what plays, the\n"
-        "                               playlist, the transport keys; leaving it does not stop the music\n"
+        "  attach                       the RE-MOCT interface on the running engine; Ctrl+Q then D leaves\n"
+        "                               it and the music goes on\n"
         "Exit codes: 0 done, 1 refused, 2 wrong call, 3 no engine, 4 engine already running,\n"
         "            5 another protocol, 6 no answer.\n";
 }
+
+int connect(Link& l, const std::string& endpoint, const std::string& version) { return open(l, endpoint, version); }
 
 int run(int argc, char** argv, const std::string& endpoint, const std::string& version) {
     std::vector<std::string> a;
@@ -220,7 +221,7 @@ int run(int argc, char** argv, const std::string& endpoint, const std::string& v
 
     if (word == "attach") {
         if (a.size() != 1) return usageError("'attach' takes no value");
-        return attachview::run(endpoint, version);
+        return kIsAttach;                     // the interface itself: the program goes on with it (main.cpp)
     }
 
     // First the call is read, whole. What can be seen to be wrong in it is said

@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 
 struct PlaylistEntry {
     std::string path;
@@ -73,7 +74,7 @@ public:
                 ++i;
             }
         }
-        if (removed) ++content_rev_;   // membership changed; see contentRevision()
+        if (removed) { ++content_rev_; touched(); }   // membership changed; see contentRevision()
         if (old_current >= removed_before)
             current_ = old_current - removed_before;
         else
@@ -143,12 +144,37 @@ public:
     //
     // A dedup'd add is not a change: those paths return early, above the bump.
     std::uint64_t contentRevision() const { return content_rev_; }
+
+    // ── Has anything of the rows changed? (experimental-detachengine, F3) ────
+    // The other question, for a copy of this list in another process:
+    // rowsRevision() moves with EVERY change of the rows (order and titles too).
+    // rowsBase() is its value at the last change that was not "rows were added at
+    // the end": a copy that is not older than that needs only the rows it lacks.
+    std::uint64_t rowsRevision() const  { return rows_rev_; }
+    std::uint64_t rowsBase() const      { return rows_base_; }
+    std::uint64_t queueRevision() const { return queue_rev_; }
+    // Make this list a copy of another process's. For such a copy only: nothing
+    // is read from disk, no callback fires, and nothing else may change it.
+    struct CopyFacts {
+        std::size_t current = 0; bool shuffle = false; RepeatMode repeat = RepeatMode::Off; int sort = 0;
+        std::uint64_t content_rev = 0;
+    };
+    void copyFacts(const CopyFacts& f) {
+        current_ = f.current; shuffle_ = f.shuffle; repeat_ = f.repeat; content_rev_ = f.content_rev;
+        sort_mode_ = f.sort >= 0 && f.sort <= 4 ? static_cast<SortMode>(f.sort) : SortMode::None;
+    }
+    void copyRows(std::size_t from, std::vector<PlaylistEntry> rows) {      // everything from row `from` on is replaced
+        entries_.resize(std::min(from, entries_.size()));
+        for (auto& e : rows) entries_.push_back(std::move(e));
+    }
+    void copyQueue(std::vector<PlaylistEntry> q) { play_queue_.assign(std::make_move_iterator(q.begin()), std::make_move_iterator(q.end())); }
+
     // index identity for seek/auto-advance; UI "playing row" is UIManager::nowPlayingRow().
     std::size_t current() const { return current_; }
     const PlaylistEntry&              at(std::size_t i) const { return entries_.at(i); }
     const std::vector<PlaylistEntry>& entries()         const { return entries_; }
     void setDisplayTitle(std::size_t i, const std::string& t) {
-        if (i < entries_.size()) entries_[i].display_title = t;
+        if (i < entries_.size()) { entries_[i].display_title = t; touched(); }
     }
 
     // Sort
@@ -199,12 +225,13 @@ public:
     std::optional<PlaylistEntry> queuePop();        // take front, remove it
     const PlaylistEntry&       queueAt(int i) const { return play_queue_.at((size_t)i); }
     void                       queueRemoveAt(int i);
-    void                       queueClear()        { play_queue_.clear(); }
+    void                       queueClear()        { play_queue_.clear(); ++queue_rev_; }
 
     template<typename Pred>
     void queueRemoveIf(Pred pred) {
         auto it = std::remove_if(play_queue_.begin(), play_queue_.end(), pred);
         play_queue_.erase(it, play_queue_.end());
+        ++queue_rev_;
     }
 
     static bool isSupportedAudio(const std::string& path);
@@ -221,6 +248,8 @@ private:
     std::function<void(RepeatMode)> on_repeat_change_;   // see setRepeatChanged
     std::vector<PlaylistEntry> entries_;
     std::uint64_t content_rev_ = 0;   // see contentRevision()
+    std::uint64_t rows_rev_ = 0, rows_base_ = 0, queue_rev_ = 0;   // see rowsRevision()
+    void touched(bool added_at_the_end = false) { ++rows_rev_; if (!added_at_the_end) rows_base_ = rows_rev_; }
     std::size_t current_ = 0;
     RepeatMode  repeat_  = RepeatMode::Off;
     bool        shuffle_ = false;

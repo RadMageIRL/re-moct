@@ -148,6 +148,7 @@ std::size_t PlaylistManager::addIndexedTrack(const std::string& path,
     entry.duration_sec  = duration_sec;
     entries_.push_back(std::move(entry));
     ++content_rev_;                 // membership changed; see contentRevision()
+    touched(true);
     rebuildShuffleOrder();
     return entries_.size() - 1;
 }
@@ -174,7 +175,7 @@ std::size_t PlaylistManager::addStream(const std::string& url, const std::string
     // No populateMetadata() - there is no local file to read tags from.
     for (std::size_t i = 0; i < entries_.size(); ++i)
         if (entries_[i].path == url) {                 // dedup by URL
-            if (!title.empty()) entries_[i].display_title = title;  // refresh label on re-add (rename)
+            if (!title.empty() && entries_[i].display_title != title) { entries_[i].display_title = title; touched(); }  // refresh label on re-add (rename)
             return i;
         }
     PlaylistEntry entry;
@@ -183,6 +184,7 @@ std::size_t PlaylistManager::addStream(const std::string& url, const std::string
     entry.duration_sec  = 0;                        // live stream - continuous
     entries_.push_back(std::move(entry));
     ++content_rev_;                 // membership changed; see contentRevision()
+    touched(true);
     rebuildShuffleOrder();
     return entries_.size() - 1;
 }
@@ -210,6 +212,7 @@ std::size_t PlaylistManager::addTrack(const std::string& path) {
     populateMetadata(entry);
     entries_.push_back(std::move(entry));
     ++content_rev_;                 // membership changed; see contentRevision()
+    touched(true);
     rebuildShuffleOrder();
     return entries_.size() - 1;
 }
@@ -223,6 +226,7 @@ std::size_t PlaylistManager::addCDTrack(const std::string& fake_path,
     e.duration_sec  = duration_sec;
     entries_.push_back(e);
     ++content_rev_;                 // membership changed; see contentRevision()
+    touched(true);
     rebuildShuffleOrder();
     return entries_.size() - 1;
 }
@@ -296,6 +300,7 @@ void PlaylistManager::removeAt(std::size_t index) {
     if (index >= entries_.size()) return;
     entries_.erase(entries_.begin() + (std::ptrdiff_t)index);
     ++content_rev_;                 // membership changed; see contentRevision()
+    touched();
     if (current_ > index) --current_;              // deleted above playing -> shift its index down
     if (current_ >= entries_.size() && !entries_.empty())
         current_ = entries_.size() - 1;            // clamp if playing was last (or was deleted)
@@ -305,6 +310,7 @@ void PlaylistManager::removeAt(std::size_t index) {
 void PlaylistManager::clear() {
     entries_.clear();
     ++content_rev_;                 // membership changed; see contentRevision()
+    touched();
     current_ = 0;
     shuffle_order_.clear();
 }
@@ -312,6 +318,7 @@ void PlaylistManager::clear() {
 void PlaylistManager::moveUp(std::size_t index) {
     if (index == 0 || index >= entries_.size()) return;
     std::swap(entries_[index], entries_[index - 1]);
+    touched();
     // Keep current_ tracking the same track
     if (current_ == index)          current_ = index - 1;
     else if (current_ == index - 1) current_ = index;
@@ -321,6 +328,7 @@ void PlaylistManager::moveUp(std::size_t index) {
 void PlaylistManager::moveDown(std::size_t index) {
     if (index + 1 >= entries_.size()) return;
     std::swap(entries_[index], entries_[index + 1]);
+    touched();
     if (current_ == index)          current_ = index + 1;
     else if (current_ == index + 1) current_ = index;
     rebuildShuffleOrder();
@@ -416,18 +424,21 @@ bool PlaylistManager::selectAt(std::size_t index) {
 
 void PlaylistManager::queueAdd(const PlaylistEntry& e) {
     play_queue_.push_back(e);
+    ++queue_rev_;
 }
 
 std::optional<PlaylistEntry> PlaylistManager::queuePop() {
     if (play_queue_.empty()) return std::nullopt;
     PlaylistEntry e = play_queue_.front();
     play_queue_.pop_front();
+    ++queue_rev_;
     return e;
 }
 
 void PlaylistManager::queueRemoveAt(int i) {
     if (i < 0 || i >= (int)play_queue_.size()) return;
     play_queue_.erase(play_queue_.begin() + i);
+    ++queue_rev_;
 }
 
 // Strip line breaks (and other C0 controls) from a single field before it is
@@ -686,6 +697,7 @@ int PlaylistManager::loadPlaylist(const std::string& path) {
 void PlaylistManager::sortBy(SortMode mode) {
     if (entries_.empty()) return;
     sort_mode_ = mode;
+    touched();
     // Remember which track is current so we can restore it after sort
     std::string current_path = entries_[current_].path;
 
@@ -811,6 +823,7 @@ bool PlaylistManager::drainPending() {
         if (indexOfPath(e.path) == std::string::npos) {
             entries_.push_back(std::move(e));
             ++content_rev_;         // membership changed; see contentRevision()
+            touched(true);
         }
     }
     rebuildShuffleOrder();

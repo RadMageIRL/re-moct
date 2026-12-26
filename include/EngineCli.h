@@ -12,6 +12,8 @@
 // A file or a folder that happens to be called `play` or `status` is still
 // reachable as `./play`.
 
+#include "EngineLink.h"
+
 #include <string>
 
 namespace enginecli {
@@ -25,6 +27,7 @@ enum : int {
     kAlreadyRunning = 4,    // an engine is already running (for the calls that start one)
     kProtocol       = 5,    // the engine speaks another protocol; the message says which side is older
     kTimeout        = 6,    // the engine did not answer in time
+    kIsAttach       = -1,   // no exit code: "attach" was asked for, and the caller runs the interface
 };
 
 // True when `word` as the first word of the command line makes the call a
@@ -33,6 +36,9 @@ bool isClientCommand(const std::string& word);
 
 // Runs the command in argv[1..]. `endpoint` is the engine's name on this system.
 int run(int argc, char** argv, const std::string& endpoint, const std::string& version);
+
+// Connects and says hello. kOk, or the exit code, with the sentence on standard error.
+int connect(enginelink::Link& link, const std::string& endpoint, const std::string& version);
 
 // The engine's name on this system: the build's own, or the one in
 // REMOCT_X_ENDPOINT when that is a plain name (a test's engine beside a real one).

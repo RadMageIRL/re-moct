@@ -814,6 +814,119 @@ if(WIN32)
     set_tests_properties(engine_server_test PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77)
 endif()
 
+# remote_player_test (experimental-detachengine, F3): the interface's two players
+# side by side, on both systems. Skipped (77) where there is no audio device.
+if(WIN32)
+    set(ENGINE_PLATFORM_SOURCES
+        ${CMAKE_SOURCE_DIR}/src/platform/win/LocalEndpointWin.cpp
+        ${CMAKE_SOURCE_DIR}/src/platform/win/PluginLoaderWin.cpp
+        ${CMAKE_SOURCE_DIR}/src/platform/win/HttpWinInet.cpp
+        ${CMAKE_SOURCE_DIR}/src/platform/win/CdIoWin.cpp)
+    set(ENGINE_PLATFORM_LIBS wininet winmm ole32 advapi32)
+else()
+    set(ENGINE_PLATFORM_SOURCES
+        ${CMAKE_SOURCE_DIR}/src/platform/linux/LocalEndpointUnix.cpp
+        ${CMAKE_SOURCE_DIR}/src/platform/linux/PluginLoaderPosix.cpp
+        ${CMAKE_SOURCE_DIR}/src/platform/linux/HttpCurl.cpp
+        ${CMAKE_SOURCE_DIR}/src/platform/linux/CdIoSgIo.cpp)
+    set(ENGINE_PLATFORM_LIBS remoct_curl pthread dl m)
+endif()
+add_executable(remote_player_test
+    remote_player_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/RemotePlayer.cpp
+    ${CMAKE_SOURCE_DIR}/src/Engine.cpp
+    ${CMAKE_SOURCE_DIR}/src/PlaybackServices.cpp
+    ${CMAKE_SOURCE_DIR}/src/EngineServer.cpp
+    ${CMAKE_SOURCE_DIR}/src/AudioManager.cpp
+    ${CMAKE_SOURCE_DIR}/src/PlaylistManager.cpp
+    ${CMAKE_SOURCE_DIR}/src/StreamRecorder.cpp
+    ${CMAKE_SOURCE_DIR}/src/MuxWriter.cpp
+    ${CMAKE_SOURCE_DIR}/src/Mp3Encoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/OpusRipEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/M4aEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/LocalFileSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/PluginSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/PluginHostServices.cpp
+    ${CMAKE_SOURCE_DIR}/src/PluginHost.cpp
+    ${CMAKE_SOURCE_DIR}/src/CDSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/AacDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/OpusDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/WavPackDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/VorbisDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/CustomBackends.cpp
+    ${CMAKE_SOURCE_DIR}/src/Mp4Chapters.cpp
+    ${CMAKE_SOURCE_DIR}/src/Log.cpp
+    ${ENGINE_PLATFORM_SOURCES}
+)
+target_include_directories(remote_player_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib
+    ${FDKAAC_INCLUDE} ${OPUS_INCLUDE} ${OPUS_INCLUDE}/opus ${WAVPACK_INCLUDE} ${VORBIS_INCLUDE}
+    ${TAGLIB_INCLUDE_DIRS} ${LAME_INCLUDE} ${EBUR128_INCLUDE})
+target_compile_definitions(remote_player_test PRIVATE UNICODE _UNICODE)
+target_link_libraries(remote_player_test PRIVATE
+    ${TAGLIB_LIBRARIES} ${FDKAAC_LIB} ${OPUSENC_LIB} ${OPUSFILE_LIB} ${OPUS_LIB}
+    ${VORBISFILE_LIB} ${VORBIS_LIB} ${OGG_LIB} ${LAME_LIB} ${EBUR128_LIB}
+    ${WAVPACK_LIB} ${ENGINE_PLATFORM_LIBS})
+add_test(NAME remote_player_test COMMAND remote_player_test)
+set_tests_properties(remote_player_test PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+
+# remote_silence_test (experimental-detachengine, F5): an interface whose engine is
+# slow, says goodbye or falls silent. The engine is an imitation; no audio.
+get_target_property(REMOTE_SILENCE_SOURCES remote_player_test SOURCES)
+list(REMOVE_ITEM REMOTE_SILENCE_SOURCES remote_player_test.cpp)
+add_executable(remote_silence_test remote_silence_test.cpp ${REMOTE_SILENCE_SOURCES})
+get_target_property(REMOTE_SILENCE_INCLUDES remote_player_test INCLUDE_DIRECTORIES)
+target_include_directories(remote_silence_test PRIVATE ${REMOTE_SILENCE_INCLUDES})
+target_compile_definitions(remote_silence_test PRIVATE UNICODE _UNICODE)
+get_target_property(REMOTE_SILENCE_LIBS remote_player_test LINK_LIBRARIES)
+target_link_libraries(remote_silence_test PRIVATE ${REMOTE_SILENCE_LIBS})
+add_test(NAME remote_silence_test COMMAND remote_silence_test)
+set_tests_properties(remote_silence_test PROPERTIES TIMEOUT 300)
+
+# engine_cd_test (experimental-detachengine, F4): a CD in the engine, with an
+# imitation of a drive. It defines core::cdio() itself, so the real one stays out.
+set(ENGINE_PLATFORM_SOURCES_NO_CD ${ENGINE_PLATFORM_SOURCES})
+list(FILTER ENGINE_PLATFORM_SOURCES_NO_CD EXCLUDE REGEX "CdIo")
+add_executable(engine_cd_test
+    engine_cd_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/RemotePlayer.cpp
+    ${CMAKE_SOURCE_DIR}/src/Engine.cpp
+    ${CMAKE_SOURCE_DIR}/src/PlaybackServices.cpp
+    ${CMAKE_SOURCE_DIR}/src/EngineServer.cpp
+    ${CMAKE_SOURCE_DIR}/src/AudioManager.cpp
+    ${CMAKE_SOURCE_DIR}/src/PlaylistManager.cpp
+    ${CMAKE_SOURCE_DIR}/src/StreamRecorder.cpp
+    ${CMAKE_SOURCE_DIR}/src/MuxWriter.cpp
+    ${CMAKE_SOURCE_DIR}/src/Mp3Encoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/OpusRipEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/M4aEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/LocalFileSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/PluginSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/PluginHostServices.cpp
+    ${CMAKE_SOURCE_DIR}/src/PluginHost.cpp
+    ${CMAKE_SOURCE_DIR}/src/CDSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/AacDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/OpusDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/WavPackDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/VorbisDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/CustomBackends.cpp
+    ${CMAKE_SOURCE_DIR}/src/Mp4Chapters.cpp
+    ${CMAKE_SOURCE_DIR}/src/Log.cpp
+    ${CMAKE_SOURCE_DIR}/src/MBLookup.cpp
+    ${ENGINE_PLATFORM_SOURCES_NO_CD}
+)
+target_include_directories(engine_cd_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib
+    ${FDKAAC_INCLUDE} ${OPUS_INCLUDE} ${OPUS_INCLUDE}/opus ${WAVPACK_INCLUDE} ${VORBIS_INCLUDE}
+    ${TAGLIB_INCLUDE_DIRS} ${LAME_INCLUDE} ${EBUR128_INCLUDE})
+target_compile_definitions(engine_cd_test PRIVATE UNICODE _UNICODE)
+target_link_libraries(engine_cd_test PRIVATE
+    ${TAGLIB_LIBRARIES} ${FDKAAC_LIB} ${OPUSENC_LIB} ${OPUSFILE_LIB} ${OPUS_LIB}
+    ${VORBISFILE_LIB} ${VORBIS_LIB} ${OGG_LIB} ${LAME_LIB} ${EBUR128_LIB}
+    ${WAVPACK_LIB} ${ENGINE_PLATFORM_LIBS})
+add_test(NAME engine_cd_test COMMAND engine_cd_test)
+set_tests_properties(engine_cd_test PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+
 # ── Phase 4 slice (a) - the plugin C-ABI: freeze the contract against a
 # disposable plugin ──────────────────────────────────────────────────────────
 # plugin_sine: a pure-C sine source built as a shared MODULE library. Compiled
@@ -1055,6 +1168,12 @@ add_test(NAME scrobble_rule_test COMMAND scrobble_rule_test)
 # engine_wire_test (experimental-detachengine): the engine protocol on a byte
 # stream (EngineWire.h): frames, and the six kinds of message in them. Whatever
 # bytes arrive must be refused with a reason and without a throw. Header-only.
+# The messages of an attached interface (experimental-detachengine, F3). Pure.
+add_executable(player_wire_test player_wire_test.cpp)
+target_include_directories(player_wire_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib)
+add_test(NAME player_wire_test COMMAND player_wire_test)
+
 add_executable(engine_wire_test engine_wire_test.cpp)
 target_include_directories(engine_wire_test PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib)
 add_test(NAME engine_wire_test COMMAND engine_wire_test)

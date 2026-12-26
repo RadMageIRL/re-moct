@@ -24,7 +24,8 @@
 
 namespace engineproto {
 
-inline constexpr int kProtocolVersion = 1;
+// 1: commands, status, rows. 2: what an attached interface needs (PlayerWire.h).
+inline constexpr int kProtocolVersion = 2;
 
 // Limits. A path or address longer than this is not one.
 inline constexpr std::size_t kMaxTextBytes = 4096;
@@ -79,6 +80,7 @@ enum class Cmd : int {
     CdRipEnds,     // the rip that CdQuietReader announced is over
     EpisodeArt,    // text: the address of the episode's picture. text2: where the show's own is kept. flag: it is the show's own
     EpisodeChapters, // text: the address of the episode's chapters
+    CdOpenAgain,   // text: the drive of the loaded disc. Open it if it is not; refused when it is busy or empty (a notice says which)
 };
 
 struct Command {
@@ -224,7 +226,7 @@ inline bool validate(const Command& c, std::string& why) {
         case Cmd::RepinMode:
             if (c.index < 0 || c.index > 4) { why = "the mode is 0 to 4"; return false; }
             return true;
-        case Cmd::CdOpen:
+        case Cmd::CdOpen: case Cmd::CdOpenAgain:
             if (!detail::textOk(c.text, why)) return false;
             if (c.text.size() > 64) { why = "that is no drive"; return false; }
             for (const char ch : c.text)

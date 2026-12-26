@@ -119,6 +119,32 @@ int main() {
     }
     if (g_fail) return 1;
 
+    // ── 0. The lock is given up altogether, and taken back as it was ─────────
+    // The interface gives it up around every write to the terminal. If one level
+    // stayed, a terminal that takes nothing would stop the music.
+    {
+        AudioManager am; PlaylistManager pl; Engine engine(am, pl);
+        const auto other = [&] {                          // can another thread have it now?
+            std::atomic<bool> got { false };
+            std::thread t([&] { Engine::Guard g(engine); got.store(true); });
+            for (int i = 0; i < 40 && !got.load(); ++i) Sleep(5);
+            const bool r = got.load();
+            const int held = engine.letGo(); t.join(); engine.takeBack(held);
+            return r;
+        };
+        CHECK(other());                                   // nobody holds it
+        { Engine::Release r(engine); CHECK(other()); }    // giving up what is not held is allowed
+        CHECK(other());
+        {
+            Engine::Guard a(engine); Engine::Guard b(engine); Engine::Guard c(engine);
+            CHECK(!other());
+            { Engine::Release r(engine); CHECK(other()); { Engine::Release again(engine); CHECK(other()); } CHECK(other()); }
+            CHECK(!other());                              // held again
+            CHECK(engine.letGo() == 3); engine.takeBack(3);    // three times, as before
+        }
+        CHECK(other() && engine.letGo() == 0);
+    }
+
     // ── 1. A cue album on the engine's clock alone ───────────────────────────
     {
         AudioManager am;
@@ -347,7 +373,7 @@ int main() {
         auto settle = [&](auto pred) { const DWORD t0 = GetTickCount(); while ((long)(GetTickCount() - t0) < 4000) { if (pred(now())) return true; Sleep(10); } return false; };
         using engineproto::Cmd; using engineproto::Result;
 
-        CHECK(now().state == "stopped" && now().protocol == 1 && !now().version.empty());
+        CHECK(now().state == "stopped" && now().protocol == engineproto::kProtocolVersion && !now().version.empty());
         CHECK(send({ Cmd::SeekBy, "", 5.0 }).message == "nothing is playing");
         CHECK(send({ Cmd::Play, "eng_nosuch.wav" }).message == "no such file");
         CHECK(send({ Cmd::Play, "" }).result == Result::BadArgument);
@@ -517,7 +543,6 @@ int main() {
                     Engine::Guard g(engine);                         // attach: everything a client sets
                     engine.on_status         = [](const engineproto::Status&) {};
                     engine.on_reply          = [](const engineproto::Reply&) {};
-                    engine.cd_reopen         = [](const std::string&) { return false; };
                     (void)engine.status();                           // and everything it reads
                     (void)engine.services().nowPlaying();
                     (void)engine.services().takeNotices();
@@ -525,7 +550,6 @@ int main() {
                 Sleep(3);
                 {
                     Engine::Guard g(engine);                         // detach: all of it taken away again
-                    engine.cd_reopen = nullptr;
                 }
                 Sleep(2);
                 cycles.fetch_add(1);

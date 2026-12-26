@@ -427,9 +427,14 @@ UIManager::UIManager(PlaylistManager& playlist, AudioManager& audio,
     // (PDC_hWnd), which does not exist until the screen is open. Tests inject a
     // fake, so mediaControl() (SMTC/MPRIS) is never constructed under test. Then
     // register the inbound sinks + handler; outbound publish rides updateScrobbler
-    // and the loop pumps+drains.
-    if (!media_) media_ = &core::mediaControl();
-    wireMediaControl();
+    // and the loop pumps+drains. Only when the switch is on: making the card is
+    // what enters a program in the system's list of players, so with the switch
+    // off an entry without a title stood there, with keys that did nothing. Every
+    // other use of media_ asks the same switch, which only remoct.conf changes.
+    if (config_.os_media_control) {
+        if (!media_) media_ = &core::mediaControl();
+        wireMediaControl();
+    }
 
     // Slice 13: say ONCE that play counts were merged, and where the backup is.
     // A migration the user did not ask for should say so and get out of the way -
@@ -6652,9 +6657,9 @@ void UIManager::updateScrobbler() {
     }
 
     if (config_.lastfm_session.empty() && config_.listenbrainz_token.empty()
-        && !config_.discord_presence
+        && !config_.discord_presence && !config_.os_media_control
         )
-        return;   // nothing to drive (no scrobbler, no Discord) -> no-op
+        return;   // nothing to drive (no scrobbler, no Discord, no media card) -> no-op
 
     auto st = audio_.state();
     if (st != PlaybackState::Playing && st != PlaybackState::Paused) {
@@ -6921,6 +6926,12 @@ void UIManager::updateScrobbler() {
             }
         }
     }
+
+    // Nobody to scrobble to: the card and Discord above were all there was to do.
+    // Without this a listener with no account would be told that a disc is not
+    // scrobbled, and the log would name scrobbles that are never sent.
+    if (config_.lastfm_session.empty() && config_.listenbrainz_token.empty())
+        return;
 
     // Podcasts are not music: a playing episode never reaches the scrobbler. The OS
     // now-playing card + Discord above publish it with the show's RSS art (handled via

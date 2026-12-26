@@ -464,6 +464,21 @@ engineproto::Reply Engine::execute(const engineproto::Command& c) {
         case Cmd::SetShuffle: playlist_.setShuffle(c.flag); break;
         case Cmd::SetRepeat:  playlist_.setRepeat(c.index == 1 ? RepeatMode::One : c.index == 2 ? RepeatMode::All : RepeatMode::Off); break;
         case Cmd::Play:       playNamed(c.text, r); break;
+        case Cmd::PlayRow: {
+            // Enter on a row, moved from the UI. Unlike next it closes no CD
+            // first: starting a file leaves CD mode by itself.
+            if (!playlist_.selectAt((std::size_t)c.index)) { r.result = Result::Refused; r.message = "no such row"; break; }
+            r.row_changed = true;
+            const std::string p = playlist_.currentPath().value_or("");
+            std::string drive; int track_num;
+            if (parseCDPath(p, drive, track_num)) {
+                if (!cd_reopen || !cd_reopen(drive)) { r.result = Result::Refused; r.message = "the disc is not available"; break; }
+                audio_.playCDTrack(track_num);
+                break;
+            }
+            audio_.play(p);
+            break;
+        }
         case Cmd::QueueAdd:   queueNamed(c.text, r); break;
         case Cmd::QueueRemove:
             if (c.index >= playlist_.queueSize()) { r.result = Result::Refused; r.message = "no such entry"; }

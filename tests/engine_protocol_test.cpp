@@ -64,7 +64,10 @@ int main() {
     CHECK(bad({ Cmd::VolumeBy, "", 200.5 }) == "the volume step is out of range");
     CHECK(bad({ Cmd::VolumeBy, "", nan }) == "the volume step is out of range");
     // The numbers of the commands are the protocol: a later one is added at the end.
-    CHECK(static_cast<int>(Cmd::Play) == 1 && static_cast<int>(Cmd::GetStatus) == 16 && static_cast<int>(Cmd::VolumeBy) == 17);
+    CHECK(static_cast<int>(Cmd::Play) == 1 && static_cast<int>(Cmd::GetStatus) == 16 && static_cast<int>(Cmd::VolumeBy) == 17 && static_cast<int>(Cmd::PlayRow) == 18);
+    CHECK(ok({ Cmd::PlayRow, "", 0, 0 }) && ok({ Cmd::PlayRow, "", 0, 41 }));
+    CHECK(bad({ Cmd::PlayRow, "", 0, -1 }) == "no such row");
+    CHECK(bad({ Cmd::PlayRow, "", 0, 2000000 }) == "no such row");
 
     // Indices.
     CHECK(ok({ Cmd::SetRepeat, "", 0, 0 }) && ok({ Cmd::SetRepeat, "", 0, 1 }) && ok({ Cmd::SetRepeat, "", 0, 2 }));
@@ -77,7 +80,7 @@ int main() {
     // A command number that is none.
     Command junk; junk.cmd = static_cast<Cmd>(9999);
     CHECK(bad(junk) == "unknown command");
-    junk.cmd = static_cast<Cmd>(18);
+    junk.cmd = static_cast<Cmd>(19);
     CHECK(bad(junk) == "unknown command");
     junk.cmd = static_cast<Cmd>(0);
     CHECK(bad(junk) == "unknown command");

@@ -361,6 +361,14 @@ int main() {
         r = send({ Cmd::Previous });
         CHECK(r.row_changed);
         CHECK(settle([&](const engineproto::Status& s) { return s.path == A && s.playlist_index == 0; }));
+        // A row by its number, as Enter on it.
+        r = send({ Cmd::PlayRow, "", 0, 2 });
+        CHECK(r.result == Result::Ok && r.row_changed);
+        CHECK(settle([&](const engineproto::Status& s) { return s.state == "playing" && s.path == C && s.playlist_index == 2; }));
+        CHECK(send({ Cmd::PlayRow, "", 0, 3 }).message == "no such row");
+        CHECK(now().path == C && now().playlist_index == 2);                 // the refused one moved nothing
+        r = send({ Cmd::PlayRow, "", 0, 0 });
+        CHECK(settle([&](const engineproto::Status& s) { return s.path == A && s.playlist_index == 0; }));
         // The queue goes first and moves no row.
         CHECK(send({ Cmd::QueueAdd, C }).result == Result::Ok && now().queue_length == 1);
         CHECK(send({ Cmd::QueueAdd, "eng_nosuch.wav" }).result == Result::Refused && now().queue_length == 1);

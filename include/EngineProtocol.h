@@ -48,6 +48,7 @@ enum class Cmd : int {
     QueueClear,
     GetStatus,
     VolumeBy,      // number: percent points, signed (added after the first sixteen; their numbers stand)
+    PlayRow,       // index: a row of the playlist, from 0. Selected and started
 };
 
 struct Command {
@@ -161,6 +162,9 @@ inline bool validate(const Command& c, std::string& why) {
             return true;
         case Cmd::QueueRemove:
             if (c.index < 0 || c.index > 1000000) { why = "no such entry"; return false; }
+            return true;
+        case Cmd::PlayRow:
+            if (c.index < 0 || c.index > 1000000) { why = "no such row"; return false; }
             return true;
         case Cmd::Pause: case Cmd::Resume: case Cmd::Toggle: case Cmd::Stop:
         case Cmd::Next: case Cmd::Previous: case Cmd::SetShuffle:

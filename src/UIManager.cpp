@@ -1232,6 +1232,17 @@ void UIManager::publishMedia(const std::string& artist, const std::string& track
 // command interface (EngineProtocol.h) since step B2c. What they do was moved
 // to Engine::execute unchanged; what stays here is the UI's own part, the
 // cursor that follows the playing row.
+// Enter on a row, wherever the row came from: the engine selects it and starts
+// it (Cmd::PlayRow). Gives the row's path when it was started; the callers went
+// on to the recent list and the like only then.
+std::optional<std::string> UIManager::playRow(std::size_t row) {
+    if (!engine_ || row > 1000000) return std::nullopt;
+    engineproto::Command k;
+    k.cmd = engineproto::Cmd::PlayRow; k.index = (int)row;
+    if (engine_->execute(k).result != engineproto::Result::Ok) return std::nullopt;
+    return playlist_.currentPath();
+}
+
 // A transport key of the UI: said as a command, executed by the engine. The UI
 // holds the engine's lock here, so the command runs at once and what the next
 // line reads is already the new state.
@@ -9718,10 +9729,7 @@ void UIManager::gotoClose(bool commit) {
                         // delta, not the line count - dedup may drop duplicates).
                         pl_cursor_ = (int)before;   // scroll placed by the draw-time invariant
                         if (audio_.state() == PlaybackState::Stopped) {
-                            playlist_.selectAt(before);
-                            if (auto path = playlist_.currentPath(); path.has_value()) {
-                                audio_.play(path.value());
-                            }
+                            playRow(before);
                         }
                     } else {
                         // All duplicates / none on disk - keep the view valid.
@@ -9775,10 +9783,7 @@ void UIManager::gotoClose(bool commit) {
                     // the raw line count returned by loadPlaylist().
                     pl_cursor_ = (int)before;   // scroll placed by the draw-time invariant
                     if (audio_.state() == PlaybackState::Stopped) {
-                        playlist_.selectAt(before);
-                        if (auto path = playlist_.currentPath(); path.has_value()) {
-                            audio_.play(path.value());
-                        }
+                        playRow(before);
                     }
                 } else {
                     // Nothing new was appended (every track was already present,
@@ -10299,10 +10304,7 @@ void UIManager::activateSelection() {
             // Play the selected recent track
             if (trackPathPlayable(name)) {
                 size_t idx = playlist_.addTrack(name);
-                playlist_.selectAt(idx);
-                if (auto p = playlist_.currentPath(); p.has_value()) {
-                    audio_.play(p.value());
-                }
+                playRow(idx);
             }
             return;
         }
@@ -10386,9 +10388,7 @@ void UIManager::activateSelection() {
                     const std::size_t pi = t
                         ? playlist_.addIndexedTrack(p, t->artist, t->title, t->duration_sec)
                         : playlist_.addTrack(p);
-                    playlist_.selectAt(pi);
-                    if (auto cp = playlist_.currentPath(); cp.has_value()) {
-                        audio_.play(cp.value());
+                    if (auto cp = playRow(pi); cp.has_value()) {
                         config_.addRecentTrack(cp.value());
                     }
                     break;
@@ -10436,9 +10436,7 @@ void UIManager::activateSelection() {
             {
                 // Add to playlist and play
                 size_t idx = playlist_.addTrack(name);
-                playlist_.selectAt(idx);
-                if (auto p = playlist_.currentPath(); p.has_value()) {
-                    audio_.play(p.value());
+                if (auto p = playRow(idx); p.has_value()) {
                     config_.addRecentTrack(p.value());
                 }
                 // Also navigate browser to that file's parent dir (for a cue track:
@@ -10460,9 +10458,7 @@ void UIManager::activateSelection() {
             if (!fs::exists(name)) return;            // dead path - ignore
             if (PlaylistManager::isSupportedAudio(name)) {
                 size_t idx = playlist_.addTrack(name);
-                playlist_.selectAt(idx);
-                if (auto p = playlist_.currentPath(); p.has_value()) {
-                    audio_.play(p.value());
+                if (auto p = playRow(idx); p.has_value()) {
                     config_.addAudiobook(p.value());   // keep/refresh in [Books]
                     config_.addRecentTrack(p.value());
                 }
@@ -10482,9 +10478,7 @@ void UIManager::activateSelection() {
             }
             // Exactly what Enter does on an audio file: one row, selected, played.
             size_t idx = playlist_.addTrack(vt.path);
-            playlist_.selectAt(idx);
-            if (auto p = playlist_.currentPath(); p.has_value()) {
-                audio_.play(p.value());
+            if (auto p = playRow(idx); p.has_value()) {
                 config_.addRecentTrack(p.value());
             }
             return;
@@ -10566,9 +10560,7 @@ void UIManager::activateSelection() {
                 if (album->ok && album->tracks.size() >= 2) { enterCueSheet(full.string()); return; }
             }
             size_t idx = playlist_.addTrack(full.string());
-            playlist_.selectAt(idx);
-            if (auto p = playlist_.currentPath(); p.has_value()) {
-                audio_.play(p.value());
+            if (auto p = playRow(idx); p.has_value()) {
                 config_.addRecentTrack(p.value());
             }
         } else if (cue::isSheetFile(full.string())) {
@@ -10586,18 +10578,12 @@ void UIManager::activateSelection() {
         }
     } else {
         if (pl_cursor_ < (int)playlist_.size()) {
-            playlist_.selectAt((size_t)pl_cursor_);
-            if (auto p = playlist_.currentPath(); p.has_value()) {
-                const std::string& path = p.value();
+            // The engine selects the row and starts it: a CD track through the
+            // drive (reopened if it was ejected while stopped), a file directly,
+            // which leaves CD mode by itself. Only a file goes on the recent list.
+            if (auto p = playRow((size_t)pl_cursor_); p.has_value()) {
                 std::string drive; int track_num;
-                if (parseCDPath(path, drive, track_num)) {
-                    if (!reopenCDForAction(drive)) return;   // ejected while stopped
-                    audio_.playCDTrack(track_num);
-                    return;
-                }
-                // Regular file - exits CD mode automatically inside play()
-                audio_.play(path);
-                config_.addRecentTrack(path);
+                if (!parseCDPath(p.value(), drive, track_num)) config_.addRecentTrack(p.value());
             }
         }
     }

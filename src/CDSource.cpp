@@ -186,6 +186,7 @@ bool CDSource::playTrack(int track_number) {
     // Now safe to reset everything — audio callback outputs silence
     // while current_track_ is kNoTrack (between stop and start)
     current_track_.store(kNoTrack);  // silence the callback across the switch
+    read_to_end_.store(false);       // before the ring is emptied: empty is not over
     ring_write_.store(0);
     ring_read_.store(0);
 
@@ -227,7 +228,8 @@ void CDSource::readerWorker() {
 
         uint32_t lba = current_lba_.load();
         if (lba >= track_end_lba_.load()) {
-            playing_.store(false);
+            // Read, not yet heard: isPlaying() stays true until the ring is empty.
+            read_to_end_.store(true);
             break;
         }
 
@@ -286,7 +288,9 @@ bool CDSource::seekTo(double seconds) {
     reader_stop_.store(true);
     if (reader_thread_.joinable()) reader_thread_.join();
 
-    // Flush ring buffer — output silence during seek
+    // Flush ring buffer - output silence during seek. A seek back out of the last
+    // second is allowed, so the track is not over because the ring is empty now.
+    read_to_end_.store(false);
     ring_write_.store(0);
     ring_read_.store(0);
 

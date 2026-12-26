@@ -85,7 +85,13 @@ public:
     OpenFail lastOpenFail() const { return last_open_fail_; }
 
     bool isOpen()  const { return dev_ != nullptr; }
-    bool isPlaying() const { return playing_.load(); }
+    // A track is over when it has been HEARD, not when it has been read: the
+    // reader is done about 1.3 s before the last sample leaves the ring. The
+    // reader's flag is asked first - once it is set, nothing more is written, so
+    // an empty ring after it is really the end and not a drive that is late.
+    bool isPlaying() const {
+        return playing_.load() && !(read_to_end_.load() && ringAvailable() == 0);
+    }
 
     // TOC
     const std::vector<CDTrack>& tracks() const { return tracks_; }
@@ -199,6 +205,7 @@ private:
 
     // Playback state
     std::atomic<bool>       playing_        { false };
+    std::atomic<bool>       read_to_end_    { false };  // the reader has delivered the whole track
     std::atomic<bool>       paused_         { false };
     std::atomic<bool>       reader_stop_    { false };
     std::atomic<bool>       media_removed_  { false };

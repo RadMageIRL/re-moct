@@ -277,6 +277,43 @@ int main() {
         CHECK(!io.st->saw_want_c2.load());                // playback never requests C2
     }
 
+    // ── 1b. The track is over when it is HEARD, not when it is read ──────────
+    // The audio callback asks isPlaying() after every block and starts the next
+    // track when it says no. So everything it has read by then is all that is
+    // ever heard: it has to be the whole track. (drainAll above reads on past
+    // that moment, which is how the cut of the last 1.3 s stayed unseen.)
+    auto untilOver = [&](std::vector<int16_t>& v) {
+        const uint32_t t0 = port::tickMs();
+        do { readChunk(cd, v); port::sleepMs(1); }
+        while (cd.isPlaying() && port::tickMs() - t0 < 20000);
+    };
+    {
+        for (int again = 0; again < 2; ++again) {         // and again from the ended state
+            CHECK(cd.playTrack(1));
+            CHECK(cd.isPlaying());
+            port::sleepMs(100);
+            std::vector<int16_t> v;
+            untilOver(v);
+            CHECK(!cd.isPlaying());
+            matchStream(v, {{false, (uint64_t)T1_LBA * SLOTS_PER_SECTOR,
+                             (uint64_t)LEN * SLOTS_PER_SECTOR}}, "heard-to-the-end");
+        }
+        // A seek out of the part that is read but not yet heard: not over.
+        CHECK(cd.playTrack(1));
+        CHECK(s.seekTo(1.9));                             // eight sectors are left: read at once
+        port::sleepMs(200);
+        CHECK(cd.isPlaying());
+        CHECK(s.seekTo(1.0));
+        CHECK(cd.isPlaying());
+        port::sleepMs(100);
+        std::vector<int16_t> v;
+        untilOver(v);
+        matchStream(v, {{false, (uint64_t)(T1_LBA + 75) * SLOTS_PER_SECTOR,
+                         (uint64_t)75 * SLOTS_PER_SECTOR}}, "seek-from-the-tail");
+        cd.stop();
+        CHECK(!cd.isPlaying());
+    }
+
     // ── 2. Seek: flush + restart at target LBA (75 sectors/sec) ──────────────
     {
         CHECK(cd.playTrack(1));

@@ -5,6 +5,7 @@
 #include "CustomBackends.h" // AAC/Opus/WavPack backends (used by detectBpm's analysis decoder)
 #include "PortUtil.h"     // port::exeDir - resolve the streaming plugin beside the binary (slice c)
 #include "Log.h"          // stream-plugin load diagnostics
+#include "CueResolve.h"   // cue::resolve - a CUE virtual track to its file and region (detectBpm)
 
 // Slice B: the file-path helpers (populate_track_info / open_decoder /
 // prime_decoder) and the TagLib metadata read moved verbatim into
@@ -316,7 +317,9 @@ bool AudioManager::initDevice() {
     // be a lie in the UI. So the device's INTERNAL format is compared against
     // what was asked, and anything short of an exact match is torn down.
     bit_perfect_active_.store(false);
-    if (bit_perfect_pref_.load() && file_src_ && audioext::isLosslessPath(file_src_->info().path)) {
+    // filePath(): for a CUE virtual track the question is about the audio file
+    // the region lies in, not about the track's own path.
+    if (bit_perfect_pref_.load() && file_src_ && audioext::isLosslessPath(file_src_->info().filePath())) {
         ma_device_config ex = cfg;
         ex.playback.shareMode = ma_share_mode_exclusive;
         ma_device probe {};
@@ -429,6 +432,9 @@ void AudioManager::setDevice(const ma_device_id* id) {
     if (state_.load() != PlaybackState::Stopped && file_src_) {
         std::string path = current_track_.path;
         double pos       = positionSec();
+        // An armed next track that rides on the playing track's decoder can not
+        // outlive that decoder's reopen below: drop it, the next tick arms anew.
+        if (next_src_ && next_src_->sharesDecoder()) teardownNext();
         teardown();
         auto src = std::make_unique<LocalFileSource>();
         if (src->open(path)) {
@@ -450,7 +456,17 @@ bool AudioManager::preloadNext(const std::string& path) {
     // zero-format guard + prime + TagLib info, the baseline sequence; the old
     // TagLib hint pre-read is gone - its outputs were provably discarded).
     auto src = std::make_unique<LocalFileSource>();
-    if (!src->open(path)) return false;
+    // A CUE track that begins on the frame where the playing one ends, in the
+    // same file, goes on with the SAME decoder: nothing is opened or sought, and
+    // the splice in the callback reads straight on (LocalFileSource.h). Only
+    // without a crossfade, which reads both sources in one callback and so
+    // needs two decoders; then, and for every other track, the file is opened.
+    // file_src_ is read here as positionSec() reads it: the retirement scheme
+    // keeps the object alive, and what openContinuing reads was fixed at open.
+    const LocalFileSource* cur = file_src_.get();
+    const bool continued = crossfade_secs <= 0.0f && cur && !cd_mode_.load() && !stream_mode_.load()
+                           && src->openContinuing(*cur, path);
+    if (!continued && !src->open(path)) return false;
     next_path_ = path;
     next_track_info_ = src->info();
     next_src_ = std::move(src);
@@ -1100,6 +1116,16 @@ int AudioManager::detectBpm(const std::string& path, int sample_rate,
                               const std::atomic<bool>& cancel) {
     if (cancel.load()) return 0;
 
+    // A CUE virtual track is analysed inside its own region of the audio file.
+    std::string file_path = path;
+    uint64_t region_start = 0;                       // 44100 Hz frames
+    if (cue::isCuePath(path)) {
+        cue::VirtualTrack vt;
+        if (!cue::resolve(path, vt) || !vt.playable) return 0;
+        file_path    = vt.source;
+        region_start = vt.start_frame;
+    }
+
     // Open a fresh decoder just for analysis - don't touch the playback decoder
     ma_decoder dec {};
     ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 1, 0); // mono f32
@@ -1109,14 +1135,16 @@ int AudioManager::detectBpm(const std::string& path, int sample_rate,
     cfg.pCustomBackendUserData = nullptr;
 #ifdef _WIN32
     {
-        auto wp = utf8_to_wide(path);
+        auto wp = utf8_to_wide(file_path);
         if (ma_decoder_init_file_w(wp.c_str(), &cfg, &dec) != MA_SUCCESS) return 0;
     }
 #else
-    if (ma_decoder_init_file(path.c_str(), &cfg, &dec) != MA_SUCCESS) return 0;
+    if (ma_decoder_init_file(file_path.c_str(), &cfg, &dec) != MA_SUCCESS) return 0;
 #endif
 
     const int sr         = (int)dec.outputSampleRate;
+    if (region_start > 0 && sr > 0)
+        ma_decoder_seek_to_pcm_frame(&dec, (ma_uint64)(region_start * (uint64_t)sr / 44100u));
     const int max_secs   = 20;
     const int max_frames = sr * max_secs;
 

@@ -1,4 +1,6 @@
 #pragma once
+#include <memory>
+namespace cue { struct Album; }   // CueResolve.h; the browser holds one by pointer
 #include "TextInput.h"
 #include "CursesSeam.h"
 #include <algorithm>
@@ -927,6 +929,20 @@ private:
     // the DRAW LOOP, which is the slice-5 crash exactly. Every such site is
     // guarded with !in_library_.
     bool in_library_ = false;
+
+    // ── A cue sheet opened in the browser ───────────────────────────────────
+    // A cue sheet is a virtual album folder: Enter on a .cue row (or on an audio
+    // file that carries a sheet) lists its tracks, ".." or Left goes back to the
+    // folder. An eleventh section flag, so it is in section_flags_ below.
+    //
+    // Row 0 is "..", row n is cue_album_->tracks[n - 1], and the row's identity
+    // in dir_entries_ is the track's virtual path (<sheet>#cue=NN, CuePath.h),
+    // which is absolute, so browserEntryPath gives it back unchanged and every
+    // key that works on "the file under the cursor" works on a track.
+    // current_dir_ does not move: it stays the folder the sheet lies in.
+    bool in_cue_ = false;
+    std::shared_ptr<const cue::Album> cue_album_;   // the album on screen
+    std::string cue_container_;                     // its sheet, the row ".." returns to
     // WHERE the section is, and WHAT THE USER CAME THROUGH. Slice 4 replaced the
     // slice-3 LibLevel enum and its four loose members (lib_level_, lib_artist_,
     // lib_album_, lib_selected_) with this one, for two reasons: there is now a
@@ -1180,6 +1196,11 @@ private:
     // section NEVER moves current_dir_ - refreshDir relists wherever the browser
     // already was.
     bool sectionAscend();
+    // Cue sheets (see in_cue_). enterCueSheet lists the tracks of `container` and
+    // returns false, with a toast and the browser unchanged, when it gives none.
+    // appendCueAlbum adds every playable track to the playlist without playing.
+    bool enterCueSheet(const std::string& container);
+    void appendCueAlbum(const std::string& container);
 
     // Podcast Index search (slice 6) - find NEW feeds by term, mirroring the radio
     // results sub-mode (in_podcastindex_search_ + pi_results_ rendered through the
@@ -1414,7 +1435,7 @@ private:
     // section flag has to be added here. That is now ONE place to remember instead
     // of four, and it sits beside the members themselves - but browser_sections_test
     // proves the algorithms, not this array's completeness, and no test can.
-    static constexpr std::size_t kSectionFlagCount = 10;
+    static constexpr std::size_t kSectionFlagCount = 11;
     bool* section_flags_[kSectionFlagCount] {};      // filled in the constructor
 
     // Is the browser showing a virtual section rather than current_dir_'s real

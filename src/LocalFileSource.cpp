@@ -8,6 +8,7 @@
 #include "CustomBackends.h" // the shared AAC/Opus/WavPack backend array
 #include "R128Gain.h"       // dbFromR128 - the one home for the R128<->RG dialect
 #include "Mp4Chapters.h"    // mp4AacChannelCount: true ASC channel count
+#include "CueResolve.h"     // cue::resolve: a virtual track path to its file and region
 
 #include <taglib/fileref.h>
 #include <taglib/tag.h>
@@ -196,74 +197,191 @@ static void prime_decoder(ma_decoder& dec) {
 
 // ─── LocalFileSource ──────────────────────────────────────────────────────────
 
+// A virtual track shows the sheet's words over the file's own tags: the tags
+// describe the album image, the sheet describes the track. What the sheet does
+// not say (bitrate, channels, an artist when it names none) stays as tagged.
+static void apply_virtual(TrackInfo& info, const TrackInfo& file_info,
+                          const cue::VirtualTrack& vt, const std::string& virtual_path) {
+    info             = file_info;
+    info.path        = virtual_path;
+    info.source_path = vt.source;
+    info.title       = vt.title;
+    if (!vt.performer.empty()) info.artist = vt.performer;
+    if (!vt.album.empty())     info.album  = vt.album;
+    if (!vt.genre.empty())     info.genre  = vt.genre;
+    if (vt.year > 0)           info.year   = vt.year;
+    info.track_num   = vt.number;
+    info.bpm         = 0;
+    if (vt.has_gain) info.replaygain_db = vt.gain_db;
+    int dur = vt.duration_sec;
+    if (dur <= 0 && vt.end_frame == 0) {
+        // The length of the file was not known to the resolver: the tag
+        // reader's whole-file length less what lies before the track.
+        const int before = (int)(vt.start_frame / 44100u);
+        dur = file_info.duration_sec > before ? file_info.duration_sec - before : 0;
+    }
+    info.duration_sec = dur;
+}
+
 bool LocalFileSource::open(const std::string& path) {
     close();
-    if (!open_decoder(path, decoder_)) return false;
-    if (decoder_.outputChannels == 0 || decoder_.outputSampleRate == 0) {
-        ma_decoder_uninit(&decoder_);
-        return false;
-    }
-    prime_decoder(decoder_);
-    populate_track_info(info_, path);
+    cue::VirtualTrack vt;
+    const bool virt = cue::isCuePath(path);
+    if (virt && (!cue::resolve(path, vt) || !vt.playable)) return false;
+    const std::string& phys = virt ? vt.source : path;
+
+    auto core = std::make_shared<Core>();
+    if (!open_decoder(phys, core->dec)) return false;
+    core->ready = true;                 // from here ~Core uninitialises it
+    if (core->dec.outputChannels == 0 || core->dec.outputSampleRate == 0) return false;
+    prime_decoder(core->dec);
+    populate_track_info(info_, phys);
+    file_info_ = info_;
+    core_  = std::move(core);
     path_  = path;
     ready_ = true;
+    if (virt) {
+        apply_virtual(info_, file_info_, vt, path);
+        region_ = true;
+        start_  = vt.start_frame;
+        end_    = vt.end_frame;
+        cur_.store(start_, std::memory_order_relaxed);
+        if (start_ > 0) primedSeekAbs(start_);
+    }
+    return true;
+}
+
+bool LocalFileSource::openContinuing(const LocalFileSource& prev, const std::string& path) {
+    if (!prev.ready_ || !prev.region_ || prev.end_ == 0 || !prev.core_) return false;
+    cue::VirtualTrack vt;
+    if (!cue::isCuePath(path) || !cue::resolve(path, vt) || !vt.playable) return false;
+    if (vt.source != prev.info_.source_path) return false;     // another file
+    if (vt.start_frame != prev.end_) return false;             // not the very next frame
+    close();
+    core_      = prev.core_;            // a second owner; the decoder itself is not touched
+    file_info_ = prev.file_info_;
+    apply_virtual(info_, file_info_, vt, path);
+    path_      = path;
+    region_    = true;
+    shared_    = true;
+    align_pending_ = true;
+    start_     = vt.start_frame;
+    end_       = vt.end_frame;
+    cur_.store(start_, std::memory_order_relaxed);
+    ready_     = true;
     return true;
 }
 
 void LocalFileSource::close() {
     if (ready_) {
-        ma_decoder_uninit(&decoder_);
-        std::memset(&decoder_, 0, sizeof(decoder_));
+        core_.reset();                  // the decoder goes with its last owner
         ready_ = false;
     }
+    region_ = false; shared_ = false; align_pending_ = false;
+    start_ = 0; end_ = 0;
+    cur_.store(0, std::memory_order_relaxed);
 }
 
 uint32_t LocalFileSource::readFrames(float* dst, uint32_t frame_count) {
     if (!ready_) return 0;
     ma_uint64 got = 0;
-    ma_decoder_read_pcm_frames(&decoder_, dst, frame_count, &got);
+    if (!region_) {
+        ma_decoder_read_pcm_frames(&core_->dec, dst, frame_count, &got);
+        return (uint32_t)got;
+    }
+    // A region: never read past its end. A counter and a compare, nothing that
+    // can block; a short return is the end of the track, per the contract.
+    if (align_pending_) {
+        // First read of a track that took over its predecessor's decoder. The
+        // decoder stands at start_ whenever the predecessor played to its end,
+        // which is the only way this source becomes the current one. If it
+        // does not (a path nobody foresaw), put it there with the same raw
+        // seek the repeat-one loop makes on this thread, rather than play the
+        // wrong part of the file.
+        align_pending_ = false;
+        ma_uint64 at = 0;
+        ma_decoder_get_cursor_in_pcm_frames(&core_->dec, &at);
+        if (at != (ma_uint64)start_) ma_decoder_seek_to_pcm_frame(&core_->dec, (ma_uint64)start_);
+    }
+    const uint64_t cur = cur_.load(std::memory_order_relaxed);
+    ma_uint64 want = frame_count;
+    if (end_ != 0) {
+        if (cur >= end_) return 0;
+        if (end_ - cur < want) want = (ma_uint64)(end_ - cur);
+    }
+    ma_decoder_read_pcm_frames(&core_->dec, dst, want, &got);
+    cur_.store(cur + got, std::memory_order_relaxed);
     return (uint32_t)got;
 }
 
 double LocalFileSource::positionSec() const {
-    if (!ready_ || decoder_.outputSampleRate == 0) return 0.0;
+    if (!ready_ || core_->dec.outputSampleRate == 0) return 0.0;
+    if (region_) {
+        const uint64_t cur = cur_.load(std::memory_order_relaxed);
+        return cur > start_ ? (double)(cur - start_) / (double)core_->dec.outputSampleRate : 0.0;
+    }
     ma_uint64 cursor = 0;
-    ma_decoder_get_cursor_in_pcm_frames(const_cast<ma_decoder*>(&decoder_), &cursor);
-    return (double)cursor / (double)decoder_.outputSampleRate;
+    ma_decoder_get_cursor_in_pcm_frames(&core_->dec, &cursor);
+    return (double)cursor / (double)core_->dec.outputSampleRate;
 }
 
 void LocalFileSource::seekToFrame(uint64_t frame) {
     if (!ready_) return;
-    ma_decoder_seek_to_pcm_frame(&decoder_, (ma_uint64)frame);
+    if (region_) {
+        uint64_t abs = start_ + frame;
+        if (end_ != 0 && abs > end_) abs = end_;
+        align_pending_ = false;
+        ma_decoder_seek_to_pcm_frame(&core_->dec, (ma_uint64)abs);
+        cur_.store(abs, std::memory_order_relaxed);
+        return;
+    }
+    ma_decoder_seek_to_pcm_frame(&core_->dec, (ma_uint64)frame);
 }
 
-bool LocalFileSource::seekTo(double seconds) {
-    if (!ready_ || decoder_.outputSampleRate == 0) return false;
-    const ma_uint32 rate = decoder_.outputSampleRate;
-    const ma_uint32 ch   = decoder_.outputChannels ? decoder_.outputChannels : 2;
-    ma_uint64 frame = (ma_uint64)(seconds * (double)rate);
-
-    // Prime the decoder: land a little before the target and decode-discard up to it,
-    // so a lossy codec's inter-frame state (the MP3 bit reservoir) is warm before
-    // audio resumes. Without this the first ~50-150ms after a seek decode without
-    // their reservoir context and come out garbled. Harmless for FLAC (it just
-    // discards a few already-clean frames). Runs while the device is stopped, so the
-    // few-ms extra decode is inaudible.
+// Seek to an absolute frame of the file, landing a little before it and
+// decode-discarding up to it, so a lossy codec's inter-frame state (the MP3 bit
+// reservoir) is warm before audio resumes. Without this the first ~50-150ms
+// after a seek decode without their reservoir context and come out garbled.
+// Harmless for FLAC (it just discards a few already-clean frames). Runs while
+// the device is stopped, so the few-ms extra decode is inaudible.
+bool LocalFileSource::primedSeekAbs(uint64_t target) {
+    ma_decoder& dec = core_->dec;
+    const ma_uint32 rate = dec.outputSampleRate;
+    const ma_uint32 ch   = dec.outputChannels ? dec.outputChannels : 2;
+    const ma_uint64 frame = (ma_uint64)target;
     const ma_uint64 prime = (ma_uint64)(0.18 * (double)rate);   // ~180ms of context
     ma_uint64 land    = (frame > prime) ? (frame - prime) : 0;
     ma_uint64 to_skip = frame - land;
 
-    ma_decoder_seek_to_pcm_frame(&decoder_, land);
+    ma_decoder_seek_to_pcm_frame(&dec, land);
     if (to_skip > 0) {
         float scratch[2048];
         const ma_uint64 cap = (ch > 0) ? (2048u / ch) : 1024u;   // frames/read for this channel count
         while (to_skip > 0) {
             ma_uint64 want = std::min<ma_uint64>(to_skip, cap);
             ma_uint64 got  = 0;
-            if (ma_decoder_read_pcm_frames(&decoder_, scratch, want, &got) != MA_SUCCESS || got == 0)
+            if (ma_decoder_read_pcm_frames(&dec, scratch, want, &got) != MA_SUCCESS || got == 0)
                 break;                                            // EOF/short read - stop priming
             to_skip -= got;
         }
     }
+    if (region_) {
+        align_pending_ = false;
+        cur_.store((uint64_t)(frame - to_skip), std::memory_order_relaxed);
+    }
     return true;
+}
+
+bool LocalFileSource::seekTo(double seconds) {
+    if (!ready_ || core_->dec.outputSampleRate == 0) return false;
+    const ma_uint32 rate = core_->dec.outputSampleRate;
+    if (seconds < 0.0) seconds = 0.0;
+    ma_uint64 frame = (ma_uint64)(seconds * (double)rate);
+    if (region_) {
+        // Seconds count from the start of the track, and a seek never leaves it.
+        uint64_t abs = start_ + (uint64_t)frame;
+        if (end_ != 0 && abs > end_) abs = end_;
+        return primedSeekAbs(abs);
+    }
+    return primedSeekAbs((uint64_t)frame);
 }

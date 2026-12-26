@@ -18,6 +18,7 @@
 #include "AudioExts.h"
 #include "PlaylistManager.h"
 #include "StringUtils.h"
+#include "PortUtil.h"
 
 #include <chrono>
 #include <cstdio>
@@ -460,6 +461,109 @@ static void test_cancel_with_two_roots() {
     CHECK(out.skipped_roots.empty(), "and reports no skipped roots, it simply stopped");
 }
 
+// ── Cue sheets ──────────────────────────────────────────────────────────────
+// A sheet that divides one audio file replaces that file's record by one record
+// per track. A sheet with a file per track changes nothing. And the counters
+// stay true through both, in every direction of change.
+static std::string wavOfSeconds(int seconds) {
+    const uint32_t data = (uint32_t)seconds * 44100u * 4u;
+    auto u32 = [](uint32_t v) { std::string b(4, '\0'); for (int i = 0; i < 4; ++i) b[(size_t)i] = (char)((v >> (8 * i)) & 0xFF); return b; };
+    auto u16 = [](uint16_t v) { std::string b(2, '\0'); b[0] = (char)(v & 0xFF); b[1] = (char)(v >> 8); return b; };
+    return "RIFF" + u32(36 + data) + "WAVEfmt " + u32(16) + u16(1) + u16(2) + u32(44100) + u32(44100 * 4)
+         + u16(4) + u16(16) + "data" + u32(data) + std::string(data, '\0');
+}
+
+static void test_cue_sheets() {
+    const std::string dir   = join(g_root, "cuecoll");
+    const std::string image = join(dir, "image");
+    const std::string rip   = join(dir, "rip");
+    fs::create_directories(P(image));
+    fs::create_directories(P(rip));
+    const std::string sheet_text =
+        "PERFORMER \"Band\"\r\nTITLE \"One File Album\"\r\nREM DATE 1988\r\nREM GENRE \"Rock\"\r\n"
+        "FILE \"album.wav\" WAVE\r\n"
+        "  TRACK 01 AUDIO\r\n    TITLE \"First\"\r\n    INDEX 01 00:00:00\r\n"
+        "  TRACK 02 AUDIO\r\n    TITLE \"Second\"\r\n    PERFORMER \"Guest\"\r\n    INDEX 01 00:02:00\r\n"
+        "  TRACK 03 AUDIO\r\n    TITLE \"Third\"\r\n    INDEX 01 00:05:00\r\n";
+    writeFile(join(image, "album.wav"), wavOfSeconds(9));
+    writeFile(join(image, "album.cue"), sheet_text);
+    // What the ripper writes: one file per track, and a sheet that lists them.
+    writeFile(join(rip, "01 - A.wav"), wavOfSeconds(1));
+    writeFile(join(rip, "02 - B.wav"), wavOfSeconds(1));
+    writeFile(join(rip, "rip.cue"),
+        "PERFORMER \"R\"\r\nTITLE \"Rip\"\r\n"
+        "FILE \"01 - A.wav\" WAVE\r\n  TRACK 01 AUDIO\r\n    TITLE \"A\"\r\n    INDEX 01 00:00:00\r\n"
+        "FILE \"02 - B.wav\" WAVE\r\n  TRACK 02 AUDIO\r\n    TITLE \"B\"\r\n    INDEX 01 00:00:00\r\n");
+    writeFile(join(rip, "broken.cue"), "no sheet at all");
+
+    const std::string sheet = join(image, "album.cue");
+    auto find = [](const ScanOutcome& o, const std::string& path) -> const LibraryTrack* {
+        for (const auto& t : o.index.tracks) if (t.path == path) return &t;
+        return nullptr;
+    };
+
+    ScanProgress p0; ScanOutcome first = scanCollection({dir}, LibraryIndex{}, p0);
+    CHECK(first.completed, "completed");
+    CHECK(first.index.tracks.size() == 5, "indexed=%zu (3 cue tracks + 2 ripped files)", first.index.tracks.size());
+    CHECK(first.counts.added == 5, "added=%u", first.counts.added);
+    CHECK(first.counts.removed == 0 && first.counts.unchanged == 0 && first.counts.updated == 0, "no other delta");
+    CHECK(!find(first, join(image, "album.wav")), "the divided file has no record of its own");
+    CHECK(find(first, join(rip, "01 - A.wav")) && find(first, join(rip, "02 - B.wav")), "ripped files are indexed as files");
+    for (const auto& t : first.index.tracks)
+        CHECK(t.path.find("rip.cue") == std::string::npos, "a file-per-track sheet adds no record: %s", t.path.c_str());
+    const LibraryTrack* two = find(first, sheet + "#cue=02");
+    CHECK(two != nullptr, "track 2 is indexed under its virtual path");
+    if (two) {
+        CHECK(two->title == "Second" && two->artist == "Guest" && two->album == "One File Album" &&
+              two->album_artist == "Band" && two->genre == "Rock", "fields from the sheet");
+        CHECK(two->track_no == 2 && two->year == 1988 && two->duration_sec == 3, "number %d year %d length %d",
+              two->track_no, two->year, two->duration_sec);
+        int64_t mt = 0; uint64_t sz = 0;
+        CHECK(port::statFile(sheet, mt, sz) && two->mtime == mt && two->size == sz, "revalidated by the sheet's time and size");
+    }
+    const LibraryTrack* three = find(first, sheet + "#cue=03");
+    CHECK(three && three->duration_sec == 4 && three->artist == "Band", "the last track runs to the end of the file");
+
+    // Nothing changed: nothing is added, removed or updated.
+    ScanProgress p1; ScanOutcome again = scanCollection({dir}, first.index, p1);
+    CHECK(again.index.tracks.size() == 5, "indexed=%zu", again.index.tracks.size());
+    CHECK(again.counts.unchanged == 5 && again.counts.added == 0 && again.counts.updated == 0 && again.counts.removed == 0,
+          "unchanged=%u added=%u updated=%u removed=%u", again.counts.unchanged, again.counts.added,
+          again.counts.updated, again.counts.removed);
+
+    // The sheet is edited: its tracks are updated, nothing else moves.
+    writeFile(sheet, sheet_text + "REM edited so the size differs\r\n");
+    ScanProgress p2; ScanOutcome edited = scanCollection({dir}, again.index, p2);
+    CHECK(edited.counts.updated == 3 && edited.counts.unchanged == 2 && edited.counts.added == 0 && edited.counts.removed == 0,
+          "unchanged=%u added=%u updated=%u removed=%u", edited.counts.unchanged, edited.counts.added,
+          edited.counts.updated, edited.counts.removed);
+
+    // The sheet goes away: the file is a track again, the three are gone.
+    fs::remove(P(sheet));
+    ScanProgress p3; ScanOutcome without = scanCollection({dir}, edited.index, p3);
+    CHECK(without.index.tracks.size() == 3 && find(without, join(image, "album.wav")), "indexed=%zu", without.index.tracks.size());
+    CHECK(without.counts.added == 1 && without.counts.removed == 3 && without.counts.unchanged == 2,
+          "added=%u removed=%u unchanged=%u", without.counts.added, without.counts.removed, without.counts.unchanged);
+
+    // And comes back: the file's record leaves, the three return.
+    writeFile(sheet, sheet_text);
+    ScanProgress p4; ScanOutcome back = scanCollection({dir}, without.index, p4);
+    CHECK(back.index.tracks.size() == 5 && !find(back, join(image, "album.wav")), "indexed=%zu", back.index.tracks.size());
+    CHECK(back.counts.added == 3 && back.counts.removed == 1 && back.counts.unchanged == 2 && back.counts.updated == 0,
+          "added=%u removed=%u unchanged=%u updated=%u", back.counts.added, back.counts.removed,
+          back.counts.unchanged, back.counts.updated);
+
+    // The index round-trips a virtual path byte for byte.
+    const std::string idx = join(g_root, "cue.idx");
+    CHECK(saveIndexFileAtomic(idx, back.index), "saved");
+    LibraryIndex loaded;
+    CHECK(loadIndexFile(idx, loaded) && loaded.tracks.size() == 5, "loaded");
+    bool same = loaded.tracks.size() == back.index.tracks.size();
+    for (std::size_t i = 0; same && i < loaded.tracks.size(); ++i)
+        same = loaded.tracks[i].path == back.index.tracks[i].path && loaded.tracks[i].title == back.index.tracks[i].title;
+    CHECK(same, "paths and titles survive the index file");
+}
+
 int main() {
     std::error_code ec;
     g_root = (fs::temp_directory_path(ec) / "remoct_libscan_test").string();
@@ -479,6 +583,7 @@ int main() {
     test_offline_root_records_survive();
     test_no_root_readable();
     test_cancel_with_two_roots();
+    test_cue_sheets();
     test_real_collection();
 
     fs::remove_all(P(g_root), ec);

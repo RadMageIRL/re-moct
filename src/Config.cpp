@@ -313,6 +313,8 @@ void DigiConfig::load() {
         else if (key == "bit_perfect")      bit_perfect       = (val == "1");
         else if (key == "discord_presence") discord_presence  = (val == "1");
         else if (key == "os_media_control") os_media_control   = (val != "0");
+        else if (key == "cue_hide_sources") cue_hide_sources   = (val == "1");
+        else if (key == "cue_encoding")     cue_encoding       = val.empty() ? "auto" : val;
         else if (key == "awesome_mode")      awesome_mode       = (val == "1");
         else if (key == "viz_led")            viz_led            = (val == "1");
         else if (key == "awesome_theme")     try { awesome_theme = std::stoi(val); } catch (...) {}
@@ -562,6 +564,8 @@ void DigiConfig::save() const {
         f << "bit_perfect="      << (bit_perfect ? "1" : "0") << "\n";
         f << "discord_presence=" << (discord_presence ? "1" : "0") << "\n";
         f << "os_media_control=" << (os_media_control ? "1" : "0") << "\n";
+        f << "cue_hide_sources=" << (cue_hide_sources ? "1" : "0") << "\n";
+        f << "cue_encoding="     << cue_encoding << "\n";
         f << "awesome_mode="      << (awesome_mode ? "1" : "0") << "\n";
         f << "viz_led="           << (viz_led ? "1" : "0") << "\n";
         f << "awesome_theme="     << awesome_theme << "\n";

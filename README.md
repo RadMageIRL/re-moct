@@ -26,6 +26,10 @@ track and for a radio station, and images from earlier versions. The public feat
 - MP3, FLAC, Opus, Ogg Vorbis, WavPack, WAV, AAC/HE-AAC, and `.m4b` audiobooks
   (chapter navigation)
 - Gapless playback, configurable crossfade, varispeed
+- Cue sheets: a `.cue` file (or a FLAC/WavPack file with a sheet inside) opens as an album
+  in the browser; its tracks play, seek, queue and scrobble like files, exact to the sample,
+  and tracks that follow each other in one file play on without reopening it
+  ([docs/cue.md](docs/cue.md))
 - Repeat (track/all), shuffle, seek, volume, 10-band equalizer
 - ReplayGain tag support (including Opus R128); per-track play counts
 - LRC lyrics, tag editor (any script, via TagLib), queue, bookmarks, favorites (star key), goto bar
@@ -219,7 +223,7 @@ wingui build linked statically, and BUILD.md gives its exact configure line.
 | Key | Action | Key | Action |
 |-----|--------|-----|--------|
 | `Tab` | Toggle DirBrowser ↔ Playlist | `Ctrl+T` | Toggle Classic / Awesome mode |
-| `Enter` | Play file / enter directory | `Ctrl+U` | Add / play a stream by URL |
+| `Enter` | Play file / enter directory or cue sheet | `Ctrl+U` | Add / play a stream by URL |
 | `Space` | Pause / Resume | `Ctrl+R` | CD → MusicBrainz metadata (choose, when a disc matches several releases) |
 | `n` / `p` | Next / Previous | `Ctrl+Y` | Open CD rip panel (`P` cover art, `F5` release) |
 | `s` / `m` | Stop / mute | `z` / `r` | Shuffle / repeat off, one, all |
@@ -290,6 +294,13 @@ seconds and `0` turns it off. `awesome_theme` is an index into the palette list 
 `F7`/`F8` cycles. `rip_formats` is a comma-separated list, and each format's quality
 lives in its own key (`flac_level`, `mp3`, `opus_bitrate`, and so on), with the `rec_`
 prefixed twins holding the same settings for stream recording.
+
+`cue_hide_sources=1` makes a cue sheet stand for the audio files it covers: the browser
+hides them and a folder add takes the sheet's tracks instead (default `0`: folders are
+listed and added as they always were, and the sheet is one more row). `cue_encoding`
+names the encoding of cue sheets that carry no mark, when the automatic guess is wrong:
+`auto` (default), `utf-8`, `shift_jis`, `gbk`, `big5`, `euc-kr`, `windows-1251`,
+`windows-1252`.
 
 `bit_perfect` has no key and no menu on purpose - it is set here or not at all. With it
 on, RE-MOCT tries to take exclusive control of the output device and hand it a lossless
@@ -371,6 +382,7 @@ RE-MOCT renders through your **terminal emulator**, so it uses **the terminal's 
 - **[CHANGELOG.md](CHANGELOG.md)** - release notes
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** - conventions and discipline
 - **[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)** - dependency licenses & obligations
+- **[docs/cue.md](docs/cue.md)** - cue sheets: what is read, how tracks are bounded, limits
 - **[docs/](docs/)** - architecture, AccurateRip pipeline, streaming internals, the
   iHeart case study ([docs/IHeartRadio/](docs/IHeartRadio/)), and reference rip logs
   ([docs/samples/](docs/samples/))

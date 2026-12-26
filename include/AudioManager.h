@@ -73,6 +73,14 @@ public:
     // ONLY armed-state read the UI gets - next_path_ is audio-thread-mutated, so
     // no string accessor exists on purpose.
     bool hasNextArmed() const { return next_decoder_initialised_.load(std::memory_order_acquire); }
+    // True while the armed next track rides on the playing track's decoder: CUE
+    // tracks that follow each other in one file, with no crossfade set (see
+    // LocalFileSource.h). Main thread. For tests and diagnostics; nothing in the
+    // program decides anything by it.
+    bool nextSharesDecoder() const {
+        return next_decoder_initialised_.load(std::memory_order_acquire) && next_src_
+               && next_src_->sharesDecoder();
+    }
 
     // Volume
     void  setVolume(float v);

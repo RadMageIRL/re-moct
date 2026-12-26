@@ -25,6 +25,7 @@
 #include "Config.h"
 #include "StringUtils.h"
 #include "Version.h"
+#include "CueResolve.h"   // cue sheets: settings and the .cue operand
 #ifdef __linux__
 #include "Log.h"
 #include "TlsChain.h"
@@ -50,8 +51,9 @@ static const char* const kUsage =
     "Usage: remoct [FILE|DIRECTORY]...\n"
     "\n"
     "Audio files are added to the playlist; a directory is searched recursively\n"
-    "and its audio files added in sorted order. With no arguments, the previous\n"
-    "session's playlist and browser location are restored.\n"
+    "and its audio files added in sorted order; a .cue file adds the tracks of\n"
+    "its album. With no arguments, the previous session's playlist and browser\n"
+    "location are restored.\n"
     "\n"
     "Options:\n"
     "  -h, --help     show this message and exit\n"
@@ -253,6 +255,13 @@ int main(int argc, char* argv[]) {
         // Bit-perfect: config-only, no key and no menu, so it is applied here and
         // never written back - nothing in the UI can change it (DESIGN-bit-perfect).
         audio.setBitPerfect(config.bit_perfect);
+        // CUE sheets: both settings are read by the resolver, wherever it is asked.
+        cue::sheetsPreferredSetting().store(config.cue_hide_sources);
+        {
+            cue::Encoding enc = cue::Encoding::Utf8;
+            cue::forcedEncodingSetting().store(
+                cue::encodingFromName(config.cue_encoding, enc) ? static_cast<int>(enc) : -1);
+        }
         // Restore EQ
         audio.setEqEnabled(config.eq_enabled);
         for (int b = 0; b < AudioManager::EQ_BANDS; ++b)
@@ -463,6 +472,13 @@ int main(int argc, char* argv[]) {
             std::string arg(argv[i]);
             if (PlaylistManager::isSupportedAudio(arg))
                 playlist.addTrack(arg);
+            else if (cue::isSheetFile(arg)) {
+                // A cue sheet is its album. The sheet's path is part of every
+                // track's identity, so it is made absolute first.
+                std::error_code ec;
+                const auto abs = std::filesystem::absolute(cue::detail::toFsPath(arg), ec);
+                playlist.addCueAlbum(ec ? arg : cue::detail::fromFsPath(abs));
+            }
             else
                 playlist.addDirectory(arg);
         }

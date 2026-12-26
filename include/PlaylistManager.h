@@ -82,6 +82,11 @@ public:
             current_ = entries_.size() - 1;
         rebuildShuffleOrder();
     }
+    // Every playable track of a cue sheet (a .cue file, or an audio file with a
+    // sheet inside), in sheet order. Each is an ordinary row whose path is the
+    // virtual path <container>#cue=NN (CuePath.h). Returns the row of the first
+    // track, npos when the sheet gives none; *added counts the rows that are new.
+    std::size_t addCueAlbum(const std::string& container, int* added = nullptr);
     void        addDirectory(const std::string& dir_path);
     void        removeAt(std::size_t index);
     void        clear();
@@ -230,6 +235,10 @@ private:
 
     void rebuildShuffleOrder();
     static void populateMetadata(PlaylistEntry& entry);
+    // One entry of a playlist file that is being loaded: an audio file, a CUE
+    // virtual track, or a sheet (which stands for its album). Returns the rows
+    // it gave and counts an entry whose file is gone in last_load_missing_.
+    int addLoadedPath(const std::string& abs);
 
     // ── "Is this file already in the playlist?" - asked in exactly one place ──
     //

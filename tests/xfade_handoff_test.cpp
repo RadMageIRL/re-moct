@@ -24,9 +24,11 @@
 #include "AudioManager.h"
 #include "PlaylistManager.h"
 #include "NextArm.h"
+#include "CueResolve.h"   // block 7: a cue album on the product path
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <mmsystem.h>   // timeBeginPeriod: block 8 reads the output every few milliseconds
 
 #include <atomic>
 #include <cmath>
@@ -722,6 +724,216 @@ int main() {
         std::printf("P6: gens %llu %llu %llu %llu\n",
                     (unsigned long long)g0, (unsigned long long)g1,
                     (unsigned long long)g2, (unsigned long long)g3);
+    }
+
+    // ── 7. A cue album on the product path ───────────────────────────────────
+    // Three tracks of ONE file, played by the real AudioManager with the product's
+    // callbacks and the run loop's reconcile poll. Without a crossfade the armed
+    // next track rides on the playing track's decoder (nothing is opened or
+    // sought at a boundary) and the album runs through on splices alone: one
+    // play() call, no restart. With a crossfade each track gets its own decoder
+    // and the album crossfades like three files. Either way every track reports
+    // its OWN title, length and position, which is what the scrobbler, the OS
+    // media card and the progress row read.
+    {
+        const std::string IMG = "xfp7_image.wav", SHEET = "xfp7_image.cue";
+        CHECK(writeWav(IMG, 6.0, 500.0));
+        {
+            FILE* f = std::fopen(SHEET.c_str(), "wb");
+            CHECK(f != nullptr);
+            if (f) {
+                std::fputs("PERFORMER \"P\"\r\nTITLE \"Album\"\r\nFILE \"xfp7_image.wav\" WAVE\r\n"
+                           "  TRACK 01 AUDIO\r\n    TITLE \"One\"\r\n    INDEX 01 00:00:00\r\n"
+                           "  TRACK 02 AUDIO\r\n    TITLE \"Two\"\r\n    INDEX 01 00:02:00\r\n"
+                           "  TRACK 03 AUDIO\r\n    TITLE \"Three\"\r\n    INDEX 01 00:04:00\r\n", f);
+                std::fclose(f);
+            }
+        }
+        for (float xf : { 0.0f, 0.5f }) {
+            AudioManager am7;
+            am7.setVolume(0.0f);
+            am7.toggleMute();
+            am7.crossfade_secs = xf;
+
+            PlaylistManager pl;
+            int added = 0;
+            pl.addCueAlbum(SHEET, &added);
+            CHECK(added == 3);
+            pl.selectAt(0);
+
+            std::string armed, failed;
+            std::atomic<int> cb_plays{0}, ends{0};
+            bool stopped_at_end = false;
+            am7.setPreloadNextCallback([&]{
+                if (pl.queueEmpty() && pl.repeatMode() != RepeatMode::One) pl.next();
+            });
+            am7.setTrackEndCallback([&]{
+                ++ends;
+                if (am7.takeTrackEndAdvanced()) {
+                    if (pl.queueEmpty() && pl.repeatMode() != RepeatMode::One) pl.next();
+                    return;
+                }
+                if (pl.next().has_value()) {
+                    if (auto p = pl.currentPath(); p.has_value()) { ++cb_plays; am7.play(p.value()); }
+                } else {
+                    am7.stop();
+                    stopped_at_end = true;
+                }
+            });
+
+            CHECK(am7.play(pl.currentPath().value_or("")));
+            const std::uint64_t gen = am7.playGeneration();
+            std::vector<std::string> titles;
+            double max_pos[3] = { 0, 0, 0 };
+            int shared = 0, own = 0, bad_len = 0;
+            DWORD t0 = GetTickCount();
+            while ((long)(GetTickCount() - t0) < 20000 && !stopped_at_end) {
+                am7.pollEvents();
+                reconcileNextArm(am7, pl, armed, failed);
+                if (am7.hasNextArmed()) { if (am7.nextSharesDecoder()) ++shared; else ++own; }
+                if (am7.state() == PlaybackState::Playing) {
+                    const TrackInfo& ct = am7.currentTrack();
+                    if (titles.empty() || titles.back() != ct.title) titles.push_back(ct.title);
+                    if (ct.duration_sec != 2 || ct.album != "Album" || ct.artist != "P") ++bad_len;
+                    const size_t ti = titles.size() - 1;
+                    const double pos = am7.positionSec();
+                    if (ti < 3 && pos > max_pos[ti]) max_pos[ti] = pos;
+                }
+                Sleep(5);
+            }
+            std::printf("P7 xfade=%.1f: ends=%d cb_plays=%d shared=%d own=%d titles=%zu max_pos=%.2f/%.2f/%.2f stopped=%d\n",
+                        xf, ends.load(), cb_plays.load(), shared, own, titles.size(),
+                        max_pos[0], max_pos[1], max_pos[2], (int)stopped_at_end);
+            CHECK(stopped_at_end);
+            CHECK(cb_plays.load() == 0);                 // the album ran on swaps, nothing was restarted
+            CHECK(am7.playGeneration() == gen);          // so it was one play instance, never a replay
+            CHECK(titles.size() == 3 && titles[0] == "One" && titles[1] == "Two" && titles[2] == "Three");
+            CHECK(bad_len == 0);                         // every track showed its own length and the sheet's words
+            CHECK(pl.currentPath().value_or("") == cue::makePath(SHEET, 3));
+            for (double mp : max_pos) CHECK(mp > 1.0 && mp < 2.2);   // position counts within the track
+            if (xf == 0.0f) { CHECK(shared > 0); CHECK(own == 0); }  // one decoder for the album
+            else            { CHECK(own > 0);    CHECK(shared == 0); }  // a crossfade needs two
+            CHECK(am7.state() == PlaybackState::Stopped);
+        }
+        std::remove(IMG.c_str()); std::remove(SHEET.c_str());
+    }
+
+    // ── 8. A continuous tone across cue boundaries, as the engine puts it out ──
+    // One file holding one unbroken 500 Hz tone, cut into three tracks by a sheet.
+    // If the engine drops, repeats or misplaces even one sample at a boundary, the
+    // tone has a kink there. The viz ring holds the last 2048 samples of what the
+    // callback produced (46 ms), and a clean sine obeys x[n] = 2cos(w)x[n-1] - x[n-2],
+    // so the ring is read every few milliseconds and every sample in it is checked
+    // against that rule, through both boundaries. Whatever is in the output for one
+    // instant shows up in several snapshots in a row; a snapshot torn by the
+    // callback writing while it is copied shows up in one. So: two violating
+    // snapshots in a row are a kink.
+    //
+    // The detector is proven on a second file, the same tone with its phase turned
+    // by a quarter wave exactly at the first boundary: that kink must be found.
+    {
+        const double kPi = 3.14159265358979, kW = 2.0 * kPi * 500.0 / 44100.0;
+        auto writeTone = [&](const std::string& path, int flip_at_frame) {
+            FILE* f = std::fopen(path.c_str(), "wb");
+            if (!f) return false;
+            const uint32_t sr = 44100, frames = 6 * 44100, bytes = frames * 4;
+            auto u32 = [&](uint32_t v) { std::fwrite(&v, 4, 1, f); };
+            auto u16 = [&](uint16_t v) { std::fwrite(&v, 2, 1, f); };
+            std::fwrite("RIFF", 1, 4, f); u32(36 + bytes); std::fwrite("WAVEfmt ", 1, 8, f); u32(16);
+            u16(1); u16(2); u32(sr); u32(sr * 4); u16(4); u16(16);
+            std::fwrite("data", 1, 4, f); u32(bytes);
+            for (uint32_t i = 0; i < frames; ++i) {
+                const double ph = kW * (double)i + ((flip_at_frame >= 0 && (int)i >= flip_at_frame) ? kPi / 2 : 0.0);
+                const int16_t v = (int16_t)(0.4 * 32767.0 * std::sin(ph));
+                u16((uint16_t)v); u16((uint16_t)v);
+            }
+            std::fclose(f);
+            return true;
+        };
+        auto writeSheet = [&](const std::string& sheet, const std::string& wav) {
+            FILE* f = std::fopen(sheet.c_str(), "wb");
+            if (!f) return false;
+            std::fprintf(f, "PERFORMER \"P\"\r\nTITLE \"Tone\"\r\nFILE \"%s\" WAVE\r\n"
+                            "  TRACK 01 AUDIO\r\n    TITLE \"One\"\r\n    INDEX 01 00:00:00\r\n"
+                            "  TRACK 02 AUDIO\r\n    TITLE \"Two\"\r\n    INDEX 01 00:02:00\r\n"
+                            "  TRACK 03 AUDIO\r\n    TITLE \"Three\"\r\n    INDEX 01 00:04:00\r\n", wav.c_str());
+            std::fclose(f);
+            return true;
+        };
+        struct Heard { int longest_run = 0; int snapshots = 0; int violating = 0; int max_gap_ms = 0; bool finished = false; };
+        auto listen = [&](const std::string& sheet) {
+            Heard h;
+            AudioManager am8;
+            am8.setVolume(0.0f);
+            am8.toggleMute();
+            am8.crossfade_secs = 0.0f;
+            PlaylistManager pl;
+            pl.addCueAlbum(sheet);
+            pl.selectAt(0);
+            std::string armed, failed;
+            bool stopped = false;
+            am8.setPreloadNextCallback([&]{ if (pl.queueEmpty()) pl.next(); });
+            am8.setTrackEndCallback([&]{
+                if (am8.takeTrackEndAdvanced()) { pl.next(); return; }
+                if (pl.next().has_value()) { if (auto p = pl.currentPath(); p.has_value()) am8.play(p.value()); }
+                else { am8.stop(); stopped = true; }
+            });
+            if (!am8.play(pl.currentPath().value_or(""))) return h;
+            const float c = (float)(2.0 * std::cos(kW));
+            int run = 0; DWORD last = GetTickCount(); const DWORD t0 = last;
+            static float buf[AudioManager::VIZ_BUF_SIZE];
+            while ((long)(GetTickCount() - t0) < 20000 && !stopped) {
+                am8.pollEvents();
+                reconcileNextArm(am8, pl, armed, failed);
+                // Judge only where the tone is steady: not the first moments after
+                // the start (the ring still holds silence) and not the tail of the
+                // last track. Both boundaries lie well inside.
+                const std::string title = am8.currentTrack().title;
+                const double pos = am8.positionSec();
+                const bool steady = am8.state() == PlaybackState::Playing &&
+                                    ((title == "One" && pos > 0.3) || title == "Two" || (title == "Three" && pos < 1.5));
+                const DWORD now = GetTickCount();
+                if (steady) {
+                    const int n = am8.copySamples(buf, AudioManager::VIZ_BUF_SIZE);
+                    bool bad = false;
+                    for (int i = 2; i < n && !bad; ++i)
+                        bad = std::fabs(buf[i] - c * buf[i - 1] + buf[i - 2]) > 0.003f;
+                    ++h.snapshots;
+                    if (bad) { ++h.violating; ++run; if (run > h.longest_run) h.longest_run = run; } else run = 0;
+                    if ((int)(now - last) > h.max_gap_ms) h.max_gap_ms = (int)(now - last);
+                } else run = 0;
+                last = now;
+                Sleep(4);
+            }
+            h.finished = stopped;
+            return h;
+        };
+        const std::string T8 = "xfp8_tone.wav", S8 = "xfp8_tone.cue", K8 = "xfp8_kink.wav", KS8 = "xfp8_kink.cue";
+        CHECK(writeTone(T8, -1) && writeSheet(S8, T8));
+        CHECK(writeTone(K8, 2 * 44100) && writeSheet(KS8, K8));
+        timeBeginPeriod(1);
+        const int old_prio = GetThreadPriority(GetCurrentThread());
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        // A run only counts if no pause between two snapshots was long enough for
+        // 46 ms of output to pass unseen. Under a loaded machine that can happen,
+        // so the tone is listened to up to three times for one fully covered run.
+        Heard clean; bool covered = false;
+        for (int attempt = 0; attempt < 3 && !covered; ++attempt) {
+            clean = listen(S8);
+            covered = clean.finished && clean.max_gap_ms < 40 && clean.snapshots > 200;
+            std::printf("P8 tone:  snapshots=%d violating=%d longest_run=%d max_gap=%dms finished=%d\n",
+                        clean.snapshots, clean.violating, clean.longest_run, clean.max_gap_ms, (int)clean.finished);
+        }
+        const Heard kink = listen(KS8);
+        std::printf("P8 kink:  snapshots=%d violating=%d longest_run=%d max_gap=%dms finished=%d\n",
+                    kink.snapshots, kink.violating, kink.longest_run, kink.max_gap_ms, (int)kink.finished);
+        SetThreadPriority(GetCurrentThread(), old_prio);
+        timeEndPeriod(1);
+        CHECK(covered);                       // every instant of the output was looked at
+        CHECK(clean.longest_run < 2);         // and the tone has no kink at either boundary
+        CHECK(kink.finished);
+        CHECK(kink.longest_run >= 2);         // the same check does find a kink that is really there
+        std::remove(T8.c_str()); std::remove(S8.c_str()); std::remove(K8.c_str()); std::remove(KS8.c_str());
     }
 
     std::remove(A.c_str());

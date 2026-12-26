@@ -2,6 +2,7 @@
 #include "StringUtils.h"
 #include "AudioExts.h"    // the canonical audio-extension list, shared with the library scanner
 #include "LibraryIndex.h" // slice 15: foldPathKey, THE path-identity rule (pure, std-only header)
+#include "CueResolve.h"   // cue::resolve: what a CUE virtual track path means
 
 #include <taglib/fileref.h>
 #include <taglib/tag.h>
@@ -86,6 +87,20 @@ std::string PlaylistManager::displayTitleFor(const std::string& path,
 }
 
 void PlaylistManager::populateMetadata(PlaylistEntry& entry) {
+    // A CUE virtual track: its words come from the sheet, not from the tags of
+    // the album file it lies in. A sheet that is gone leaves a row that says
+    // which track of which sheet it was; playing it fails like any missing file.
+    if (cue::isCuePath(entry.path)) {
+        cue::VirtualTrack vt;
+        if (cue::resolve(entry.path, vt)) {
+            entry.display_title = displayTitleFor(entry.path, vt.performer, vt.title);
+            entry.duration_sec  = vt.duration_sec;
+        } else {
+            entry.display_title = foldForDisplay(path_stem(cue::containerOf(entry.path)))
+                                  + " [" + std::to_string(cue::trackOf(entry.path)) + "]";
+        }
+        return;
+    }
     entry.display_title = path_stem(entry.path);
 #ifdef _WIN32
     TagLib::FileRef ref(utf8_to_wide(entry.path).c_str(), true,
@@ -212,15 +227,67 @@ std::size_t PlaylistManager::addCDTrack(const std::string& fake_path,
     return entries_.size() - 1;
 }
 
+std::size_t PlaylistManager::addCueAlbum(const std::string& container, int* added) {
+    if (added) *added = 0;
+    std::size_t first = std::string::npos;
+    const std::shared_ptr<const cue::Album> album = cue::get(container);
+    for (const cue::VirtualTrack& t : album->tracks) {
+        if (!t.playable) continue;
+        const std::size_t before = entries_.size();
+        const std::size_t at = addTrack(t.path);
+        if (at == std::string::npos) continue;
+        if (first == std::string::npos) first = at;
+        if (added && entries_.size() > before) ++*added;
+    }
+    return first;
+}
+
+int PlaylistManager::addLoadedPath(const std::string& abs) {
+    if (cue::isSheetFile(abs)) {
+        if (!path_exists(abs)) { ++last_load_missing_; return 0; }
+        int n = 0;
+        addCueAlbum(abs, &n);
+        return n;
+    }
+    if (cue::isCuePath(abs)) {
+        // Its sheet must be there and must still have that track.
+        cue::VirtualTrack vt;
+        if (!path_exists(cue::containerOf(abs)) || !cue::resolve(abs, vt)) { ++last_load_missing_; return 0; }
+        return addTrack(abs) != std::string::npos ? 1 : 0;
+    }
+    if (path_exists(abs) && isSupportedAudio(abs)) {
+        addTrack(abs);
+        return 1;
+    }
+    if (isSupportedAudio(abs)) ++last_load_missing_;   // audio entry whose file is not on disk
+    return 0;
+}
+
+// The audio files below a folder, in path order. With "sheets stand for their
+// audio" set (cue::sheetsPreferredSetting), a cue sheet that resolves gives its
+// tracks in place of the files it covers.
+static std::vector<std::string> collectDirectory(const std::string& dir_path) {
+    std::vector<std::string> found, sheets;
+    const bool prefer_sheets = cue::sheetsPreferredSetting().load();
+    // skip_permission_denied so we don't crash on protected subdirs
+    fs::directory_options opts = fs::directory_options::skip_permission_denied;
+    for (const auto& de : fs::recursive_directory_iterator(dir_path, opts)) {
+        if (!de.is_regular_file()) continue;
+        const std::string p = de.path().string();
+        if (PlaylistManager::isSupportedAudio(p)) found.push_back(p);
+        else if (prefer_sheets && cue::isSheetFile(p)) sheets.push_back(p);
+    }
+    if (!sheets.empty()) {
+        std::sort(sheets.begin(), sheets.end());
+        cue::replaceCoveredAudio(found, sheets);
+    }
+    std::sort(found.begin(), found.end());
+    return found;
+}
+
 void PlaylistManager::addDirectory(const std::string& dir_path) {
     try {
-        std::vector<std::string> found;
-        // skip_permission_denied so we don't crash on protected subdirs
-        fs::directory_options opts = fs::directory_options::skip_permission_denied;
-        for (const auto& de : fs::recursive_directory_iterator(dir_path, opts))
-            if (de.is_regular_file() && isSupportedAudio(de.path().string()))
-                found.push_back(de.path().string());
-        std::sort(found.begin(), found.end());
+        const std::vector<std::string> found = collectDirectory(dir_path);
         for (const auto& f : found) addTrack(f);
     } catch (...) {}
 }
@@ -423,12 +490,7 @@ int PlaylistManager::loadM3U(const std::string& path) {
             if (p.is_relative())
                 p = fs::path(path).parent_path() / p;
             std::string abs = p.string();
-            if (path_exists(abs) && isSupportedAudio(abs)) {
-                addTrack(abs);
-                ++added;
-            } else if (isSupportedAudio(abs)) {
-                ++last_load_missing_;   // audio entry whose file is not on disk
-            }
+            added += addLoadedPath(abs);
         } catch (...) { ++last_load_missing_; }
     }
     return added;
@@ -479,12 +541,7 @@ int PlaylistManager::loadPLS(const std::string& path) {
             fs::path fp(p);
             if (fp.is_relative()) fp = fs::path(path).parent_path() / fp;
             std::string abs = fp.string();
-            if (path_exists(abs) && isSupportedAudio(abs)) {
-                addTrack(abs);
-                ++added;
-            } else if (isSupportedAudio(abs)) {
-                ++last_load_missing_;   // audio entry whose file is not on disk
-            }
+            added += addLoadedPath(abs);
         } catch (...) { ++last_load_missing_; }
     }
     return added;
@@ -599,12 +656,7 @@ int PlaylistManager::loadXSPF(const std::string& path) {
             fs::path fp(uri);
             if (fp.is_relative()) fp = fs::path(path).parent_path() / fp;
             std::string abs = fp.string();
-            if (path_exists(abs) && isSupportedAudio(abs)) {
-                addTrack(abs);
-                ++added;
-            } else if (isSupportedAudio(abs)) {
-                ++last_load_missing_;   // audio entry whose file is not on disk
-            }
+            added += addLoadedPath(abs);
         } catch (...) { ++last_load_missing_; }
     }
     return added;
@@ -688,12 +740,7 @@ void PlaylistManager::addDirectoryAsync(const std::string& dir_path) {
     // Collect all audio file paths (fast - no TagLib yet)
     std::vector<std::string> found;
     try {
-        for (const auto& de : fs::recursive_directory_iterator(
-                dir_path, fs::directory_options::skip_permission_denied)) {
-            if (de.is_regular_file() && isSupportedAudio(de.path().string()))
-                found.push_back(de.path().string());
-        }
-        std::sort(found.begin(), found.end());
+        found = collectDirectory(dir_path);
     } catch (...) {}
 
     if (found.empty()) return;

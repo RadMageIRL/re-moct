@@ -68,7 +68,7 @@ public:
     // Where it gets and puts things. Every member has a default that is the real
     // one; a test gives its own.
     struct Ways {
-        core::IMediaControl* media = nullptr;                                 // null: core::mediaControl(), made on the thread
+        core::IMediaControl* media = nullptr;                                 // null: core::mediaControl(), made on the thread when media_on is first true
         core::IIpc*          discord_ipc = nullptr;                           // null: the real one
         std::function<bool(const engineproto::Command&)> post;                // to the engine
         std::function<void(const std::string& raw_now_playing, const std::vector<std::uint8_t>&)> recorder_art;
@@ -99,6 +99,7 @@ public:
 private:
     static std::int64_t nowMs();
     void run();
+    void makeCard();
     void step(const Facts& f);
     void followStation(const Facts& f);
     void followCard(const Facts& f);

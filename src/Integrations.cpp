@@ -77,8 +77,6 @@ void Integrations::post(engineproto::Cmd c, double number) {
 }
 
 void Integrations::run() {
-    // The card is made here, on the thread that uses it.
-    media_ = ways_.media ? ways_.media : &core::mediaControl();
     MediaRouter::Sinks s;
     s.play        = [this] { post(engineproto::Cmd::Resume); };
     s.pause       = [this] { post(engineproto::Cmd::Pause); };
@@ -91,8 +89,6 @@ void Integrations::run() {
     s.seekAbs     = [this](double t) { std::lock_guard<std::mutex> lk(mtx_); seek_.setAbsolute(t, facts_.row); };
     s.seekRel     = [this](double d) { std::lock_guard<std::mutex> lk(mtx_); seek_.addRelative(d, facts_.row); };
     router_.setSinks(std::move(s));
-    media_->setCommandHandler([this](core::MediaEvent e) { router_.post(e); });
-    media_->setDefaultArt(ways_.logo());
 
     while (run_.load()) {
         Facts f; bool have;
@@ -106,14 +102,24 @@ void Integrations::run() {
         passes_.fetch_add(1);
     }
     // Nothing of ours is left on the screen.
-    media_->setCommandHandler(nullptr);
-    media_->clear();
+    if (media_) { media_->setCommandHandler(nullptr); media_->clear(); }
     if (discord_shown_) discord_.clearActivity();
     discord_.disconnect();
 }
 
+// The card is made on the thread that uses it, and not before it is wanted: to
+// make it is to be in the system's list of players, where a media key can go to
+// it. With os_media_control off there is none.
+void Integrations::makeCard() {
+    if (media_) return;
+    media_ = ways_.media ? ways_.media : &core::mediaControl();
+    media_->setCommandHandler([this](core::MediaEvent e) { router_.post(e); });
+    media_->setDefaultArt(ways_.logo());
+}
+
 void Integrations::step(const Facts& f) {
     if (f.media_on) {
+        makeCard();
         media_->pump();
         // The keys work whatever an interface is showing, except while a CD is
         // being ripped: the ripper owns the drive, and a change of track in the

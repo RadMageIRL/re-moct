@@ -47,6 +47,7 @@ struct FakeCard : core::IMediaControl {
     void setCommandHandler(std::function<void(core::MediaEvent)> h) override { std::lock_guard<std::mutex> l(m); handler = std::move(h); }
     void pump() override { std::lock_guard<std::mutex> l(m); ++pumps; }
     void press(core::MediaCommand c, double s = 0) { std::function<void(core::MediaEvent)> h; { std::lock_guard<std::mutex> l(m); h = handler; } if (h) h({ c, s }); }
+    bool wired() { std::lock_guard<std::mutex> l(m); return static_cast<bool>(handler); }
     Bytes defaultArt() { std::lock_guard<std::mutex> l(m); return logo; }
     std::size_t count() { std::lock_guard<std::mutex> l(m); return shown.size(); }
     core::MediaMeta back() { std::lock_guard<std::mutex> l(m); return shown.empty() ? core::MediaMeta{} : shown.back(); }
@@ -117,12 +118,11 @@ struct Rig {
 
 static void theCard() {
     Rig r;
-    CHECK(until([&] { return !r.card.defaultArt().empty(); }) && r.card.defaultArt().size() == 4);
     r.file("/a.flac", "A", "One", "Al", 1);
     r.look(); r.passes(3);
     CHECK(r.card.count() == 0 && r.card.positions == 0);                       // switched off: nothing is shown, nothing is read
     CHECK(r.n(r.embedded) == 0);
-    r.f.media_on = true; r.f.card_position = 3; r.look();
+    r.f.media_on = true; r.f.card_position = 3; r.look(); CHECK(until([&] { return !r.card.defaultArt().empty(); }) && r.card.defaultArt().size() == 4);
     CHECK(until([&] { return r.card.count() == 1; }));
     CHECK(r.card.back().artist == "A" && r.card.back().title == "One" && r.card.back().album == "Al" && r.card.back().art_bytes == Bytes({ 1, 2, 3 }) && r.card.back().art.empty());
     r.f.card_position = 4.5; r.look(); r.passes(5);
@@ -216,6 +216,8 @@ static void discordClock() {
 
 static void discord() {
     Rig r; r.file("/a.flac", "Artist", "Song", "Album", 1); r.f.rec.position = 30; r.look(); r.passes(3);
+    // The media card is off: none is made, so no media key of the system can come here. Switched on, there it is.
+    CHECK(!r.card.wired() && r.card.defaultArt().empty()); r.f.media_on = true; r.look(); r.passes(2); CHECK(r.card.wired() && !r.card.defaultArt().empty()); r.f.media_on = false; r.look(); r.passes(2);
     CHECK(r.pipe.opened == 0);                                                  // switched off: not even connected
     r.f.discord_on = true; r.look();
     CHECK(until([&] { return r.pipe.activities().size() == 2; }));              // the logo at once, the cover when it is found

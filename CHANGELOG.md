@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   too, but it held only for a test hook: the interface kept the engine waiting while it wrote.
 - A CD track that has just begun is no longer skipped. The end of the track before could be
   signalled a second time.
+- With `os_media_control=0` the engine is not in the system's list of players at all. It was
+  there with an empty card, and a media key could go to it and do nothing.
 - On Windows, when many interfaces and commands arrive at the same moment, each gets in. One
   that came second three times in a row was told that no engine is running.
 

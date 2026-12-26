@@ -12,9 +12,9 @@ name: CI
 
 on:
   push:
-    branches: [restructure, main, experimental/win-pdcurses]
+    branches: [main, dev]
   pull_request:
-    branches: [restructure, main, experimental/win-pdcurses]
+    branches: [main, dev]
 
 jobs:
   linux:

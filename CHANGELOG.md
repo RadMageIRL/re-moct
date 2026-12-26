@@ -5,6 +5,26 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0-dev.2] - not released
+
+A development candidate, like 1.7.0-dev.1 below it. Five faults that 1.6.5 has as well.
+
+### Fixed
+
+- **A CD track is heard to its end.** The last 1.3 seconds or so of every track were cut off:
+  the end was announced when the drive had read the last sector, not when it had been heard.
+  Many tracks end in silence, which hid it; a live album does not.
+- **A CD track is no longer skipped at the change.** Now and then the track that had just begun
+  was taken for finished as well, and the one after it came.
+- **The system's media controls show title and artist without an account.** Without Last.fm,
+  ListenBrainz or Discord they said that something plays, and not what.
+- **`os_media_control=0` leaves no empty entry.** With the media controls switched off, a player
+  without a title still stood in the system's list, with keys that did nothing.
+- **On Linux, a terminal that takes no output no longer stops the music.** In a remote session
+  that hangs, or a multiplexer that nobody reads, the next track did not start after a while,
+  and plays were counted late or not at all. Now the music goes on, what plays is counted when
+  it plays, and the media keys work. The screen catches up when the terminal is back.
+
 ## [1.7.0-dev.1] - not released
 
 A development candidate. It is not a release: there is no tag, no package and no download for

@@ -881,6 +881,107 @@ int main() {
         std::remove(LONG.c_str());
     }
 
+    // ── 10. The gate for playlist and queue changes (PlaylistEdit.h) ─────────
+    // A client holds the playlist read-only; what it may change goes through
+    // Engine::edit(). The gate decides once what a change means beyond the row:
+    // rows that move for a reason that is no start are no play, and a queued
+    // track must not be passed by.
+    {
+        struct Counts : services::Store {
+            bool servicesWanted() const override { return false; }
+            services::Accounts accounts() const override { return {}; }
+            void   recordPlay(const std::string& p) override { plays.push_back(p); }
+            double bookPosition(const std::string&) const override { return 0.0; }
+            void   setBookPosition(const std::string&, double) override {}
+            double episodePosition(const std::string&) const override { return 0.0; }
+            void   setEpisodePosition(const std::string&, double) override {}
+            void   setEpisodePlayed(const std::string&, bool) override {}
+            void   save() override {}
+            std::vector<std::string> plays;
+        } counts;
+        using engineproto::Cmd;
+        const std::string LONGA = "eng_gate.wav";
+        CHECK(writeWav(LONGA, 20.0, 260.0));
+        AudioManager am;
+        am.setVolume(0.0f);
+        am.toggleMute();
+        am.crossfade_secs = 0.0f;
+        PlaylistManager pl;
+        Engine engine(am, pl);
+        engine.installAdvancePolicy();
+        engine.services().attachStore(&counts);
+        engine.startClock();
+        const PlaylistManager& view = pl;                         // what a client has
+        auto until = [&](auto pred, int ms) { const DWORD t0 = GetTickCount(); while ((long)(GetTickCount() - t0) < ms) { if (pred()) return true; Sleep(10); } return pred(); };
+        auto cmd   = [&](engineproto::Command c) { Engine::Guard g(engine); return engine.execute(c); };
+        auto plays = [&] { Engine::Guard g(engine); return counts.plays.size(); };
+        auto settled = [&] { Sleep(180); };
+        {
+            Engine::Guard g(engine);
+            PlaylistEdit& edit = engine.edit();
+            CHECK(edit.edits() == 0);
+            CHECK(edit.addTrack(A) == 0 && edit.addTrack(B) == 1 && edit.addTrack(LONGA) == 2 && edit.addTrack(C) == 3);
+            CHECK(edit.addTrack(B) == 1);                         // a path that is there already: its row
+            CHECK(edit.addStream("http://127.0.0.1:9/none", "RADIO: none") == 4);
+            CHECK(view.size() == 5 && edit.edits() == 6);
+            edit.setDisplayTitle(4, "RADIO: renamed");
+            CHECK(view.at(4).display_title == "RADIO: renamed");
+            edit.removeAt(4);
+            CHECK(view.size() == 4);
+        }
+        // LONGA plays on row 2. Rows above it are moved and removed: the current row's
+        // number changes each time, and none of it is a play.
+        CHECK(cmd({ Cmd::PlayRow, "", 0.0, 2 }).started); settled();
+        CHECK(plays() == 1);
+        { Engine::Guard g(engine); engine.edit().moveUp(2); CHECK(view.current() == 1 && view.at(1).path == LONGA); }
+        settled(); CHECK(plays() == 1);
+        { Engine::Guard g(engine); engine.edit().moveDown(1); CHECK(view.current() == 2); }
+        settled(); CHECK(plays() == 1);
+        { Engine::Guard g(engine); engine.edit().removeAt(0); CHECK(view.current() == 1 && view.size() == 3); }
+        settled(); CHECK(plays() == 1);
+        { Engine::Guard g(engine); engine.edit().cycleSort(); }
+        settled(); CHECK(plays() == 1);
+        { Engine::Guard g(engine); CHECK(am.state() == PlaybackState::Playing && am.currentTrack().path == LONGA); }   // and it played on through all of it
+        // The same shift made past the gate is read as a play: the gate is what tells the two apart.
+        { Engine::Guard g(engine); const std::size_t cur = view.current(); pl.selectAt(cur == 0 ? 1 : 0); }
+        settled(); CHECK(plays() == 2);
+        // Queued while a next track is armed: the queued one is heard next, not the armed one.
+        std::string queued;
+        {
+            Engine::Guard g(engine);
+            pl.selectAt(pl.size() - 1);                          // put the list on its last row, whatever the sort made of it
+            engine.services().rowMoved();
+            queued = view.at(0).path == LONGA ? view.at(1).path : view.at(0).path;
+            PlaylistEntry qe; qe.path = queued;
+            engine.edit().queueAdd(qe);
+            CHECK(view.queueSize() == 1);
+        }
+        cmd({ Cmd::SeekTo, "", 19.3 });
+        CHECK(until([&] { Engine::Guard g(engine); return am.currentTrack().path == queued && am.state() == PlaybackState::Playing; }, 5000));
+        { Engine::Guard g(engine); CHECK(view.queueSize() == 0); }
+        {
+            Engine::Guard g(engine);
+            PlaylistEntry q1; q1.path = A; PlaylistEntry q2; q2.path = B;
+            engine.edit().queueAdd(q1); engine.edit().queueAdd(q2);
+            engine.edit().queueRemoveAt(0);
+            CHECK(view.queueSize() == 1 && view.queueAt(0).path == B);
+            engine.edit().queueRemoveIf([&](const PlaylistEntry& e) { return e.path == B; });
+            CHECK(view.queueSize() == 0);
+            engine.edit().queueAdd(q1); engine.edit().queueClear();
+            CHECK(view.queueSize() == 0);
+            engine.edit().removeIf([&](const PlaylistEntry& e) { return e.path == LONGA; });
+            CHECK(view.size() == 2);
+            engine.edit().clear();
+            CHECK(view.empty());
+            CHECK(engine.edit().edits() >= 20);
+        }
+        cmd({ Cmd::Stop });
+        engine.stopClock();
+        std::printf("E10 gate: edits=%llu plays=%zu ui_ticks=%llu\n", (unsigned long long)engine.edit().edits(), counts.plays.size(),
+                    (unsigned long long)(engine.ticks() - engine.clockTicks()));
+        std::remove(LONGA.c_str());
+    }
+
     for (const std::string& f : { IMG, SHEET, A, B, C }) std::remove(f.c_str());
     if (g_fail == 0) { std::printf("engine_clock_test: ALL PASS\n"); return 0; }
     std::printf("engine_clock_test: %d FAILURE(S)\n", g_fail);

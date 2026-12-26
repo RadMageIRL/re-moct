@@ -25,7 +25,7 @@ namespace { thread_local bool t_on_clock = false; }
 bool Engine::onClockThread() { return t_on_clock; }
 
 Engine::Engine(AudioManager& audio, PlaylistManager& playlist)
-    : audio_(audio), playlist_(playlist), services_(audio, playlist) {
+    : audio_(audio), playlist_(playlist), services_(audio, playlist), edit_(playlist, services_, audio) {
     // The first line a process writes to the log is slow: the logger looks through
     // its folder for old files to trim (1.8 s were measured in a full temporary
     // folder). That must not happen inside a tick, at a track boundary. So it
@@ -511,6 +511,7 @@ engineproto::Reply Engine::execute(const engineproto::Command& c) {
             break;
         case Cmd::QueueClear: playlist_.queueClear(); audio_.clearNext(); break;
         case Cmd::SetSleep:   services_.setSleep(c.index); break;
+        case Cmd::ToggleMute: audio_.toggleMute(); break;
         case Cmd::GetStatus:  break;
     }
     if (r.result != Result::Ok) r.started = false;

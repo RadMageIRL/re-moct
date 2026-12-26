@@ -77,7 +77,7 @@ int main() {
     CHECK(bad({ Cmd::PlayStream, "http://example.invalid/live", 0, -2 }) == "no such row");
     CHECK(bad({ Cmd::PlayStream, "http://example.invalid/live", 0, 2000000 }) == "no such row");
     CHECK(ok({ Cmd::Next, "", 0, -1, true }) && ok({ Cmd::Previous, "", 0, -1, true }));
-    CHECK(static_cast<int>(Cmd::SetSleep) == 21);
+    CHECK(static_cast<int>(Cmd::SetSleep) == 21 && static_cast<int>(Cmd::ToggleMute) == 22 && ok({ Cmd::ToggleMute }));
     CHECK(ok({ Cmd::SetSleep, "", 0, 0 }) && ok({ Cmd::SetSleep, "", 0, 15 }) && ok({ Cmd::SetSleep, "", 0, 1440 }));
     CHECK(bad({ Cmd::SetSleep, "", 0, -1 }) == "the sleep timer is 0 to 1440 minutes");
     CHECK(bad({ Cmd::SetSleep, "", 0, 1441 }) == "the sleep timer is 0 to 1440 minutes");
@@ -93,7 +93,7 @@ int main() {
     // A command number that is none.
     Command junk; junk.cmd = static_cast<Cmd>(9999);
     CHECK(bad(junk) == "unknown command");
-    junk.cmd = static_cast<Cmd>(22);
+    junk.cmd = static_cast<Cmd>(23);
     CHECK(bad(junk) == "unknown command");
     junk.cmd = static_cast<Cmd>(0);
     CHECK(bad(junk) == "unknown command");

@@ -1,6 +1,7 @@
 #pragma once
 #include <memory>
 class Engine;                    // Engine.h
+class PlaylistEdit;
 namespace cue { struct Album; }   // CueResolve.h; the browser holds one by pointer
 #include "EngineProtocol.h"
 #include "TextInput.h"
@@ -63,7 +64,7 @@ public:
     // tests inject a fake here (constructor injection - no setNotify global).
     // media == nullptr -> the production platform impl (core::mediaControl());
     // tests inject a fake here (constructor injection, the notify_ pattern).
-    UIManager(PlaylistManager& playlist, AudioManager& audio,
+    UIManager(const PlaylistManager& playlist, AudioManager& audio,
               DigiConfig& config,
               const std::string& initial_dir = "",
               core::INotify* notify = nullptr,
@@ -74,6 +75,7 @@ public:
     // except the wait for a key.
     void attachEngine(Engine* e);
     void transport(engineproto::Cmd c, double number = 0.0, int index = -1, bool flag = false);
+    PlaylistEdit& edit();        // every change to the playlist and the queue: the engine's gate
     std::optional<std::string> playRow(std::size_t row);
     engineproto::Reply send(const engineproto::Command& k);
 
@@ -401,7 +403,7 @@ private:
     void gotoTabComplete();
     std::vector<std::string> gotoGetMatches(const std::string& partial) const;
 
-    PlaylistManager& playlist_;
+    const PlaylistManager& playlist_;   // read only: every change goes through the engine (PlaylistEdit.h)
     AudioManager&    audio_;
     DigiConfig&      config_;
 

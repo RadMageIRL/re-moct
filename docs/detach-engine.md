@@ -33,7 +33,8 @@ for a key, then the work). There is no place to cut that with one stroke. So the
 2. Engine work moves out of the UI into the engine, one piece at a time (done so far: the
    advance policy, arming, and the first of the services, see "The services" below).
 3. Commands and events, in the same process, until the UI needs nothing else for transport
-   (every start and every transport key: done, see below; playlist and queue changes: not yet).
+   (done: every start, every transport key, every change to the playlist and the queue; see
+   below).
 4. Only then a local transport (named pipe, Unix socket), the command line, attach and detach.
 
 Each step leaves a program that passes the whole test suite and behaves as before when
@@ -156,20 +157,35 @@ process. The protocol number is 1. A field or a command may be added; nothing is
 The logic of each of these moved into `Engine::execute` or was already one call.
 
 **No place in the UI starts playback by itself any more.** `UIManager.cpp` holds no call of
-`AudioManager::play`, `beginStream` or `playCDTrack`.
+`AudioManager::play`, `beginStream` or `playCDTrack`, and its stops (quit, a deleted file)
+and the mute key are commands too.
 
-**What it does not send through it yet:**
+**The UI can not change the playlist or the queue by itself any more.** It holds the
+playlist as `const PlaylistManager&`: it reads every row every frame, as before, and
+nothing that changes a row compiles. The 37 places that added, removed, moved, sorted,
+renamed or queued go through `include/PlaylistEdit.h` (`Engine::edit()`), which is the
+whole list of changes the engine accepts from a client:
 
-- The 16 stops the UI makes for reasons of its own (quit, eject, a deleted file, a failed
-  stream, the sleep timer), and the two seeks that restore a resume position.
-- Everything that changes the playlist or the queue. The UI adds rows, removes them, sorts
-  and queues by itself, and reads the playlist by row every frame.
-- Everything that is not transport: the equaliser, the output device, crossfade, the
-  recorder, the visualiser's data.
+| | |
+|---|---|
+| add | a track, a track whose tags are known already, a station, a CD track, a cue album, a folder (read in the background), a playlist file |
+| remove | a row, the rows of a kind (a CD that left its drive), everything |
+| move | a row up, a row down, sort |
+| rename | the text a row shows |
+| the play queue | add, remove one, remove the rows of a kind, clear |
 
-`play` (by name) and `queue add` exist as commands and are tested without a UI
-(`tests/engine_clock_test.cpp`, block 5); the UI does not use them, because its own adds
-carry metadata that a name does not.
+What a change means beyond the row is decided in the gate, once, and no longer at each
+place that makes it: a row that moves for a reason that is no start is no play (three places
+in the UI used to tell the play-count trigger themselves), and a track that is queued drops
+what was armed behind the playing one, so that a crossfade can not pass the queue by (one
+place did).
+
+**What the UI still does to the audio manager directly**, counted by making its reference
+`const` for one compile and putting it back: 54 places, none of them transport. The
+equaliser (14), the stream recorder (9), the CD drive (9), station settings (6), the output
+device (3), balance (3), ReplayGain (1), and a few latches it reads by taking them. These are
+settings and devices. They are the reason the full interface can not be put at the other
+end of a pipe yet.
 
 A CD row is started through a hook the UI sets (`cd_reopen`), because the drive, its picker
 and the ripper are still the UI's. Without that hook the engine refuses CD rows.

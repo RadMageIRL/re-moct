@@ -42,6 +42,7 @@
 
 #include "EngineProtocol.h"
 #include "PlaybackServices.h"
+#include "PlaylistEdit.h"
 
 #include <atomic>
 #include <chrono>
@@ -109,6 +110,10 @@ public:
     PlaybackServices&       services()       { return services_; }
     const PlaybackServices& services() const { return services_; }
 
+    // Every change to the playlist and to the queue (PlaylistEdit.h). A client
+    // has a const reference to the playlist and this, and nothing else.
+    PlaylistEdit& edit() { return edit_; }
+
     // Wires AudioManager's track-end and preload callbacks to the advance
     // policy. Once, before anything plays.
     void installAdvancePolicy();
@@ -149,6 +154,7 @@ private:
     PlaylistManager& playlist_;
     std::recursive_mutex mtx_;
     PlaybackServices services_;
+    PlaylistEdit     edit_;
     std::chrono::steady_clock::time_point last_services_at_ {};
 
     // UI-thread mirrors no more: the engine owns what is armed (see NextArm.h

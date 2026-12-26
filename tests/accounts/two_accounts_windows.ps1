@@ -51,12 +51,13 @@ Say 'and ends' (A shutdown) 0; Start-Sleep 2; Say 'no pipe is left' (@(Pipes).Co
 # the second account is first: a pipe under the name that the first account's engine would use
 @"
 param([string]`$name)
-`$s = New-Object IO.Pipes.NamedPipeServerStream(`$name, [IO.Pipes.PipeDirection]::InOut, 4); `$t = `$s.WaitForConnectionAsync(); 'open'
-`$b = New-Object byte[] 4096; for (`$i = 0; `$i -lt 80; `$i++) { if (`$t.IsCompleted) { `$n = `$s.Read(`$b, 0, 4096); "heard `$n bytes"; break }; Start-Sleep -Milliseconds 250 }
+`$s = New-Object IO.Pipes.NamedPipeServerStream(`$name, [IO.Pipes.PipeDirection]::InOut, 4, [IO.Pipes.PipeTransmissionMode]::Byte, [IO.Pipes.PipeOptions]::Asynchronous); `$t = `$s.WaitForConnectionAsync(); 'open'
+`$b = New-Object byte[] 4096; `$end = (Get-Date).AddSeconds(40)      # it stays: a caller that hangs up does not make room for an engine
+while ((Get-Date) -lt `$end) { if (`$t.IsCompleted) { `$r = `$s.ReadAsync(`$b, 0, 4096); if (`$r.Wait(3000)) { "heard `$(`$r.Result) bytes" }; `$s.Disconnect(); `$t = `$s.WaitForConnectionAsync() }; Start-Sleep -Milliseconds 100 }
 "@ | Set-Content "$D\squat.ps1"
 $sq = StartB $ps @('-NoProfile','-ExecutionPolicy','Bypass','-File',"$D\squat.ps1",$mine[0]); $on = $script:n; Start-Sleep 5
 Say 'the pipe of the second account is there' (@(Pipes) -contains $mine[0]) $true
 $r = A status; "status says ($r): $script:said"; Say 'the first account does not take it for its engine' ($r -ne 0) $true
 $r = A --daemon; "--daemon says ($r): $script:said"; Say 'and starts no engine on it' ($r -ne 0) $true
-$null = $sq.WaitForExit(30000); $h = "$(Get-Content "$D\out\$on.txt" -Raw)"; Say 'and tells it nothing' ($h -match 'heard [1-9]') $false
+Say 'the pipe of the second account is still there' (@(Pipes) -contains $mine[0]) $true; $null = $sq.WaitForExit(60000); $h = "$(Get-Content "$D\out\$on.txt" -Raw)"; Say 'and tells it nothing' ($h -match 'heard [1-9]') $false
 "RESULT: $script:P passed, $script:F failed"; exit [int]($script:F -ne 0)

@@ -64,6 +64,7 @@ set(REMOCT_SOURCES
     src/main.cpp
     src/UIManager.cpp
     src/AudioManager.cpp
+    src/Engine.cpp                # experimental-detachengine: the engine's clock, lock and advance policy
     src/PlaylistManager.cpp
     src/LibraryScanner.cpp        # library slice 3: the [Library] section now drives it
     src/Config.cpp

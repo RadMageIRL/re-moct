@@ -23,6 +23,7 @@
 #include "UIManager.h"
 #include "AudioManager.h"
 #include "PlaylistManager.h"
+#include "Engine.h"
 #include "Config.h"
 #include "StringUtils.h"
 #include "Version.h"
@@ -286,187 +287,13 @@ int main(int argc, char* argv[]) {
         if (!config.playlist_paths.empty())
             playlist.selectAt(config.playlist_current);
 
-        // ── Preload-only callback (after crossfade swap) ──────────────────
-        // Accounts for WHAT the swap consumed - the one job the reconcile poll
-        // (XF C3, UIManager::reconcileNextArm) cannot do, because only this
-        // callback fires exactly once per completed swap.
-        //
-        // Since C3 the armed track can be the QUEUE HEAD, and a completed
-        // crossfade consumes it WITHOUT passing through the track-end callback's
-        // queue-pop (a crossfade completion raises preload_next_flag_, never
-        // track_ended_flag_). The head must be popped HERE, or it stays queued,
-        // the poll re-arms the same entry on the next tick, and queue item 1
-        // replays forever - never advancing, never returning to the playlist.
-        //
-        // The identity test is exact: installPendingSwap() ran at the top of
-        // THIS pollEvents pass (C1), so currentTrack() is already the swapped-in
-        // track, and its .path is the verbatim string the poll armed from
-        // queueAt(0) (LocalFileSource carries the open path unchanged). If the
-        // head does NOT match, the head was removed or replaced mid-fade while
-        // the committed fade played the old entry anyway - nothing to consume,
-        // leave the queue alone.
-        //
-        // Queue empty -> the swap consumed the playlist successor: advance the
-        // index past it, as always. The repeat-one check is real since XF item
-        // 4: next() NAVIGATES under repeat-one now (the old identity early
-        // return is gone), and a swap cannot happen under repeat-one anyway
-        // (R1a/b) - the guard keeps that invariant local. The pop deliberately
-        // does NOT advance the playlist index - a queued track is an override
-        // lane, and afterwards playback resumes from the playlist position it
-        // interrupted, exactly as the track-end pop path behaves.
-        audio.setPreloadNextCallback([&]() {
-            if (!playlist.queueEmpty() &&
-                playlist.queueAt(0).path == audio.currentTrack().path) {
-                playlist.queuePop();
-                return;
-            }
-            if (playlist.queueEmpty() &&
-                playlist.repeatMode() != RepeatMode::One)
-                playlist.next();
-            // Queue has items but the head was not what swapped in: leave the
-            // playlist index where it is - on_track_end_ / the poll handle it.
-        });
-
-        // ── Auto-advance callback ─────────────────────────────────────────
-        audio.setTrackEndCallback([&]() {
-
-            // Podcast episode finished: mark it played and STOP - no auto-advance
-            // into the music queue. g_ui is set before ui.run() (this fires during it).
-            if (g_ui && g_ui->onEpisodeTrackEnd()) return;
-
-            // ── Gapless-splice advance: account, never restart ────────────
-            // When crossfade is inactive at a boundary (crossfade_secs 0, or a
-            // varispeed track end - speed != 1 suppresses the fade trigger but
-            // not arming), the audio thread's splice already swapped the armed
-            // track in: it IS playing. This callback's only job then is the
-            // same accounting the crossfade-completion callback does - pop the
-            // consumed queue head, or advance the playlist index - and NOT the
-            // restart-from-zero it used to do, which doubled the first ~10-90ms
-            // of the track (audible on a quiet intro). Identity test exact as
-            // in the preload callback: installPendingSwap ran at the top of
-            // this pollEvents pass, and paths ride verbatim.
-            if (audio.takeTrackEndAdvanced()) {
-                if (!playlist.queueEmpty() &&
-                    playlist.queueAt(0).path == audio.currentTrack().path)
-                    playlist.queuePop();
-                else if (playlist.queueEmpty() &&
-                         playlist.repeatMode() != RepeatMode::One)
-                    playlist.next();
-                return;
-            }
-
-            // Helper: route a path to CD or file playback
-            auto play_path = [&](const std::string& p) {
-#ifdef _WIN32
-                std::string drive; int track_num;
-                if (parseCDPath(p, drive, track_num)) {
-                    // Slice 3: auto-advance reopen (mid-playback) - fails silently by
-                    // design on an empty tray (openCD no-ops, playCDTrack returns false,
-                    // advance ends). An ejected disc here is already caught by the reader-
-                    // thread detector -> UIManager playing-eject purge; see the queue-pop
-                    // reopen below. reopenCDForAction (UIManager) isn't reachable from here.
-                    if (!audio.cdMode()) audio.openCD(drive);
-                    audio.playCDTrack(track_num);
-                    return;
-                }
-                if (audio.cdMode()) audio.closeCD();
-#endif
-                audio.play(p);
-                // No arming here (XF C3): the reconcile poll re-arms on the next
-                // UI tick against the resolver - queue head first, then peekNext,
-                // never under repeat-one. This retires the C2 repeat-one guard
-                // that lived here along with the arm itself.
-            };
-
-            // ── Queue priority ────────────────────────────────────────────
-            while (!playlist.queueEmpty()) {
-                auto entry = playlist.queuePop();
-                if (!entry.has_value()) break;
-                const std::string& qpath = entry->path;
-                audio.clearNext();
-#ifdef _WIN32
-                std::string drive; int track_num;
-                if (parseCDPath(qpath, drive, track_num)) {
-                    // Slice 3: this auto-advance queue-pop is a second reopen shape
-                    // (openCD on the !cdMode branch). It fails SILENTLY BY DESIGN on
-                    // an empty tray (continue, no row-purge/toast) - unlike the UI
-                    // paths' reopenCDForAction. That helper lives in UIManager and
-                    // isn't reachable here, and it isn't needed: this runs mid-
-                    // playback (a track just ended), so an ejected disc is already
-                    // caught by the reader-thread detector (CDSource media_removed_
-                    // -> UIManager's playing-eject purge). This path only skips the
-                    // dead queue entry and advances.
-                    if (audio.cdMode()) {
-                        if (track_num > (int)audio.cdTracks().size()) continue;
-                        audio.playCDTrack(track_num);
-                    } else {
-                        if (!audio.openCD(drive)) continue;
-                        if (track_num > (int)audio.cdTracks().size()) { audio.closeCD(); continue; }
-                        audio.playCDTrack(track_num);
-                    }
-                    return;
-                }
-                if (audio.cdMode()) audio.closeCD();
-#endif
-                play_path(qpath);
-                return;
-            }
-
-            // ── Repeat-one: replay the current row ────────────────────────
-            // ABOVE the CD block on purpose (XF item 4): with next()'s old
-            // repeat-one early return removed so n/p can navigate, the CD
-            // block's next() would ADVANCE the disc under repeat-one. Handling
-            // repeat-one first keeps CD repeat-one looping - play_path routes
-            // CD rows through parseCDPath/playCDTrack itself.
-            if (playlist.repeatMode() == RepeatMode::One) {
-                if (auto p = playlist.currentPath(); p.has_value()) {
-                    // Tell the scrobbler a NEW PASS of the same track is starting.
-                    // It identifies tracks by metadata, which does not change on a
-                    // loop, so without this the repeat is read as the play already
-                    // counted and never scrobbles again. Only the threshold decides
-                    // whether the new pass earns a scrobble; this just stops the
-                    // guard from suppressing it. Reachable by files and CD only -
-                    // a stream never fires this callback.
-                    if (g_ui) g_ui->onTrackReplayed();
-                    play_path(p.value());
-                }
-                return;
-            }
-
-            // ── Normal playlist advance ───────────────────────────────────
-#ifdef _WIN32
-            if (audio.cdMode()) {
-                if (auto peek = playlist.peekNext(); peek.has_value()) {
-                    if (isCDTrackPath(peek.value())) {
-                        if (playlist.next().has_value()) {
-                            if (auto p = playlist.currentPath(); p.has_value()) {
-                                std::string drive; int track_num;
-                                if (parseCDPath(p.value(), drive, track_num))
-                                    audio.playCDTrack(track_num);
-                            }
-                        }
-                        return;
-                    }
-                } else { return; }
-            }
-#endif
-            if (playlist.next().has_value()) {
-                if (auto p = playlist.currentPath(); p.has_value())
-                    play_path(p.value());
-            } else {
-                // End of playlist (repeat off, shuffle order exhausted or last
-                // row done): STOP. Without this the callback returned having
-                // done nothing while the engine stayed in Playing at EOF -
-                // silence out, position pinned at full duration, and
-                // track_ended re-firing every callback pass - so the UI showed
-                // the finished track "playing" at 3:34/3:34 forever. stop()
-                // from inside on_track_end_ is the podcast-finish path's
-                // proven shape (UIManager::onEpisodeTrackEnd), and it also
-                // clears track_ended_flag_, ending the re-fire loop. Matches
-                // what n at the end of the playlist has always done.
-                audio.stop();
-            }
-        });
+        // ── The playback engine (experimental-detachengine, step B2a) ──────
+        // What plays when a track ends, and the arming of the next track, are the
+        // engine's now (Engine.cpp; the policy was two lambdas here and is moved
+        // there unchanged). The two calls it makes into the UI are hooks, set once
+        // the UI exists.
+        Engine engine(audio, playlist);
+        engine.installAdvancePolicy();
 
         // ── Command-line args ─────────────────────────────────────────────
         for (int i = 1; i < argc; ++i) {
@@ -488,6 +315,22 @@ int main(int argc, char* argv[]) {
         UIManager ui(playlist, audio, config,
                      config.last_dir.empty() ? "" : config.last_dir);
         g_ui    = &ui;
+        ui.attachEngine(&engine);
+        // Whatever ends this scope, the clock stops and forgets the UI before the
+        // UI is destroyed (declared after it, so destroyed first).
+        struct ClockScope {
+            Engine& e;
+            ~ClockScope() {
+                e.stopClock();
+                e.on_episode_track_end = nullptr; e.on_track_replayed = nullptr; e.arming_blocked = nullptr; e.cd_reopen = nullptr;
+            }
+        } clock_scope { engine };
+        // The engine's own clock. REMOCT_X_CLOCK=off leaves it off: the engine is
+        // then driven by the UI loop alone, as the program was before step B2a.
+        {
+            const char* ck = std::getenv("REMOCT_X_CLOCK");
+            if (!(ck && std::string(ck) == "off")) engine.startClock();
+        }
         g_audio = &audio;
         std::signal(SIGSEGV, handle_sigsegv);
 
@@ -499,6 +342,7 @@ int main(int argc, char* argv[]) {
         // at the stale geometry (the Dos-found resize bug on the Debian VM).
 
         ui.run();
+        engine.stopClock();   // run() has given the lock up; nothing ticks while the settings are saved
 
         // ── Save config on exit ───────────────────────────────────────────
         config.last_dir         = ui.currentDir();

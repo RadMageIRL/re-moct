@@ -1,5 +1,6 @@
 #pragma once
 #include <memory>
+class Engine;                    // Engine.h
 namespace cue { struct Album; }   // CueResolve.h; the browser holds one by pointer
 #include "TextInput.h"
 #include "CursesSeam.h"
@@ -67,6 +68,10 @@ public:
               core::INotify* notify = nullptr,
               core::IMediaControl* media = nullptr);
     ~UIManager();
+    // The playback engine this UI drives and is driven beside (Engine.h). Set
+    // once, before run(). The UI holds the engine's lock for all of its loop
+    // except the wait for a key.
+    void attachEngine(Engine* e);
 
     void run();
     void requestRedraw() { redraw_needed_.store(true); }
@@ -178,7 +183,6 @@ private:
     // pollEvents fires the callbacks that advance the playlist index, so the
     // resolver must see the post-advance state. Guards keep arming scoped to
     // active LOCAL FILE playback (never CD/stream/podcast/stopped).
-    void reconcileNextArm();
     void drawRipConfirm();
     void drawMBSearch();
     void drawRecPanel();   // stream-record R2: the [Rec] panel (^E)
@@ -314,8 +318,7 @@ private:
     // Queue-aware preload (XF C3), UI-thread-only mirrors for NextArm.h's
     // reconcile: the last path handed to preloadNext, and the failure latch.
     // Never read back from AudioManager - next_path_ is audio-thread-mutated.
-    std::string armed_next_;
-    std::string failed_next_;
+    Engine* engine_ = nullptr;     // owns arming and auto-advance since step B2a
     // Last nowPlayingRow() seen by the run-loop follow-sync (-1 = none). The
     // F3 cursor snap triggers on a CHANGE in this, not in playlist_.current():
     // starting a stream never moves current(), so song->radio / CD->radio were

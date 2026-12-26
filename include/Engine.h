@@ -1,0 +1,157 @@
+#pragma once
+
+// Engine.h - the playback engine's own clock and its lock.
+// (experimental-detachengine, step B2a. See docs/detach-engine.md.)
+//
+// WHAT THIS IS FOR. Until now everything that has to happen "while music
+// plays" hung off the terminal UI's loop: it waits up to 80 ms for a key, then
+// polls the audio manager, arms the next track, and so on. No key loop, no
+// playback bookkeeping: a track would end and nothing would start the next.
+// A playback engine that is to outlive its terminal needs a clock of its own.
+//
+// WHAT IT DOES TODAY. It owns the part of that work that needs nothing from a
+// screen:
+//   - AudioManager::pollEvents (installs track swaps, fires the callbacks),
+//   - arming the next track (NextArm.h; the armed/failed mirrors live here),
+//   - the auto-advance policy (what plays when a track ends; this was a pair
+//     of lambdas in main.cpp and is moved here unchanged).
+// tick() does these. The UI loop calls tick() where it used to do them itself,
+// and a thread of the engine's own calls it every few milliseconds in between,
+// whenever the UI is not working. So a playlist plays on whether or not anyone
+// is waiting for a key.
+//
+// THE LOCK. AudioManager's control side and PlaylistManager were written for
+// ONE control thread and are not synchronised. A second thread must not touch
+// them concurrently. So there is one lock, held by whoever does control work:
+//   - the UI thread holds it for all of its loop EXCEPT while it waits for a
+//     key (and whenever a window callback runs UI code from inside that wait,
+//     that callback takes it too);
+//   - the clock thread takes it for the length of one tick.
+// It is recursive because UI code re-enters (a draw pumps window messages,
+// which can call back into UI code that locks again).
+//
+// The audio callback is NOT involved: it never took a lock and takes none now.
+//
+// WHAT STILL LIVES IN THE UI and is therefore still driven by the UI loop
+// only: scrobbling, OS media control, the recorder's title feed, resume
+// positions, the sleep timer, play counts. Moving those here, one at a time,
+// is the next step. Until then a detached engine would play but not scrobble.
+
+#include "EngineProtocol.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+
+class AudioManager;
+class PlaylistManager;
+
+class Engine {
+public:
+    Engine(AudioManager& audio, PlaylistManager& playlist);
+    ~Engine();                                   // stops the clock
+    Engine(const Engine&)            = delete;
+    Engine& operator=(const Engine&) = delete;
+
+    // ── The engine lock ──────────────────────────────────────────────────────
+    void lock()   { mtx_.lock(); }
+    void unlock() { mtx_.unlock(); }
+    struct Guard {                               // holds it for a scope
+        explicit Guard(Engine& e) : e_(e) { e_.lock(); }
+        ~Guard() { e_.unlock(); }
+        Guard(const Guard&) = delete; Guard& operator=(const Guard&) = delete;
+    private: Engine& e_;
+    };
+    struct Release {                             // gives it up for a scope (the wait for a key)
+        explicit Release(Engine& e) : e_(e) { e_.unlock(); }
+        ~Release() { e_.lock(); }
+        Release(const Release&) = delete; Release& operator=(const Release&) = delete;
+    private: Engine& e_;
+    };
+
+    // ── Hooks of the presentation layer (both optional) ─────────────────────
+    // Called from the advance policy, under the lock, on whichever thread
+    // ticks. They must not draw.
+    std::function<bool()> on_episode_track_end;  // true: handled, do not advance (a podcast episode ended)
+    std::function<void()> on_track_replayed;     // repeat-one is about to play the same track again
+    // True while the next track must NOT be armed although a file is playing: a
+    // podcast episode plays standalone and must never run on into the music
+    // playlist. The engine does not know what a podcast is; the UI does.
+    std::function<bool()> arming_blocked;
+
+    // Asked before a CD track is started: is the disc in `drive` there (open it
+    // if it has to be)? The CD and its picker are the UI's; without this hook
+    // the engine refuses CD rows.
+    std::function<bool(const std::string& drive)> cd_reopen;
+
+    // ── Commands and status, version 1 (EngineProtocol.h), in this process ──
+    // execute: the caller holds the lock. The command is checked by
+    // engineproto::validate first, whoever sends it.
+    engineproto::Reply  execute(const engineproto::Command& c);
+    engineproto::Status status() const;
+    // post: from ANY thread, no lock needed. The command waits in a short queue
+    // and is executed by the next tick, on the thread that ticks; the reply
+    // goes to on_reply there. False when the queue is full (64 commands).
+    bool post(engineproto::Command c);
+    std::function<void(const engineproto::Reply&)>  on_reply;
+    // Called from a tick when the situation changed (EngineProtocol.h,
+    // sameSituation): state, track, row, volume, modes, queue. Not for the
+    // position, which is asked for.
+    std::function<void(const engineproto::Status&)> on_status;
+
+    // Wires AudioManager's track-end and preload callbacks to the advance
+    // policy. Once, before anything plays.
+    void installAdvancePolicy();
+
+    // One step of engine work. The caller holds the lock.
+    void tick();
+
+    // The engine's own thread: lock, tick, unlock, wait `period_ms`.
+    void startClock(int period_ms = 10);
+    void stopClock();
+    bool clockRunning() const { return clock_run_.load(std::memory_order_acquire); }
+    // True on the engine's own thread. For the "nothing draws here" guard.
+    static bool onClockThread();
+
+    // ── Counters, for tests and the log ─────────────────────────────────────
+    std::uint64_t ticks()      const { return ticks_.load(std::memory_order_relaxed); }       // all ticks
+    std::uint64_t clockTicks() const { return clock_ticks_.load(std::memory_order_relaxed); } // by the clock thread
+    std::uint64_t advances()   const { return advances_.load(std::memory_order_relaxed); }    // track ends handled
+    std::uint64_t clockAdvances() const { return clock_advances_.load(std::memory_order_relaxed); }  // of them, on the clock thread
+    // The longest single tick so far, in milliseconds. A tick is meant to take
+    // well under one; anything long is control work that blocks.
+    std::uint32_t longestTickMs() const { return longest_tick_ms_.load(std::memory_order_relaxed); }
+    std::uint64_t restarts()   const { return restarts_.load(std::memory_order_relaxed); }      // tracks the policy had to START (no swap had happened)
+
+private:
+    void onPreloadNext();                        // after a crossfade swap: account for what it consumed
+    void onTrackEnd();                           // a track ended: account, or start the next
+    void playPath(const std::string& path);
+    bool startRow(const std::string& path, engineproto::Reply& r);   // a playlist or queue row, CD rows through cd_reopen
+    void playNamed(const std::string& text, engineproto::Reply& r);
+    void queueNamed(const std::string& text, engineproto::Reply& r);
+    std::mutex                       q_mtx_;          // only for the command queue, never held with work
+    std::deque<engineproto::Command> q_;
+    engineproto::Status              last_status_;
+    std::chrono::steady_clock::time_point last_status_at_ {};
+
+    AudioManager&    audio_;
+    PlaylistManager& playlist_;
+    std::recursive_mutex mtx_;
+
+    // UI-thread mirrors no more: the engine owns what is armed (see NextArm.h
+    // for why these are mirrors and never read back from AudioManager).
+    std::string armed_next_;
+    std::string failed_next_;
+
+    std::thread       clock_;
+    std::atomic<bool> clock_run_ { false };
+    int               period_ms_ = 10;
+    std::atomic<std::uint64_t> ticks_ { 0 }, clock_ticks_ { 0 }, advances_ { 0 }, clock_advances_ { 0 }, restarts_ { 0 };
+    std::atomic<std::uint32_t> longest_tick_ms_ { 0 };
+};

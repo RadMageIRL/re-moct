@@ -1,0 +1,121 @@
+# The detachable playback engine (experimental)
+
+**This branch, `experimental-detachengine`, is an experiment.** It is not a release, it is not
+merged anywhere, and its builds are not for distribution. It starts from the cue sheet
+candidate 1.7.0-dev.1 and reports itself as `1.7.0-dev.1-x.detach.N`.
+
+## The goal
+
+```text
+TUI Client       CLI Client
+     |                |
+     +-------+--------+
+             |
+       Local IPC
+             |
+    Playback Engine
+             |
+       Audio Output
+```
+
+A playback engine that owns the playback state and keeps playing when its terminal goes
+away, with the terminal UI and a command line as clients. Standalone use stays one process
+and stays the default.
+
+## Why it is done in small steps
+
+Counted in the tree this branch started from: the UI calls 72 functions of the audio
+manager from 348 places and 41 functions of the playlist from 196 places, and everything
+that must happen while music plays is driven by the UI's key loop (a wait of up to 80 ms
+for a key, then the work). There is no place to cut that with one stroke. So the order is:
+
+1. **A clock and a lock of the engine's own** (done, `include/Engine.h`).
+2. Engine work moves out of the UI into the engine, one piece at a time (begun: the advance
+   policy, arming, manual next and previous).
+3. Commands and events, in the same process, until the UI needs nothing else for transport
+   (begun: `include/EngineProtocol.h`, see below).
+4. Only then a local transport (named pipe, Unix socket), the command line, attach and detach.
+
+Each step leaves a program that passes the whole test suite and behaves as before when
+used standalone.
+
+## Step 1: the clock and the lock
+
+`Engine` owns what needs nothing from a screen: polling the audio manager, arming the next
+track, and the policy for what plays when a track ends (moved unchanged from `main.cpp`).
+`Engine::tick()` does these. The UI loop calls it where it did that work itself, and a
+thread of the engine's own calls it every 10 ms in between.
+
+The audio manager's control side and the playlist were written for one control thread. So
+there is one lock: the UI thread holds it for its whole loop except while it waits for a
+key, a window callback that runs UI code during that wait takes it too, and the clock takes
+it for one tick. The audio callback takes no lock, as before.
+
+`REMOCT_X_CLOCK=off` in the environment leaves the clock thread off: the engine is then
+driven by the UI loop alone, as the program was before this step.
+
+Still driven by the UI loop only, because the code still lives in the UI: scrobbling, OS
+media control, the recorder's title feed, resume positions, the sleep timer, play counts.
+
+## Step 3, as far as it goes: commands, status and events in one process
+
+`include/EngineProtocol.h` is plain data and one validator: sixteen commands (play, pause,
+resume, toggle, stop, next, previous, seek to, seek by, volume, shuffle, repeat, queue add,
+queue remove, queue clear, status), a reply, and a status record. `validate()` is the one
+gate; every command passes it before the engine acts, also when the sender is in the same
+process. The protocol number is 1. A field or a command may be added; nothing is renamed.
+
+- `Engine::execute(command)`: for a caller that holds the lock.
+- `Engine::post(command)`: from any thread. The command waits in a queue of at most 64 and is
+  executed by the next tick; the reply goes to `on_reply`.
+- `Engine::status()` and `on_status`: the situation (state, track, row, volume, modes, queue,
+  playlist revision, play instance) is announced when it changes, at once after a command and
+  otherwise looked at 20 times a second. The position is not announced; it is asked for.
+
+**What the UI sends through it today:** manual next and previous (the `n` and `p` keys and
+the OS media keys), and play, pause, toggle and stop from the OS media keys. That is the
+whole of `UIManager::manualNext`, `manualPrevious` and the media router's sinks, whose logic
+moved into `Engine::execute` unchanged.
+
+**What it does not send through it yet:** everything else. The UI still calls the audio
+manager directly from the keys for pause, stop, seek, volume and play (64 places counted
+for these alone, against 3 that go through the engine), sets shuffle, repeat and the queue
+on the playlist itself, and reads the playlist by row every frame. The
+commands for all of these exist and are tested without a UI (`tests/engine_clock_test.cpp`,
+block 5); moving the keys over is mechanical work that has not been done.
+
+A CD row is started through a hook the UI sets (`cd_reopen`), because the drive, its picker
+and the ripper are still the UI's. Without that hook the engine refuses CD rows.
+
+## Isolation from an installed RE-MOCT
+
+This build must not be mistaken for, attach to, or share anything with a normal
+installation. Every name it uses on the machine is defined once, in `include/AppIdentity.h`:
+
+| | normal RE-MOCT | this build |
+|---|---|---|
+| settings folder | `RE-MOCT` | `RE-MOCT-X` |
+| state and log folder, log files | `re-moct`, `remoct-<date>.log` | `re-moct-x`, `remoct-x-<date>.log` |
+| folder under Music (rips, recordings, podcasts) | `re-moct` | `re-moct-x` |
+| MPRIS name | `org.mpris.MediaPlayer2.remoct` | `org.mpris.MediaPlayer2.remoct_x` |
+| Windows AppUserModelID, Start menu shortcut | `RE-MOCT`, `RE-MOCT.lnk` | `RE-MOCT-X`, `RE-MOCT-X.lnk` |
+| executable (also the name under which the window settings are kept) | `remoct` | `remoct-x` |
+| iHeart station list in the temporary folder | `re-moct-iheart-stations.json` | `re-moct-x-iheart-stations.json` |
+| IPC endpoints | none | prefix `remoct-x` (not built yet) |
+
+It reads no settings of a normal installation and writes none.
+
+## Test hooks of this build
+
+| Environment | Effect |
+|---|---|
+| `REMOCT_X_CLOCK=off` | the engine's clock thread is not started; the UI loop drives the engine alone, as before step 1 |
+| `REMOCT_X_STALL=<after>,<for>` | `<after>` seconds into the run the UI thread stands still for `<for>` seconds with the lock given up. What the log shows in between was done without the UI |
+
+## Not built yet
+
+Scrobbling, OS media control, resume positions, the sleep timer and play counts are still
+driven by the UI loop, so a detached engine would play but not scrobble. The transport, the
+command line, attach and detach, and everything measured against them, are not started.
+A future web front end is an idea only; the command and event interface is to be kept
+open for it (versioned, fields added and never renamed), and nothing of it is built.

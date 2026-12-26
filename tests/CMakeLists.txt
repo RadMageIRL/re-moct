@@ -686,6 +686,55 @@ if(WIN32)
         ${WAVPACK_LIB} wininet winmm ole32)
     add_test(NAME xfade_handoff_test COMMAND xfade_handoff_test)
     set_tests_properties(xfade_handoff_test PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+    # engine_clock_test (experimental-detachengine, B2a): the REAL AudioManager,
+    # PlaylistManager and Engine on a real (muted) device and no UI: a playlist
+    # plays through on the engine's own clock alone, and the engine lock keeps
+    # the clock out while another thread holds it. SKIPs without a device.
+    add_executable(engine_clock_test
+        engine_clock_test.cpp
+        ${CMAKE_SOURCE_DIR}/src/Engine.cpp
+        ${CMAKE_SOURCE_DIR}/src/AudioManager.cpp
+        # P3 product-path block: the real PlaylistManager drives the repeat/queue
+        # decisions exactly as main.cpp's callbacks do (TagLib already linked).
+        ${CMAKE_SOURCE_DIR}/src/PlaylistManager.cpp
+        # stream-record R1: AudioManager owns the capture engine (the tap's
+        # teardown ordering lives inside AudioManager), so this target carries
+        # the recorder + its two encoders. Inert here - nothing arms it.
+        ${CMAKE_SOURCE_DIR}/src/StreamRecorder.cpp
+        ${CMAKE_SOURCE_DIR}/src/MuxWriter.cpp
+        ${CMAKE_SOURCE_DIR}/src/Mp3Encoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/OpusRipEncoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/M4aEncoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/LocalFileSource.cpp
+        ${CMAKE_SOURCE_DIR}/src/PluginSource.cpp
+        ${CMAKE_SOURCE_DIR}/src/PluginHostServices.cpp
+        ${CMAKE_SOURCE_DIR}/src/PluginHost.cpp
+        ${CMAKE_SOURCE_DIR}/src/platform/win/PluginLoaderWin.cpp
+        ${CMAKE_SOURCE_DIR}/src/CDSource.cpp
+        ${CMAKE_SOURCE_DIR}/src/AacDecoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/OpusDecoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/WavPackDecoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/VorbisDecoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/CustomBackends.cpp
+        ${CMAKE_SOURCE_DIR}/src/Mp4Chapters.cpp
+        ${CMAKE_SOURCE_DIR}/src/Log.cpp
+        ${CMAKE_SOURCE_DIR}/src/platform/win/HttpWinInet.cpp
+        ${CMAKE_SOURCE_DIR}/src/platform/win/CdIoWin.cpp
+    )
+    target_include_directories(engine_clock_test PRIVATE
+        ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib
+        ${FDKAAC_INCLUDE} ${OPUS_INCLUDE} ${OPUS_INCLUDE}/opus ${WAVPACK_INCLUDE}
+        ${TAGLIB_INCLUDE_DIRS})
+    target_compile_definitions(engine_clock_test PRIVATE UNICODE _UNICODE)
+    target_include_directories(engine_clock_test PRIVATE
+        ${LAME_INCLUDE} ${EBUR128_INCLUDE})   # stream-record R1: recorder deps
+    target_link_libraries(engine_clock_test PRIVATE
+        ${TAGLIB_LIBRARIES} ${FDKAAC_LIB} ${OPUSENC_LIB} ${OPUSFILE_LIB} ${OPUS_LIB}
+        ${VORBISFILE_LIB} ${VORBIS_LIB} ${OGG_LIB}
+        ${LAME_LIB} ${EBUR128_LIB}            # stream-record R1: recorder deps
+        ${WAVPACK_LIB} wininet winmm ole32)
+    add_test(NAME engine_clock_test COMMAND engine_clock_test)
+    set_tests_properties(engine_clock_test PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
 endif()
 
 # ── Phase 4 slice (a) - the plugin C-ABI: freeze the contract against a
@@ -912,6 +961,12 @@ set_tests_properties(convert_core_test PROPERTIES TIMEOUT 120)
 add_executable(cue_sheet_test cue_sheet_test.cpp)
 target_include_directories(cue_sheet_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 add_test(NAME cue_sheet_test COMMAND cue_sheet_test)
+
+# engine_protocol_test (experimental-detachengine, B2c): the validator every
+# command passes, and what counts as a change of situation. Header-only.
+add_executable(engine_protocol_test engine_protocol_test.cpp)
+target_include_directories(engine_protocol_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME engine_protocol_test COMMAND engine_protocol_test)
 
 # cue_playback_test: the resolver (CueResolve.h) and the region in the SHIPPING
 # LocalFileSource, on generated audio whose samples are a counter, so a

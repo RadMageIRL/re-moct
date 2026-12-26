@@ -1,0 +1,475 @@
+// Engine.cpp - see Engine.h.
+//
+// onPreloadNext and onTrackEnd are the auto-advance policy that lived in
+// main.cpp as two lambdas until step B2a. They are MOVED, not rewritten: the
+// code and its comments are the ones that were tested there, with `audio` and
+// `playlist` now members and the two calls into the UI now optional hooks.
+#include "Engine.h"
+
+#include "AudioManager.h"
+#include "Log.h"
+#include "NextArm.h"
+#include "PlaylistManager.h"
+#include "StringUtils.h"
+#include "AudioExts.h"
+#include "CueResolve.h"
+#include "Version.h"
+
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+
+namespace { thread_local bool t_on_clock = false; }
+
+bool Engine::onClockThread() { return t_on_clock; }
+
+Engine::Engine(AudioManager& audio, PlaylistManager& playlist)
+    : audio_(audio), playlist_(playlist) {
+    // The first line a process writes to the log is slow: the logger looks through
+    // its folder for old files to trim (1.8 s were measured in a full temporary
+    // folder). That must not happen inside a tick, at a track boundary. So it
+    // happens here, before anything plays.
+    Log::write("engine", "engine created");
+}
+
+Engine::~Engine() { stopClock(); }
+
+void Engine::installAdvancePolicy() {
+    audio_.setPreloadNextCallback([this]() { onPreloadNext(); });
+    audio_.setTrackEndCallback([this]() { onTrackEnd(); });
+}
+
+void Engine::tick() {
+    const auto t0 = std::chrono::steady_clock::now();
+    // Commands that were posted from other threads, in the order they came.
+    bool commanded = false;
+    {
+        std::deque<engineproto::Command> todo;
+        { std::lock_guard<std::mutex> lk(q_mtx_); todo.swap(q_); }
+        commanded = !todo.empty();
+        for (const engineproto::Command& c : todo) {
+            const engineproto::Reply r = execute(c);
+            if (on_reply) on_reply(r);
+        }
+    }
+    // Order as in the UI loop this came from: the callbacks fired by pollEvents
+    // advance the playlist index, and arming must see the index after that.
+    audio_.pollEvents();
+    // Arm only while a LOCAL FILE is actively sounding. CD and stream modes never
+    // preload (their transitions are hard cuts by design), stopped has nothing to
+    // follow, and a podcast episode is standalone (arming_blocked; see Engine.h).
+    // These guards were UIManager::reconcileNextArm's, moved with the call.
+    if (audio_.state() != PlaybackState::Stopped && !audio_.streamMode() && !audio_.cdMode()
+        && !(arming_blocked && arming_blocked()))
+        ::reconcileNextArm(audio_, playlist_, armed_next_, failed_next_);
+    ticks_.fetch_add(1, std::memory_order_relaxed);
+    // Tell whoever listens when the situation changed: at once after a command
+    // (so what a command did is never skipped over by the next one), otherwise
+    // looked at 20 times a second at most. A status is a handful of strings.
+    if (on_status && (commanded || t0 - last_status_at_ >= std::chrono::milliseconds(50))) {
+        last_status_at_ = t0;
+        engineproto::Status now = status();
+        if (!engineproto::sameSituation(now, last_status_)) { last_status_ = now; on_status(last_status_); }
+    }
+    const auto ms = (std::uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0).count();
+    if (ms > longest_tick_ms_.load(std::memory_order_relaxed)) longest_tick_ms_.store(ms, std::memory_order_relaxed);
+}
+
+void Engine::startClock(int period_ms) {
+    if (clock_run_.exchange(true)) return;
+    period_ms_ = period_ms > 0 ? period_ms : 10;
+    clock_ = std::thread([this]() {
+        t_on_clock = true;
+        while (clock_run_.load(std::memory_order_acquire)) {
+            {
+                Guard g(*this);
+                // Asked again under the lock: stopClock() may have been called
+                // by the thread that held it.
+                if (clock_run_.load(std::memory_order_acquire)) {
+                    tick();
+                    clock_ticks_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(period_ms_));
+        }
+    });
+}
+
+// MUST be called without the lock held: the clock thread may be waiting for it
+// and could then never see the flag. The UI gives the lock up before it calls.
+void Engine::stopClock() {
+    if (!clock_run_.exchange(false)) return;
+    if (clock_.joinable()) clock_.join();
+}
+
+// ── Preload-only callback (after crossfade swap) ──────────────────
+// Accounts for WHAT the swap consumed - the one job the reconcile poll
+// (XF C3, UIManager::reconcileNextArm) cannot do, because only this
+// callback fires exactly once per completed swap.
+//
+// Since C3 the armed track can be the QUEUE HEAD, and a completed
+// crossfade consumes it WITHOUT passing through the track-end callback's
+// queue-pop (a crossfade completion raises preload_next_flag_, never
+// track_ended_flag_). The head must be popped HERE, or it stays queued,
+// the poll re-arms the same entry on the next tick, and queue item 1
+// replays forever - never advancing, never returning to the playlist_.
+//
+// The identity test is exact: installPendingSwap() ran at the top of
+// THIS pollEvents pass (C1), so currentTrack() is already the swapped-in
+// track, and its .path is the verbatim string the poll armed from
+// queueAt(0) (LocalFileSource carries the open path unchanged). If the
+// head does NOT match, the head was removed or replaced mid-fade while
+// the committed fade played the old entry anyway - nothing to consume,
+// leave the queue alone.
+//
+// Queue empty -> the swap consumed the playlist successor: advance the
+// index past it, as always. The repeat-one check is real since XF item
+// 4: next() NAVIGATES under repeat-one now (the old identity early
+// return is gone), and a swap cannot happen under repeat-one anyway
+// (R1a/b) - the guard keeps that invariant local. The pop deliberately
+// does NOT advance the playlist index - a queued track is an override
+// lane, and afterwards playback resumes from the playlist position it
+// interrupted, exactly as the track-end pop path behaves.
+void Engine::onPreloadNext() {
+    if (!playlist_.queueEmpty() &&
+        playlist_.queueAt(0).path == audio_.currentTrack().path) {
+        playlist_.queuePop();
+        return;
+    }
+    if (playlist_.queueEmpty() &&
+        playlist_.repeatMode() != RepeatMode::One)
+        playlist_.next();
+    // Queue has items but the head was not what swapped in: leave the
+    // playlist index where it is - on_track_end_ / the poll handle it.
+}
+
+void Engine::playPath(const std::string& p) {
+    restarts_.fetch_add(1, std::memory_order_relaxed);
+#ifdef _WIN32
+    std::string drive; int track_num;
+    if (parseCDPath(p, drive, track_num)) {
+        // Slice 3: auto-advance reopen (mid-playback) - fails silently by
+        // design on an empty tray (openCD no-ops, playCDTrack returns false,
+        // advance ends). An ejected disc here is already caught by the reader-
+        // thread detector -> UIManager playing-eject purge; see the queue-pop
+        // reopen below. reopenCDForAction (UIManager) isn't reachable from here.
+        if (!audio_.cdMode()) audio_.openCD(drive);
+        audio_.playCDTrack(track_num);
+        return;
+    }
+    if (audio_.cdMode()) audio_.closeCD();
+#endif
+    audio_.play(p);
+    // No arming here (XF C3): the reconcile poll re-arms on the next
+    // UI tick against the resolver - queue head first, then peekNext,
+    // never under repeat-one. This retires the C2 repeat-one guard
+    // that lived here along with the arm itself.
+}
+
+// ── Auto-advance callback ─────────────────────────────────────────
+void Engine::onTrackEnd() {
+    advances_.fetch_add(1, std::memory_order_relaxed);
+    if (t_on_clock) clock_advances_.fetch_add(1, std::memory_order_relaxed);
+    Log::write("engine", t_on_clock ? "track end handled on the engine's own clock"
+                                    : "track end handled from the UI loop");
+    // Podcast episode finished: mark it played and STOP - no auto-advance
+    // into the music queue. The hook is set once the UI exists.
+    if (on_episode_track_end && on_episode_track_end()) return;
+
+    // ── Gapless-splice advance: account, never restart ────────────
+    // When crossfade is inactive at a boundary (crossfade_secs 0, or a
+    // varispeed track end - speed != 1 suppresses the fade trigger but
+    // not arming), the audio thread's splice already swapped the armed
+    // track in: it IS playing. This callback's only job then is the
+    // same accounting the crossfade-completion callback does - pop the
+    // consumed queue head, or advance the playlist index - and NOT the
+    // restart-from-zero it used to do, which doubled the first ~10-90ms
+    // of the track (audible on a quiet intro). Identity test exact as
+    // in the preload callback: installPendingSwap ran at the top of
+    // this pollEvents pass, and paths ride verbatim.
+    if (audio_.takeTrackEndAdvanced()) {
+        if (!playlist_.queueEmpty() &&
+            playlist_.queueAt(0).path == audio_.currentTrack().path)
+            playlist_.queuePop();
+        else if (playlist_.queueEmpty() &&
+                 playlist_.repeatMode() != RepeatMode::One)
+            playlist_.next();
+        return;
+    }
+
+    // Helper: route a path to CD or file playback
+
+
+    // ── Queue priority ────────────────────────────────────────────
+    while (!playlist_.queueEmpty()) {
+        auto entry = playlist_.queuePop();
+        if (!entry.has_value()) break;
+        const std::string& qpath = entry->path;
+        audio_.clearNext();
+#ifdef _WIN32
+        std::string drive; int track_num;
+        if (parseCDPath(qpath, drive, track_num)) {
+            // Slice 3: this auto-advance queue-pop is a second reopen shape
+            // (openCD on the !cdMode branch). It fails SILENTLY BY DESIGN on
+            // an empty tray (continue, no row-purge/toast) - unlike the UI
+            // paths' reopenCDForAction. That helper lives in UIManager and
+            // isn't reachable here, and it isn't needed: this runs mid-
+            // playback (a track just ended), so an ejected disc is already
+            // caught by the reader-thread detector (CDSource media_removed_
+            // -> UIManager's playing-eject purge). This path only skips the
+            // dead queue entry and advances.
+            if (audio_.cdMode()) {
+                if (track_num > (int)audio_.cdTracks().size()) continue;
+                audio_.playCDTrack(track_num);
+            } else {
+                if (!audio_.openCD(drive)) continue;
+                if (track_num > (int)audio_.cdTracks().size()) { audio_.closeCD(); continue; }
+                audio_.playCDTrack(track_num);
+            }
+            return;
+        }
+        if (audio_.cdMode()) audio_.closeCD();
+#endif
+        playPath(qpath);
+        return;
+    }
+
+    // ── Repeat-one: replay the current row ────────────────────────
+    // ABOVE the CD block on purpose (XF item 4): with next()'s old
+    // repeat-one early return removed so n/p can navigate, the CD
+    // block's next() would ADVANCE the disc under repeat-one. Handling
+    // repeat-one first keeps CD repeat-one looping - play_path routes
+    // CD rows through parseCDPath/playCDTrack itself.
+    if (playlist_.repeatMode() == RepeatMode::One) {
+        if (auto p = playlist_.currentPath(); p.has_value()) {
+            // Tell the scrobbler a NEW PASS of the same track is starting.
+            // It identifies tracks by metadata, which does not change on a
+            // loop, so without this the repeat is read as the play already
+            // counted and never scrobbles again. Only the threshold decides
+            // whether the new pass earns a scrobble; this just stops the
+            // guard from suppressing it. Reachable by files and CD only -
+            // a stream never fires this callback.
+            if (on_track_replayed) on_track_replayed();
+            playPath(p.value());
+        }
+        return;
+    }
+
+    // ── Normal playlist advance ───────────────────────────────────
+#ifdef _WIN32
+    if (audio_.cdMode()) {
+        if (auto peek = playlist_.peekNext(); peek.has_value()) {
+            if (isCDTrackPath(peek.value())) {
+                if (playlist_.next().has_value()) {
+                    if (auto p = playlist_.currentPath(); p.has_value()) {
+                        std::string drive; int track_num;
+                        if (parseCDPath(p.value(), drive, track_num))
+                            audio_.playCDTrack(track_num);
+                    }
+                }
+                return;
+            }
+        } else { return; }
+    }
+#endif
+    if (playlist_.next().has_value()) {
+        if (auto p = playlist_.currentPath(); p.has_value())
+            playPath(p.value());
+    } else {
+        // End of playlist (repeat off, shuffle order exhausted or last
+        // row done): STOP. Without this the callback returned having
+        // done nothing while the engine stayed in Playing at EOF -
+        // silence out, position pinned at full duration, and
+        // track_ended re-firing every callback pass - so the UI showed
+        // the finished track "playing" at 3:34/3:34 forever. stop()
+        // from inside on_track_end_ is the podcast-finish path's
+        // proven shape (UIManager::onEpisodeTrackEnd), and it also
+        // clears track_ended_flag_, ending the re-fire loop. Matches
+        // what n at the end of the playlist has always done.
+        audio_.stop();
+    }
+}
+
+// ── Commands and status ──────────────────────────────────────────────────────
+
+bool Engine::post(engineproto::Command c) {
+    std::lock_guard<std::mutex> lk(q_mtx_);
+    if (q_.size() >= 64) return false;
+    q_.push_back(std::move(c));
+    return true;
+}
+
+engineproto::Status Engine::status() const {
+    engineproto::Status s;
+    s.version = REMOCT_VERSION;
+    const PlaybackState st = audio_.state();
+    s.state = st == PlaybackState::Playing ? "playing" : st == PlaybackState::Paused ? "paused" : "stopped";
+    s.stream = audio_.streamMode();
+    if (st != PlaybackState::Stopped) {
+        if (s.stream) {
+            s.path     = audio_.streamUrl();
+            s.title    = audio_.streamNowPlaying();
+            s.position = (double)audio_.streamPositionSec();
+        } else {
+            const TrackInfo& t = audio_.currentTrack();
+            s.path = t.path; s.title = t.title; s.artist = t.artist; s.album = t.album;
+            if (audio_.cdMode()) { s.position = (double)audio_.cdPositionSec(); s.duration = (double)audio_.cdDurationSec(); }
+            else                 { s.position = audio_.positionSec();           s.duration = audio_.durationSec(); }
+        }
+    }
+    s.volume  = (int)std::lround(audio_.volume() * 100.0f);
+    s.shuffle = playlist_.shuffle();
+    s.repeat  = playlist_.repeatMode() == RepeatMode::One ? "one" : playlist_.repeatMode() == RepeatMode::All ? "all" : "off";
+    s.queue_length      = playlist_.queueSize();
+    s.playlist_length   = (int)playlist_.size();
+    s.playlist_index    = (int)playlist_.current();
+    s.recording         = audio_.streamRecorder().recording();
+    s.playlist_revision = playlist_.contentRevision();
+    s.play_generation   = audio_.playGeneration();
+    return s;
+}
+
+// One row of the playlist or the queue is started. This is the body the UI's
+// manual next and previous shared (play_next / play_prev), moved here.
+bool Engine::startRow(const std::string& path, engineproto::Reply& r) {
+    std::string drive; int track_num;
+    if (parseCDPath(path, drive, track_num)) {
+        if (!cd_reopen || !cd_reopen(drive)) {        // ejected while stopped, or nobody to ask
+            r.result = engineproto::Result::Refused; r.message = "the disc is not available";
+            return false;
+        }
+        audio_.playCDTrack(track_num);
+        return true;
+    }
+    if (audio_.cdMode()) audio_.closeCD();
+    audio_.play(path);
+    return true;
+}
+
+void Engine::playNamed(const std::string& text, engineproto::Reply& r) {
+    namespace fs = std::filesystem;
+    using engineproto::Result;
+    auto refuse = [&](const char* why) { r.result = Result::Refused; r.message = why; };
+    auto startAt = [&](std::size_t row) {
+        if (row == std::string::npos || !playlist_.selectAt(row)) { refuse("nothing to play"); return; }
+        r.row_changed = true;
+        const std::string p = playlist_.currentPath().value_or("");
+        if (isStreamPath(p)) { audio_.play(p); return; }          // connects in the background
+        if (audio_.cdMode()) audio_.closeCD();
+        if (!audio_.play(p)) refuse("it can not be played");
+    };
+    if (isStreamPath(text)) { startAt(playlist_.addStream(text, PlaylistManager::streamLabel(text))); return; }
+    if (isCDTrackPath(text)) { refuse("a CD track is played from the drive list"); return; }
+    if (cue::isCuePath(text)) {
+        cue::VirtualTrack vt;
+        if (!cue::resolve(text, vt) || !vt.playable) { refuse("that cue track can not be played"); return; }
+        startAt(playlist_.addTrack(text));
+        return;
+    }
+    std::error_code ec;
+    const fs::path p = cue::detail::toFsPath(text);
+    if (fs::is_directory(p, ec) && !ec) {
+        const std::size_t before = playlist_.size();
+        playlist_.addDirectory(text);
+        if (playlist_.size() == before) { refuse("nothing new to play in that folder"); return; }
+        startAt(before);
+        return;
+    }
+    if (!fs::is_regular_file(p, ec) || ec) { refuse("no such file"); return; }
+    if (cue::isSheetFile(text)) {
+        const std::size_t first = playlist_.addCueAlbum(text);
+        if (first == std::string::npos) { refuse("no playable track in that cue sheet"); return; }
+        startAt(first);
+        return;
+    }
+    const std::string ext = audioext::extensionOf(text);
+    if (ext == ".m3u" || ext == ".m3u8" || ext == ".pls" || ext == ".xspf") {
+        const std::size_t before = playlist_.size();
+        playlist_.loadPlaylist(text);
+        if (playlist_.size() == before) { refuse("nothing new to play in that playlist"); return; }
+        startAt(before);
+        return;
+    }
+    if (!PlaylistManager::isSupportedAudio(text)) { refuse("not something that can be played"); return; }
+    startAt(playlist_.addTrack(text));
+}
+
+void Engine::queueNamed(const std::string& text, engineproto::Reply& r) {
+    using engineproto::Result;
+    PlaylistEntry e;
+    if (isStreamPath(text)) {
+        e.path = text; e.display_title = PlaylistManager::streamLabel(text);
+    } else if (cue::isCuePath(text)) {
+        cue::VirtualTrack vt;
+        if (!cue::resolve(text, vt) || !vt.playable) { r.result = Result::Refused; r.message = "that cue track can not be played"; return; }
+        e.path = text; e.display_title = PlaylistManager::displayTitleFor(text, vt.performer, vt.title); e.duration_sec = vt.duration_sec;
+    } else {
+        std::error_code ec;
+        if (!PlaylistManager::isSupportedAudio(text) || !std::filesystem::is_regular_file(cue::detail::toFsPath(text), ec) || ec) {
+            r.result = Result::Refused; r.message = "not a file that can be queued"; return;
+        }
+        // The file's name stands for its title here; the UI's own queue key reads the tags.
+        e.path = text; e.display_title = PlaylistManager::displayTitleFor(text, "", "");
+    }
+    playlist_.queueAdd(e);
+    audio_.clearNext();        // whatever was armed is no longer what plays next
+}
+
+engineproto::Reply Engine::execute(const engineproto::Command& c) {
+    using namespace engineproto;
+    Reply r;
+    r.id = c.id;
+    std::string why;
+    if (!validate(c, why)) { r.result = Result::BadArgument; r.message = why; return r; }
+    const PlaybackState st = audio_.state();
+    switch (c.cmd) {
+        case Cmd::Pause:  if (st == PlaybackState::Playing) audio_.togglePause(); break;
+        case Cmd::Resume: if (st == PlaybackState::Paused)  audio_.togglePause(); break;
+        case Cmd::Toggle: if (st != PlaybackState::Stopped) audio_.togglePause(); break;
+        case Cmd::Stop:   audio_.stop(); break;
+        case Cmd::Next:
+            // The UI's manual next, moved: the queue goes first and has no row.
+            if (!playlist_.queueEmpty()) {
+                if (auto qe = playlist_.queuePop(); qe.has_value()) {
+                    audio_.clearNext();
+                    startRow(qe->path, r);
+                }
+            } else if (auto p = playlist_.next(); p.has_value()) {
+                r.row_changed = true;
+                startRow(p.value(), r);
+            } else {
+                audio_.stop();
+            }
+            break;
+        case Cmd::Previous:
+            if (auto p = playlist_.previous(); p.has_value()) {
+                r.row_changed = true;
+                startRow(p.value(), r);
+            }
+            break;
+        case Cmd::SeekTo:
+            if (audio_.streamMode())     { r.result = Result::Refused; r.message = "a station can not be sought"; }
+            else if (st == PlaybackState::Stopped) { r.result = Result::Refused; r.message = "nothing is playing"; }
+            else if (audio_.cdMode())    audio_.seekBy(c.number - (double)audio_.cdPositionSec());
+            else                         audio_.seekTo(c.number);
+            break;
+        case Cmd::SeekBy:
+            if (audio_.streamMode())     { r.result = Result::Refused; r.message = "a station can not be sought"; }
+            else if (st == PlaybackState::Stopped) { r.result = Result::Refused; r.message = "nothing is playing"; }
+            else                         audio_.seekBy(c.number);
+            break;
+        case Cmd::SetVolume:  audio_.setVolume((float)(c.number / 100.0)); break;
+        case Cmd::SetShuffle: playlist_.setShuffle(c.flag); break;
+        case Cmd::SetRepeat:  playlist_.setRepeat(c.index == 1 ? RepeatMode::One : c.index == 2 ? RepeatMode::All : RepeatMode::Off); break;
+        case Cmd::Play:       playNamed(c.text, r); break;
+        case Cmd::QueueAdd:   queueNamed(c.text, r); break;
+        case Cmd::QueueRemove:
+            if (c.index >= playlist_.queueSize()) { r.result = Result::Refused; r.message = "no such entry"; }
+            else { playlist_.queueRemoveAt(c.index); audio_.clearNext(); }
+            break;
+        case Cmd::QueueClear: playlist_.queueClear(); audio_.clearNext(); break;
+        case Cmd::GetStatus:  break;
+    }
+    return r;
+}

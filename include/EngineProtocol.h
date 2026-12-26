@@ -1,0 +1,170 @@
+#pragma once
+
+// EngineProtocol.h - version 1 of the playback engine's commands and status.
+// (experimental-detachengine, step B2c.)
+//
+// PLAIN DATA and one validator. No audio, no playlist, no I/O: this header is
+// what a client and the engine have in common, and it is used in the same
+// process today. A local transport comes later and carries exactly these
+// values; nothing here assumes how they travel or what kind of client sends
+// them (a terminal, a command line, some day something else).
+//
+// RULES FOR CHANGING IT
+//   - kProtocolVersion goes up when a command changes its meaning or is
+//     removed. Adding a command or a status field does not change it.
+//   - A field is added, never renamed or reused.
+//   - validate() is the ONE gate. Everything a command carries is checked
+//     there before the engine acts on it, also for a client in the same
+//     process, so that the check is not something a transport has to remember.
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace engineproto {
+
+inline constexpr int kProtocolVersion = 1;
+
+// Limits. A path or address longer than this is not one.
+inline constexpr std::size_t kMaxTextBytes = 4096;
+inline constexpr double      kMaxSeekSeconds = 7.0 * 24 * 3600;   // a week
+
+enum class Cmd : int {
+    Play = 1,      // text: a file, folder, playlist file, cue sheet or address. Added to the playlist and played
+    Pause,
+    Resume,
+    Toggle,
+    Stop,
+    Next,
+    Previous,
+    SeekTo,        // number: seconds from the start of the track
+    SeekBy,        // number: seconds, signed
+    SetVolume,     // number: 0 to 200 (percent; above 100 is the program's boost)
+    SetShuffle,    // flag
+    SetRepeat,     // index: 0 off, 1 one, 2 all
+    QueueAdd,      // text: a file, a cue track or an address
+    QueueRemove,   // index: position in the queue, from 0
+    QueueClear,
+    GetStatus,
+};
+
+struct Command {
+    Cmd           cmd    = Cmd::GetStatus;
+    std::string   text;
+    double        number = 0.0;
+    int           index  = -1;
+    bool          flag   = false;
+    std::uint64_t id     = 0;        // chosen by the sender, returned in the reply
+};
+
+enum class Result : int {
+    Ok = 0,
+    Refused,        // understood, and the engine will not or can not (says why)
+    BadArgument,    // the command itself is wrong (says what)
+};
+
+struct Reply {
+    std::uint64_t id     = 0;
+    Result        result = Result::Ok;
+    std::string   message;           // empty when Ok
+    bool          row_changed = false;   // Next/Previous/Play: the playlist's current row moved
+};
+
+struct Status {
+    int           protocol = kProtocolVersion;
+    std::string   version;           // the program's version string
+    std::string   state;             // "playing", "paused", "stopped"
+    std::string   path;              // identity of the playing track ("" when stopped)
+    std::string   title, artist, album;
+    double        position = 0.0;    // seconds within the track
+    double        duration = 0.0;
+    int           volume   = 0;      // 0 to 200
+    bool          shuffle  = false;
+    std::string   repeat;            // "off", "one", "all"
+    int           queue_length    = 0;
+    int           playlist_length = 0;
+    int           playlist_index  = 0;
+    bool          stream    = false;
+    bool          recording = false;
+    std::uint64_t playlist_revision = 0;   // changes when rows are added or removed
+    std::uint64_t play_generation   = 0;   // changes when a play instance begins
+};
+
+// What changes between two statuses that a client has to hear about at once.
+// Position is left out on purpose: it changes all the time and is asked for.
+inline bool sameSituation(const Status& a, const Status& b) {
+    return a.state == b.state && a.path == b.path && a.title == b.title && a.artist == b.artist
+        && a.volume == b.volume && a.shuffle == b.shuffle && a.repeat == b.repeat
+        && a.queue_length == b.queue_length && a.playlist_length == b.playlist_length
+        && a.playlist_index == b.playlist_index && a.stream == b.stream && a.recording == b.recording
+        && a.playlist_revision == b.playlist_revision && a.play_generation == b.play_generation;
+}
+
+namespace detail {
+inline bool validUtf8(const std::string& s) {
+    std::size_t i = 0; const std::size_t n = s.size();
+    while (i < n) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) { ++i; continue; }
+        int len = 0; std::uint32_t cp = 0;
+        if      (c >= 0xC2 && c <= 0xDF) { len = 2; cp = c & 0x1Fu; }
+        else if (c >= 0xE0 && c <= 0xEF) { len = 3; cp = c & 0x0Fu; }
+        else if (c >= 0xF0 && c <= 0xF4) { len = 4; cp = c & 0x07u; }
+        else return false;
+        if (i + static_cast<std::size_t>(len) > n) return false;
+        for (int k = 1; k < len; ++k) {
+            const unsigned char cc = static_cast<unsigned char>(s[i + static_cast<std::size_t>(k)]);
+            if ((cc & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (cc & 0x3Fu);
+        }
+        if (len == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) return false;
+        if (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) return false;
+        i += static_cast<std::size_t>(len);
+    }
+    return true;
+}
+inline bool textOk(const std::string& t, std::string& why) {
+    if (t.empty())                 { why = "nothing to play was named"; return false; }
+    if (t.size() > kMaxTextBytes)  { why = "the name is too long"; return false; }
+    if (!validUtf8(t))             { why = "the name is not valid UTF-8"; return false; }
+    for (char c : t) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (u < 0x20 || u == 0x7F) { why = "the name holds a control character"; return false; }
+    }
+    return true;
+}
+} // namespace detail
+
+// True when the command may reach the engine. `why` says what is wrong otherwise.
+inline bool validate(const Command& c, std::string& why) {
+    why.clear();
+    switch (c.cmd) {
+        case Cmd::Play:
+        case Cmd::QueueAdd:
+            return detail::textOk(c.text, why);
+        case Cmd::SeekTo:
+            if (!std::isfinite(c.number) || c.number < 0.0 || c.number > kMaxSeekSeconds) { why = "the position is out of range"; return false; }
+            return true;
+        case Cmd::SeekBy:
+            if (!std::isfinite(c.number) || std::fabs(c.number) > kMaxSeekSeconds) { why = "the distance is out of range"; return false; }
+            return true;
+        case Cmd::SetVolume:
+            if (!std::isfinite(c.number) || c.number < 0.0 || c.number > 200.0) { why = "the volume is 0 to 200"; return false; }
+            return true;
+        case Cmd::SetRepeat:
+            if (c.index < 0 || c.index > 2) { why = "repeat is off, one or all"; return false; }
+            return true;
+        case Cmd::QueueRemove:
+            if (c.index < 0 || c.index > 1000000) { why = "no such entry"; return false; }
+            return true;
+        case Cmd::Pause: case Cmd::Resume: case Cmd::Toggle: case Cmd::Stop:
+        case Cmd::Next: case Cmd::Previous: case Cmd::SetShuffle:
+        case Cmd::QueueClear: case Cmd::GetStatus:
+            return true;
+    }
+    why = "unknown command";
+    return false;
+}
+
+} // namespace engineproto

@@ -1,0 +1,403 @@
+// engine_clock_test - the playback engine's own clock (experimental-detachengine, B2a).
+//
+// The REAL AudioManager, PlaylistManager and Engine on a real (muted) device,
+// and NO UI at all. Until this step, something had to call
+// AudioManager::pollEvents and arm the next track from a loop of its own; the
+// terminal UI's key loop did. Here nobody does: the test starts a track and
+// then only watches. Everything that happens after that is the engine's clock.
+//
+//   1. An album of three cue tracks plays through and stops at its end, with
+//      no call into the engine from this thread: titles in order, one play
+//      instance, no restart, every track end handled on the clock.
+//   2. Three plain files, the same.
+//   3. The lock: while this thread holds it, the clock does not tick and the
+//      playlist does not move, although the audio goes on (the callback takes
+//      no lock); a track that was armed before still starts on time, because
+//      the swap happens in the callback. When the lock is given back the
+//      engine catches up and the list still ends in order.
+//   4. REMOCT_X_CLOCK=off is modelled by not starting the clock: then nothing
+//      advances until somebody ticks, which is what the UI loop did before.
+//
+// Needs an audio device: SKIPs (exit 77) when none can be opened. Windows only,
+// like xfade_handoff_test, whose fixtures and shape it shares.
+#ifdef _WIN32
+#include "AudioManager.h"
+#include "CueResolve.h"
+#include "Engine.h"
+#include "PlaylistManager.h"
+
+#include <windows.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <mutex>
+#include <string>
+#include <vector>
+
+static int g_fail = 0;
+#define CHECK(cond) do { if (!(cond)) { ++g_fail; std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); } } while (0)
+
+static bool writeWav(const std::string& path, double secs, double freq) {
+    const uint32_t sr = 44100, frames = (uint32_t)(secs * sr), bytes = frames * 4;
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    auto u32 = [&](uint32_t v) { std::fwrite(&v, 4, 1, f); };
+    auto u16 = [&](uint16_t v) { std::fwrite(&v, 2, 1, f); };
+    std::fwrite("RIFF", 1, 4, f); u32(36 + bytes); std::fwrite("WAVEfmt ", 1, 8, f); u32(16);
+    u16(1); u16(2); u32(sr); u32(sr * 4); u16(4); u16(16);
+    std::fwrite("data", 1, 4, f); u32(bytes);
+    for (uint32_t i = 0; i < frames; ++i) {
+        const int16_t s = (int16_t)(0.3 * 32767.0 * std::sin(2.0 * 3.14159265358979 * freq * (double)i / sr));
+        u16((uint16_t)s); u16((uint16_t)s);
+    }
+    std::fclose(f);
+    return true;
+}
+
+struct Seen { std::vector<std::string> titles; bool stopped = false; };
+
+// Watches, under the lock for an instant at a time, and never ticks.
+static Seen watch(Engine& engine, AudioManager& am, int timeout_ms) {
+    Seen s;
+    bool was_playing = false;
+    const DWORD t0 = GetTickCount();
+    while ((long)(GetTickCount() - t0) < timeout_ms) {
+        {
+            Engine::Guard g(engine);
+            if (am.state() == PlaybackState::Playing) {
+                was_playing = true;
+                const std::string t = am.currentTrack().title;
+                if (s.titles.empty() || s.titles.back() != t) s.titles.push_back(t);
+            } else if (was_playing && am.state() == PlaybackState::Stopped) { s.stopped = true; break; }
+        }
+        Sleep(20);
+    }
+    return s;
+}
+
+int main() {
+    const std::string IMG = "eng_image.wav", SHEET = "eng_image.cue";
+    const std::string A = "eng_a.wav", B = "eng_b.wav", C = "eng_c.wav";
+    CHECK(writeWav(IMG, 6.0, 500.0));
+    CHECK(writeWav(A, 2.0, 440.0) && writeWav(B, 2.0, 660.0) && writeWav(C, 2.0, 880.0));
+    {
+        FILE* f = std::fopen(SHEET.c_str(), "wb");
+        CHECK(f != nullptr);
+        if (f) {
+            std::fputs("PERFORMER \"P\"\r\nTITLE \"Album\"\r\nFILE \"eng_image.wav\" WAVE\r\n"
+                       "  TRACK 01 AUDIO\r\n    TITLE \"One\"\r\n    INDEX 01 00:00:00\r\n"
+                       "  TRACK 02 AUDIO\r\n    TITLE \"Two\"\r\n    INDEX 01 00:02:00\r\n"
+                       "  TRACK 03 AUDIO\r\n    TITLE \"Three\"\r\n    INDEX 01 00:04:00\r\n", f);
+            std::fclose(f);
+        }
+    }
+    if (g_fail) return 1;
+
+    // ── 1. A cue album on the engine's clock alone ───────────────────────────
+    {
+        AudioManager am;
+        am.setVolume(0.0f);
+        am.toggleMute();
+        am.crossfade_secs = 0.0f;
+        PlaylistManager pl;
+        pl.addCueAlbum(SHEET);
+        pl.selectAt(0);
+        Engine engine(am, pl);
+        engine.installAdvancePolicy();
+        bool started = false;
+        std::uint64_t gen = 0;
+        {
+            Engine::Guard g(engine);
+            started = am.play(pl.currentPath().value_or(""));
+            gen = am.playGeneration();
+        }
+        if (!started) { std::printf("engine_clock_test: SKIP (no audio device)\n"); return 77; }
+        engine.startClock();
+        // What is armed behind each track, and when a play instance begins: read
+        // every 20 ms, printed once per change.
+        Seen s;
+        {
+            bool was = false; std::string last; std::uint64_t last_gen = gen; int armed_polls = 0, shared_polls = 0, polls = 0;
+            const DWORD t0 = GetTickCount();
+            while ((long)(GetTickCount() - t0) < 20000) {
+                {
+                    Engine::Guard g(engine);
+                    if (am.state() == PlaybackState::Playing) {
+                        was = true;
+                        const std::string t = am.currentTrack().title;
+                        ++polls; if (am.hasNextArmed()) ++armed_polls; if (am.nextSharesDecoder()) ++shared_polls;
+                        if (t != last || am.playGeneration() != last_gen) {
+                            std::printf("   t=%4ldms title=%s pos=%.2f gen=%llu armed=%d shared=%d row=%zu\n", (long)(GetTickCount() - t0),
+                                        t.c_str(), am.positionSec(), (unsigned long long)am.playGeneration(),
+                                        (int)am.hasNextArmed(), (int)am.nextSharesDecoder(), pl.current());
+                            last = t; last_gen = am.playGeneration();
+                        }
+                        if (s.titles.empty() || s.titles.back() != t) s.titles.push_back(t);
+                    } else if (was && am.state() == PlaybackState::Stopped) { s.stopped = true; break; }
+                }
+                Sleep(20);
+            }
+            std::printf("   polls=%d armed=%d shared=%d longest_tick=%ums\n", polls, armed_polls, shared_polls, engine.longestTickMs());
+        }
+        engine.stopClock();
+        std::printf("E1 album: titles=%zu stopped=%d ticks=%llu clock_ticks=%llu advances=%llu on_clock=%llu restarts=%llu gen=%llu->%llu\n",
+                    s.titles.size(), (int)s.stopped, (unsigned long long)engine.ticks(),
+                    (unsigned long long)engine.clockTicks(), (unsigned long long)engine.advances(),
+                    (unsigned long long)engine.clockAdvances(), (unsigned long long)engine.restarts(),
+                    (unsigned long long)gen, (unsigned long long)am.playGeneration());
+        CHECK(s.stopped);
+        CHECK(s.titles.size() == 3 && s.titles[0] == "One" && s.titles[1] == "Two" && s.titles[2] == "Three");
+        CHECK(engine.ticks() == engine.clockTicks());         // this thread never ticked
+        CHECK(engine.clockTicks() > 100);
+        CHECK(engine.advances() == 3 && engine.clockAdvances() == 3);   // two swaps and the end, all on the clock
+        CHECK(am.playGeneration() == gen);                    // one play instance: the album ran on swaps
+        CHECK(engine.restarts() == 0);                        // nothing had to be started again
+        CHECK(engine.longestTickMs() < 250);                  // and no tick ever stood still (it once waited 1.8 s for the tempo analysis)
+        CHECK(pl.currentPath().value_or("") == cue::makePath(SHEET, 3));
+    }
+
+    // ── 2. Three plain files, the same ────────────────────────────────────────
+    {
+        AudioManager am;
+        am.setVolume(0.0f);
+        am.toggleMute();
+        am.crossfade_secs = 0.0f;
+        PlaylistManager pl;
+        pl.addTrack(A); pl.addTrack(B); pl.addTrack(C);
+        pl.selectAt(0);
+        Engine engine(am, pl);
+        engine.installAdvancePolicy();
+        { Engine::Guard g(engine); CHECK(am.play(A)); }
+        engine.startClock();
+        std::vector<std::string> paths;
+        bool stopped = false, was = false;
+        const DWORD t0 = GetTickCount();
+        while ((long)(GetTickCount() - t0) < 20000 && !stopped) {
+            {
+                Engine::Guard g(engine);
+                if (am.state() == PlaybackState::Playing) {
+                    was = true;
+                    const std::string p = am.currentTrack().path;
+                    if (paths.empty() || paths.back() != p) paths.push_back(p);
+                } else if (was) stopped = true;
+            }
+            Sleep(20);
+        }
+        engine.stopClock();
+        std::printf("E2 files: seen=%zu stopped=%d advances=%llu\n", paths.size(), (int)stopped,
+                    (unsigned long long)engine.advances());
+        CHECK(stopped);
+        CHECK(paths.size() == 3 && paths[0] == A && paths[1] == B && paths[2] == C);
+        CHECK(engine.ticks() == engine.clockTicks());
+        CHECK(pl.currentPath().value_or("") == C);
+    }
+
+    // ── 3. The lock: held by another thread, the clock waits; the audio does not ─
+    {
+        AudioManager am;
+        am.setVolume(0.0f);
+        am.toggleMute();
+        am.crossfade_secs = 0.0f;
+        PlaylistManager pl;
+        pl.addTrack(A); pl.addTrack(B); pl.addTrack(C);
+        pl.selectAt(0);
+        Engine engine(am, pl);
+        engine.installAdvancePolicy();
+        { Engine::Guard g(engine); CHECK(am.play(A)); }
+        engine.startClock();
+        Sleep(700);                                  // the clock arms B behind A
+        std::uint64_t ticks_before = 0, ticks_after = 0;
+        std::size_t row_during = 99;
+        bool b_audible = false;
+        {
+            Engine::Guard g(engine);                 // as a UI that is busy for 2.3 seconds
+            ticks_before = engine.clockTicks();
+            const DWORD t0 = GetTickCount();
+            while ((long)(GetTickCount() - t0) < 2300) {
+                // A ends at 2.0 s while the lock is held. The swap to B happens in the
+                // audio callback, which takes no lock; what waits is the bookkeeping.
+                if (am.positionSec() < 0.5 && (long)(GetTickCount() - t0) > 1000) b_audible = true;
+                Sleep(10);
+            }
+            ticks_after = engine.clockTicks();
+            row_during  = pl.current();
+        }
+        std::printf("E3 lock: clock ticks while held=%llu row_while_held=%zu next_track_sounding=%d\n",
+                    (unsigned long long)(ticks_after - ticks_before), row_during, (int)b_audible);
+        CHECK(ticks_after == ticks_before);          // the clock did not tick under a held lock
+        CHECK(row_during == 0);                      // and the playlist did not move
+        CHECK(b_audible);                            // but the next track started on time
+        std::vector<std::string> paths;
+        bool stopped = false;
+        const DWORD t1 = GetTickCount();
+        while ((long)(GetTickCount() - t1) < 20000 && !stopped) {
+            {
+                Engine::Guard g(engine);
+                if (am.state() == PlaybackState::Playing) {
+                    const std::string p = am.currentTrack().path;
+                    if (paths.empty() || paths.back() != p) paths.push_back(p);
+                } else stopped = true;
+            }
+            Sleep(20);
+        }
+        engine.stopClock();
+        CHECK(stopped);
+        CHECK(!paths.empty() && paths.back() == C);  // caught up, and the list ended where it should
+        CHECK(pl.currentPath().value_or("") == C);
+    }
+
+    // ── 4. Without the clock nothing advances until somebody ticks ────────────
+    {
+        AudioManager am;
+        am.setVolume(0.0f);
+        am.toggleMute();
+        am.crossfade_secs = 0.0f;
+        PlaylistManager pl;
+        pl.addTrack(A); pl.addTrack(B);
+        pl.selectAt(0);
+        Engine engine(am, pl);
+        engine.installAdvancePolicy();
+        { Engine::Guard g(engine); CHECK(am.play(A)); }
+        Sleep(2600);                                 // A (2 s) is over; nobody ticked
+        CHECK(engine.ticks() == 0);
+        CHECK(pl.current() == 0);                    // the list has not moved
+        CHECK(am.currentTrack().path == A);          // and the engine still says A
+        bool stopped = false;
+        const DWORD t0 = GetTickCount();
+        while ((long)(GetTickCount() - t0) < 12000 && !stopped) {
+            { Engine::Guard g(engine); engine.tick(); stopped = am.state() == PlaybackState::Stopped; }
+            Sleep(10);                               // the UI loop's part, done by hand
+        }
+        std::printf("E4 no clock: ticks=%llu clock_ticks=%llu row=%zu stopped=%d\n",
+                    (unsigned long long)engine.ticks(), (unsigned long long)engine.clockTicks(), pl.current(), (int)stopped);
+        CHECK(stopped);
+        CHECK(engine.clockTicks() == 0 && engine.ticks() > 0);
+        CHECK(pl.currentPath().value_or("") == B);
+    }
+
+    // ── 5. Commands and events (EngineProtocol.h), from another thread ────────
+    // This thread only posts commands and reads what comes back. Every command
+    // is executed by the engine's clock; the replies and the changes of
+    // situation arrive through the two callbacks.
+    {
+        AudioManager am;
+        am.setVolume(0.0f);
+        am.toggleMute();                             // stays muted whatever the volume is set to
+        am.crossfade_secs = 0.0f;
+        PlaylistManager pl;
+        Engine engine(am, pl);
+        engine.installAdvancePolicy();
+        std::mutex mx;
+        std::vector<engineproto::Reply>  replies;
+        std::vector<engineproto::Status> events;
+        engine.on_reply  = [&](const engineproto::Reply& r)  { std::lock_guard<std::mutex> lk(mx); replies.push_back(r); };
+        engine.on_status = [&](const engineproto::Status& s) { std::lock_guard<std::mutex> lk(mx); events.push_back(s); };
+        std::uint64_t next_id = 100;
+        // Fills the queue while nothing ticks: the 65th is refused, nothing is lost.
+        int taken = 0;
+        for (int i = 0; i < 70; ++i) if (engine.post({ engineproto::Cmd::GetStatus, "", 0, -1, false, 1 })) ++taken;
+        CHECK(taken == 64);
+        engine.startClock();
+        {   // the first tick takes the whole queue; all 64 are answered
+            const DWORD t0 = GetTickCount();
+            std::size_t n = 0;
+            while ((long)(GetTickCount() - t0) < 3000 && n < 64) { { std::lock_guard<std::mutex> lk(mx); n = replies.size(); } Sleep(5); }
+            CHECK(n == 64);
+        }
+        auto send = [&](engineproto::Command c) {
+            c.id = ++next_id;
+            const std::uint64_t id = c.id;
+            CHECK(engine.post(c));
+            const DWORD t0 = GetTickCount();
+            while ((long)(GetTickCount() - t0) < 5000) {
+                { std::lock_guard<std::mutex> lk(mx);
+                  for (const auto& r : replies) if (r.id == id) return r; }
+                Sleep(5);
+            }
+            engineproto::Reply none; none.result = engineproto::Result::Refused; none.message = "<no reply>";
+            return none;
+        };
+        auto now = [&]() { Engine::Guard g(engine); return engine.status(); };
+        auto settle = [&](auto pred) { const DWORD t0 = GetTickCount(); while ((long)(GetTickCount() - t0) < 4000) { if (pred(now())) return true; Sleep(10); } return false; };
+        using engineproto::Cmd; using engineproto::Result;
+
+        CHECK(now().state == "stopped" && now().protocol == 1 && !now().version.empty());
+        CHECK(send({ Cmd::SeekBy, "", 5.0 }).message == "nothing is playing");
+        CHECK(send({ Cmd::Play, "eng_nosuch.wav" }).message == "no such file");
+        CHECK(send({ Cmd::Play, "" }).result == Result::BadArgument);
+        CHECK(send({ Cmd::SetVolume, "", 500.0 }).result == Result::BadArgument);
+        CHECK(send({ Cmd::QueueRemove, "", 0, 5 }).message == "no such entry");
+        CHECK(now().state == "stopped" && now().playlist_length == 0);      // none of them did anything
+
+        engineproto::Reply r = send({ Cmd::Play, A });
+        CHECK(r.result == Result::Ok && r.row_changed);
+        CHECK(settle([&](const engineproto::Status& s) { return s.state == "playing" && s.path == A; }));
+        CHECK(now().playlist_length == 1 && now().duration == 2.0);
+        CHECK(send({ Cmd::Pause }).result == Result::Ok && now().state == "paused");
+        CHECK(send({ Cmd::Pause }).result == Result::Ok && now().state == "paused");        // twice is still paused
+        CHECK(send({ Cmd::Resume }).result == Result::Ok && now().state == "playing");
+        CHECK(send({ Cmd::Toggle }).result == Result::Ok && now().state == "paused");
+        CHECK(send({ Cmd::Toggle }).result == Result::Ok && now().state == "playing");
+        CHECK(send({ Cmd::SetVolume, "", 30.0 }).result == Result::Ok && now().volume == 30);
+        CHECK(send({ Cmd::SetRepeat, "", 0, 2 }).result == Result::Ok && now().repeat == "all");
+        CHECK(send({ Cmd::SetRepeat, "", 0, 0 }).result == Result::Ok && now().repeat == "off");
+        CHECK(send({ Cmd::SetShuffle, "", 0, -1, true }).result == Result::Ok && now().shuffle);
+        CHECK(send({ Cmd::SetShuffle, "", 0, -1, false }).result == Result::Ok && !now().shuffle);
+        CHECK(send({ Cmd::Pause }).result == Result::Ok);                    // hold still for the seeks
+        CHECK(send({ Cmd::SeekTo, "", 1.5 }).result == Result::Ok);
+        CHECK(now().position > 1.45 && now().position < 1.6);
+        CHECK(send({ Cmd::SeekBy, "", -1.0 }).result == Result::Ok);
+        CHECK(now().position > 0.45 && now().position < 0.6);
+        // A second and a third row, then the keys of a transport.
+        { Engine::Guard g(engine); pl.addTrack(B); pl.addTrack(C); }
+        r = send({ Cmd::Next });
+        CHECK(r.result == Result::Ok && r.row_changed);
+        CHECK(settle([&](const engineproto::Status& s) { return s.state == "playing" && s.path == B && s.playlist_index == 1; }));
+        r = send({ Cmd::Previous });
+        CHECK(r.row_changed);
+        CHECK(settle([&](const engineproto::Status& s) { return s.path == A && s.playlist_index == 0; }));
+        // The queue goes first and moves no row.
+        CHECK(send({ Cmd::QueueAdd, C }).result == Result::Ok && now().queue_length == 1);
+        CHECK(send({ Cmd::QueueAdd, "eng_nosuch.wav" }).result == Result::Refused && now().queue_length == 1);
+        r = send({ Cmd::Next });
+        CHECK(r.result == Result::Ok && !r.row_changed);
+        CHECK(settle([&](const engineproto::Status& s) { return s.path == C && s.queue_length == 0 && s.playlist_index == 0; }));
+        CHECK(send({ Cmd::QueueAdd, B }).result == Result::Ok && send({ Cmd::QueueAdd, A }).result == Result::Ok && now().queue_length == 2);
+        CHECK(send({ Cmd::QueueRemove, "", 0, 0 }).result == Result::Ok && now().queue_length == 1);
+        CHECK(send({ Cmd::QueueClear }).result == Result::Ok && now().queue_length == 0);
+        // A cue track and a cue sheet by name.
+        CHECK(send({ Cmd::Play, cue::makePath(SHEET, 2) }).result == Result::Ok);
+        CHECK(settle([&](const engineproto::Status& s) { return s.title == "Two" && s.state == "playing"; }));
+        CHECK(send({ Cmd::Play, cue::makePath(SHEET, 9) }).message == "that cue track can not be played");
+        CHECK(send({ Cmd::Stop }).result == Result::Ok);
+        CHECK(settle([&](const engineproto::Status& s) { return s.state == "stopped" && s.path.empty(); }));
+        {   // the announcement of it follows within a twentieth of a second
+            const DWORD t0 = GetTickCount();
+            bool told = false;
+            while ((long)(GetTickCount() - t0) < 2000 && !told) { { std::lock_guard<std::mutex> lk(mx); told = !events.empty() && events.back().state == "stopped"; } Sleep(5); }
+            CHECK(told);
+        }
+        engine.stopClock();
+        std::vector<engineproto::Status> ev;
+        { std::lock_guard<std::mutex> lk(mx); ev = events; }
+        std::printf("E5 commands: replies=%zu events=%zu first=%s/%s last=%s\n", replies.size(), ev.size(),
+                    ev.empty() ? "-" : ev.front().state.c_str(), ev.empty() ? "-" : ev.front().path.c_str(),
+                    ev.empty() ? "-" : ev.back().state.c_str());
+        CHECK(ev.size() >= 12);                      // every change above was announced
+        CHECK(!ev.empty() && ev.back().state == "stopped");
+        bool saw_paused = false, saw_b = false, saw_queue = false, saw_vol = false;
+        for (const auto& e : ev) { saw_paused |= e.state == "paused"; saw_b |= e.path == B; saw_queue |= e.queue_length > 0; saw_vol |= e.volume == 30; }
+        CHECK(saw_paused && saw_b && saw_queue && saw_vol);
+        for (std::size_t i = 1; i < ev.size(); ++i) CHECK(!engineproto::sameSituation(ev[i - 1], ev[i]));   // only changes are announced
+        CHECK(engine.ticks() == engine.clockTicks());   // this thread never ticked
+    }
+
+    for (const std::string& f : { IMG, SHEET, A, B, C }) std::remove(f.c_str());
+    if (g_fail == 0) { std::printf("engine_clock_test: ALL PASS\n"); return 0; }
+    std::printf("engine_clock_test: %d FAILURE(S)\n", g_fail);
+    return 1;
+}
+#else
+int main() { return 0; }
+#endif

@@ -34,6 +34,7 @@
 #include "Mp4Chapters.h"
 #include "PodcastChapters.h"   // feed-published chapter documents (the sidecar's parser)
 #include "Config.h"
+#include "Engine.h"         // the engine's lock and tick (experimental-detachengine)
 #include "CueResolve.h"     // cue sheets: the album a .cue row opens, and what a virtual track path means
 #include "LrcData.h"
 #include "Toast.h"
@@ -508,6 +509,10 @@ UIManager::~UIManager() {
 }
 
 void UIManager::onWinguiLiveResize() {
+    // As onWinguiPaintTick: UI work from inside the wait for a key takes the
+    // engine's lock (it is recursive, so a call from inside a draw is fine too).
+    std::optional<Engine::Guard> engine_held;
+    if (engine_) engine_held.emplace(*engine_);
     // Fires from wingui's WM_SIZE handler during the modal resize-drag, on the UI
     // thread while getch() is blocked in the drag loop. Rebuild + repaint so the
     // window shows live content instead of blanking until the drag is released.
@@ -1126,18 +1131,6 @@ int UIManager::paneVisibleRows(WINDOW* w) const {
 // ─────────────────────────────────────────────────────────────────────────────
 // Main loop
 // ─────────────────────────────────────────────────────────────────────────────
-void UIManager::reconcileNextArm() {
-    // Arm only while a LOCAL FILE is actively sounding. CD and stream modes never
-    // preload (their transitions are hard cuts by design), stopped has nothing to
-    // follow, and a podcast episode is STANDALONE - arming a music row under it
-    // would let the gapless splice auto-advance an episode into the music
-    // playlist, which podcasts never do (see isPlayingPodcast, cb14936).
-    if (audio_.state() == PlaybackState::Stopped) return;
-    if (audio_.streamMode() || audio_.cdMode()) return;
-    if (isPlayingPodcast()) return;
-    ::reconcileNextArm(audio_, playlist_, armed_next_, failed_next_);
-}
-
 void UIManager::flushPendingSeek() {
     if (!seek_.pending()) return;
     // The coalescer resolves to a DELTA (absolute target - live position, or the
@@ -1185,10 +1178,14 @@ core::MediaStatus UIManager::mediaStatus() const {
 // coalescer, never a raw seekTo. The handler only enqueues (the marshal).
 void UIManager::wireMediaControl() {
     MediaRouter::Sinks s;
-    s.play        = [this]{ if (audio_.state() == PlaybackState::Paused) audio_.togglePause(); };
-    s.pause       = [this]{ if (audio_.state() == PlaybackState::Playing) audio_.togglePause(); };
-    s.togglePause = [this]{ if (audio_.state() != PlaybackState::Stopped) audio_.togglePause(); };
-    s.stop        = [this]{ audio_.stop(); };
+    // Through the engine's commands (step B2c). The conditions these four had
+    // are the commands' own (Engine::execute). engine_ is attached after this
+    // function runs, so it is looked up when the key arrives, not captured now.
+    auto cmd = [this](engineproto::Cmd c) { if (engine_) engine_->execute({ c }); };
+    s.play        = [cmd]{ cmd(engineproto::Cmd::Resume); };
+    s.pause       = [cmd]{ cmd(engineproto::Cmd::Pause); };
+    s.togglePause = [cmd]{ cmd(engineproto::Cmd::Toggle); };
+    s.stop        = [cmd]{ cmd(engineproto::Cmd::Stop); };
     s.next        = [this]{ manualNext(); };
     s.prev        = [this]{ manualPrevious(); };
     s.seekAbs     = [this](double t){ requestSeekAbs(t); };
@@ -1231,51 +1228,20 @@ void UIManager::publishMedia(const std::string& artist, const std::string& track
 // (queue priority, playlist next/prev, CD reopen, follow-mode cursor, preload).
 // One home; the switch cases now just call these. (The two inner switch-breaks
 // on the CD-ejected path became returns.)
+// Manual next and previous, and every OS media command, go through the engine's
+// command interface (EngineProtocol.h) since step B2c. What they do was moved
+// to Engine::execute unchanged; what stays here is the UI's own part, the
+// cursor that follows the playing row.
 void UIManager::manualNext() {
-    auto play_next = [&](const std::string& path, bool from_queue = false) {
-        if (!from_queue && config_.follow_playing) pl_cursor_ = (int)playlist_.current();
-        std::string drive; int track_num;
-        if (parseCDPath(path, drive, track_num)) {
-            if (!reopenCDForAction(drive)) return;   // ejected while stopped
-            audio_.playCDTrack(track_num);
-            return;
-        }
-        if (audio_.cdMode()) audio_.closeCD();
-        audio_.play(path);
-    };
-    if (!playlist_.queueEmpty()) {
-        if (auto qe = playlist_.queuePop(); qe.has_value()) {
-            audio_.clearNext();
-            const std::string& qpath = qe->path;
-            std::string drive; int track_num;
-            if (parseCDPath(qpath, drive, track_num)) {
-                if (!reopenCDForAction(drive)) return;   // ejected while stopped
-                audio_.playCDTrack(track_num);
-                return;                                  // queue item has no playlist row
-            }
-            if (audio_.cdMode()) audio_.closeCD();
-            play_next(qpath, true);  // from_queue=true - don't move cursor
-        }
-    } else if (auto p = playlist_.next(); p.has_value())
-        play_next(p.value());
-    else
-        audio_.stop();
+    if (!engine_) return;
+    const engineproto::Reply r = engine_->execute({ engineproto::Cmd::Next });
+    if (r.row_changed && config_.follow_playing) pl_cursor_ = (int)playlist_.current();
 }
 
 void UIManager::manualPrevious() {
-    auto play_prev = [&](const std::string& path) {
-        if (config_.follow_playing) pl_cursor_ = (int)playlist_.current();   // gated like manual next
-        std::string drive; int track_num;
-        if (parseCDPath(path, drive, track_num)) {
-            if (!reopenCDForAction(drive)) return;   // ejected while stopped
-            audio_.playCDTrack(track_num);
-            return;
-        }
-        if (audio_.cdMode()) audio_.closeCD();
-        audio_.play(path);
-    };
-    if (auto p = playlist_.previous(); p.has_value())
-        play_prev(p.value());
+    if (!engine_) return;
+    const engineproto::Reply r = engine_->execute({ engineproto::Cmd::Previous });
+    if (r.row_changed && config_.follow_playing) pl_cursor_ = (int)playlist_.current();   // gated like manual next
 }
 
 // Remove every playlist + queued row for a CD drive letter and keep the cursor
@@ -1459,7 +1425,37 @@ bool UIManager::reopenCDForAction(const std::string& drive) {
     return false;
 }
 
+// The engine asks the UI three things it can not know by itself: whether a
+// podcast episode just ended (it must not run on into the music), that a track
+// is about to be replayed (the scrobbler has to be told), and whether a
+// podcast is playing (then nothing is armed behind it). Called under the
+// engine's lock, on whichever thread ticks; none of them draws.
+void UIManager::attachEngine(Engine* e) {
+    engine_ = e;
+    if (!e) return;
+    e->on_episode_track_end = [this]() { return onEpisodeTrackEnd(); };
+    e->on_track_replayed    = [this]() { onTrackReplayed(); };
+    e->arming_blocked       = [this]() { return isPlayingPodcast(); };
+    e->cd_reopen            = [this](const std::string& drive) { return reopenCDForAction(drive); };
+}
+
 void UIManager::run() {
+    // The UI holds the engine's lock for all of its loop. It is given up only
+    // for the wait for a key, below, which is when the engine's clock works.
+    std::optional<Engine::Guard> engine_held;
+    if (engine_) engine_held.emplace(*engine_);
+    // REMOCT_X_STALL=<after>,<for> (seconds): a test hook of the experimental
+    // build. The UI thread stands still for <for> seconds, <after> seconds into
+    // the run, with the lock given up, as a terminal that takes no output would
+    // hold it. Whatever happens in that time was done by the engine's clock.
+    long stall_after_ms = -1, stall_for_ms = 0;
+    if (const char* e = std::getenv("REMOCT_X_STALL")) {
+        int a = 0, f = 0;
+        if (std::sscanf(e, "%d,%d", &a, &f) == 2 && a >= 0 && f > 0 && f <= 3600) {
+            stall_after_ms = a * 1000L; stall_for_ms = f * 1000L;
+        }
+    }
+    const uint32_t run_started = port::tickMs();
     last_playlist_current_for_sync_ = (int)playlist_.current();
     // Directory watch - poll every ~2s for changes
     constexpr int DIR_POLL_INTERVAL = 25;
@@ -1470,12 +1466,11 @@ void UIManager::run() {
         // Catches a live-resize raised while the drag was in progress (or after it
         // ended, when the modal paint timer has already stopped). Cheap no-op when
         // nothing is pending; guarantees the window ends up drawn at the final size.
-        audio_.pollEvents();
-        // XF C3: converge the armed next decoder on the resolver every tick,
-        // AFTER pollEvents - its callbacks advance the playlist index, and the
-        // resolver must see the post-advance state. This one poll replaces the
-        // fifteen per-call-site arming sites that predated it.
-        reconcileNextArm();
+        // Step B2a: polling the audio manager and arming the next track are the
+        // engine's (Engine::tick). The UI still calls it here, in the place the two
+        // calls stood, so a frame sees the same state as before; the engine's own
+        // clock calls it too, in between, while this loop waits for a key.
+        if (engine_) engine_->tick(); else audio_.pollEvents();
         // OS media control (osmedia-seam): service the transport (Linux MPRIS bus;
         // Windows no-op) then drain queued transport commands on THIS (UI) thread,
         // beside the seek flush. Commands from an OS callback are applied here, not
@@ -1977,8 +1972,25 @@ void UIManager::run() {
             }
         }
 
+        if (stall_after_ms >= 0 && (long)(int32_t)(port::tickMs() - run_started) >= stall_after_ms) {
+            stall_after_ms = -1;
+            Log::write("engine", "UI thread stalls now (REMOCT_X_STALL)");
+            {
+                std::optional<Engine::Release> away;
+                if (engine_) away.emplace(*engine_);
+                std::this_thread::sleep_for(std::chrono::milliseconds(stall_for_ms));
+            }
+            Log::write("engine", "UI thread is back");
+        }
+
         // ── 2. GRAB INPUT after geometry is confirmed valid ──
-        int ch = getch();
+        int ch;
+        {
+            // The engine's own clock works while the UI waits for a key.
+            std::optional<Engine::Release> waiting;
+            if (engine_) waiting.emplace(*engine_);
+            ch = getch();
+        }
 
         // KEY_RESIZE or Ctrl+L: force layout recalculation and redraw
         if (ch == KEY_RESIZE || ch == 12) {
@@ -2050,6 +2062,9 @@ void UIManager::run() {
 // renders identically to a normal loop tick - overlay compositing and the input-bar
 // cursor re-home included, no divergence.
 void UIManager::tickFrame() {
+    // Nothing draws on the engine's clock thread. If that ever happens it is a
+    // fault in the separation, and it is better seen in the log than on screen.
+    if (Engine::onClockThread()) { Log::write("engine", "FAULT: a frame was asked for on the engine clock"); return; }
     // Force redraw when marquee is scrolling so title updates every tick
     {
         const auto& track = audio_.currentTrack();
@@ -2148,6 +2163,10 @@ void UIManager::tickFrame() {
 // Unlike onWinguiLiveResize this must NOT resizeWindows() - a move has no size
 // change. Reentrancy-guarded (same-thread bool) exactly like onWinguiLiveResize.
 void UIManager::onWinguiPaintTick() {
+    // Called from inside the wait for a key (the window's modal loop), where the
+    // UI does not hold the engine's lock: this is UI work, so it takes it.
+    std::optional<Engine::Guard> engine_held;
+    if (engine_) engine_held.emplace(*engine_);
     static bool in_paint_tick = false;
     if (in_paint_tick) return;
     in_paint_tick = true;

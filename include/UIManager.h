@@ -1,6 +1,7 @@
 #pragma once
 #include <memory>
 namespace cue { struct Album; }   // CueResolve.h; the browser holds one by pointer
+#include "StandIn.h"
 #include "TextInput.h"
 #include "CursesSeam.h"
 #include <algorithm>
@@ -108,6 +109,18 @@ private:
     core::IMediaControl* media_;
     MediaRouter         media_router_;
     void wireMediaControl();           // ctor: register sinks + command handler
+    void pumpMedia();                  // per tick: the bus, then the queued commands
+    void publishMediaPosition();       // per tick: position, or clear once stopped
+    // The loop's playback work, each a function of its own because two callers need
+    // it: run(), and the stand-in while a write to the terminal does not come back.
+    void flushDueSeek();
+    void checkSleepTimer();
+    void noteTrackChange();
+    void playbackHeldUp();
+    std::unique_ptr<StandIn> stand_in_;   // Linux, while run() runs; null = nobody
+    void show();                       // doupdate()
+    void show(WINDOW* w);              // wrefresh(w)
+    int  readKey();                    // getch()
     // updateScrobbler tail: publish now-playing to the OS on a real change
     // (the resolved Discord-feed values, reused - no second assembler).
     void publishMedia(const std::string& artist, const std::string& track,

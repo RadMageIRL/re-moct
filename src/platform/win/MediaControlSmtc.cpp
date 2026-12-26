@@ -4,8 +4,13 @@
 // so the real impl is gated on REMOCT_PDCURSES; every other Windows build gets
 // the no-op default. Link: -lruntimeobject -lole32 -luser32 -lgdi32.
 //
-// Threading: constructed + driven from the UI thread (GetForWindow + all
-// updaters run there). ButtonPressed / PlaybackPositionChangeRequested fire on a
+// THE WINDOW. The card belongs to a top-level window of the process. The player
+// has one (PDC_hWnd). The engine with no interface has none, so it makes one that
+// is never shown, on a thread that serves its messages (experimental-detachengine).
+//
+// Threading: constructed + driven from ONE thread, the integrations' own
+// (Integrations.h; it was the UI thread before): GetForWindow + all
+// updaters run there. ButtonPressed / PlaybackPositionChangeRequested fire on a
 // WinRT threadpool thread - their Invoke ONLY calls the registered handler,
 // which enqueues (the marshal); nothing here touches playback.
 #include "core/IMediaControl.h"
@@ -24,6 +29,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 using namespace ABI::Windows::Media;
@@ -78,6 +84,34 @@ struct Delegate : IFace {
         if (cb) cb(a);
         return S_OK;
     }
+};
+
+// A top-level window that is never shown, with a thread that serves it.
+class HiddenWindow {
+public:
+    HWND make() {
+        HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ready) return nullptr;
+        th_ = std::thread([this, ready] {
+            WNDCLASSW wc{};
+            wc.lpfnWndProc = DefWindowProcW; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = L"RemoctEngineWindow";
+            RegisterClassW(&wc);
+            hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"RE-MOCT", WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr, wc.hInstance, nullptr);
+            tid_ = GetCurrentThreadId();
+            SetEvent(ready);
+            MSG m;
+            while (hwnd_ && GetMessageW(&m, nullptr, 0, 0) > 0) { TranslateMessage(&m); DispatchMessageW(&m); }
+            if (hwnd_) DestroyWindow(hwnd_);
+        });
+        WaitForSingleObject(ready, 5000);
+        CloseHandle(ready);
+        return hwnd_;
+    }
+    ~HiddenWindow() { if (th_.joinable()) { PostThreadMessageW(tid_, WM_QUIT, 0, 0); th_.join(); } }
+private:
+    std::thread th_;
+    HWND  hwnd_ = nullptr;
+    DWORD tid_  = 0;
 };
 
 class SmtcMediaControl : public core::IMediaControl {
@@ -295,8 +329,8 @@ private:
                 __uuidof(ISystemMediaTransportControlsInterop), (void**)&interop);
         WindowsDeleteString(cls);
         if (FAILED(hr) || !interop) return;
-        if (PDC_hWnd)
-            interop->GetForWindow(PDC_hWnd, __uuidof(ISystemMediaTransportControls), (void**)&smtc_);
+        if (HWND owner = PDC_hWnd ? PDC_hWnd : hidden_.make())
+            interop->GetForWindow(owner, __uuidof(ISystemMediaTransportControls), (void**)&smtc_);
         interop->Release();
         if (!smtc_) return;
 
@@ -340,6 +374,7 @@ private:
         }
     }
 
+    HiddenWindow hidden_;                    // only when the process has no window of its own
     ISystemMediaTransportControls* smtc_ = nullptr;
     ISystemMediaTransportControls2* smtc2_ = nullptr;
     ISystemMediaTransportControlsDisplayUpdater* updater_ = nullptr;

@@ -164,6 +164,7 @@ void PlaybackServices::followBook() {
 // A podcast episode. UIManager::playEpisodeFile set these five; the art and the
 // chapters of the episode stay with the client.
 void PlaybackServices::markEpisode(const std::string& path, const std::string& id) {
+    extras_ = {};
     episode_id_   = id;
     episode_path_ = path;
     episode_pos_  = 0.0;
@@ -172,6 +173,7 @@ void PlaybackServices::markEpisode(const std::string& path, const std::string& i
 }
 
 void PlaybackServices::forgetEpisode() {
+    extras_ = {};
     episode_id_.clear();
     episode_path_.clear();
     episode_pos_ = 0.0;

@@ -1,4 +1,8 @@
 #pragma once
+#include <memory>
+#include <map>
+#include <iosfwd>
+#include <atomic>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -266,5 +270,35 @@ struct DigiConfig {
     static std::string configPath();
     static std::string themePath();
     void load();
+    // Writes the file: what this process changed since it last agreed with the
+    // file goes in, what another process of this user wrote meanwhile stays
+    // (SettingsMerge.h). When nobody else wrote, the file is written whole, as it
+    // always was. Under a lock that every process takes.
     void save() const;
+
+    // ── More than one process (experimental-detachengine, step F2c) ─────────
+    // True for an interface that is attached to an engine in another process: it
+    // never writes what the engine owns (rows, volume, equaliser, play counts).
+    bool attached_client = false;
+    // Somebody else changed the file: read it at the next adopt(). Any thread.
+    void poke() { poked_->store(true); }
+    // Take over what others wrote, keeping what was changed here and not saved
+    // yet. True when anything was read. For a moment when nothing holds a
+    // reference into these lists: the top of a loop.
+    bool adopt();
+
+private:
+    std::string serialize() const;                 // the whole file as this process would write it
+    void        parse(std::istream& in);           // the reverse
+    std::string protectedLine(const char* key, const std::string& plain) const;
+    // The last text of the file that this process read or wrote, what it had
+    // itself at that moment, and whether the file has moved on since.
+    mutable std::string seen_, base_;
+    mutable bool        known_ = false;            // it has read or written the file at all
+    mutable bool        behind_ = false;           // the file holds changes of others that are not taken over yet
+    // A protected secret as it stands in the file. Protecting the same secret
+    // again gives other bytes (Windows); an unchanged one keeps the ones it has.
+    struct Blob { std::string plain, blob; };
+    mutable std::map<std::string, Blob> blobs_;
+    std::shared_ptr<std::atomic<bool>> poked_ = std::make_shared<std::atomic<bool>>(false);   // (shared, so that the struct can be copied)
 };

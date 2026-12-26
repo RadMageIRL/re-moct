@@ -42,6 +42,7 @@
 
 #include "AudioManager.h"
 #include "EngineProtocol.h"
+#include "Integrations.h"        // Facts and StationCover only: the engine calls it through the three functions below
 #include "PlaybackServices.h"
 #include "PlaylistEdit.h"
 
@@ -79,16 +80,23 @@ public:
     private: Engine& e_;
     };
 
-    // ── Hooks of the presentation layer (both optional) ─────────────────────
-    // (What a podcast episode is, the engine knows itself now: PlaybackServices.
-    // The two hooks that asked the UI are gone.)
-    // Called from the advance policy, under the lock, on whichever thread
-    // ticks. They must not draw.
-    std::function<void()> on_track_replayed;     // repeat-one is about to play the same track again
+    // ── A hook of the presentation layer (optional) ─────────────────────────
     // Asked before a CD track is started: is the disc in `drive` there (open it
     // if it has to be)? The CD and its picker are the UI's; without this hook
     // the engine refuses CD rows.
     std::function<bool(const std::string& drive)> cd_reopen;
+
+    // ── The system around the engine (Integrations.h), set by the program ───
+    // Given the facts at every look of the services; must copy and return.
+    std::function<void(Integrations::Facts)> on_facts;
+    // The cover of the song a station plays, and "somebody shows it".
+    std::function<StationCover()>            cover_now;
+    std::function<void()>                    cover_wanted;
+    Integrations::Facts facts() const;                      // the caller holds the lock
+    // From the integrations' thread: the cover for the recorder's current cut. Takes the lock.
+    void recorderArt(const std::string& raw_now_playing, const std::vector<std::uint8_t>& bytes);
+    // A rip owns the drive (Cmd::CdQuietReader to Cmd::CdRipEnds).
+    bool ripActive() const { return rip_active_; }
 
     // ── Commands and status, version 1 (EngineProtocol.h), in this process ──
     // execute: the caller holds the lock. The command is checked by
@@ -162,6 +170,7 @@ private:
     PlaybackServices services_;
     PlaylistEdit     edit_;
     std::vector<AudioManager::DeviceInfo> devices_;    // the last list given
+    bool             rip_active_ = false;
     std::chrono::steady_clock::time_point last_services_at_ {};
 
     // UI-thread mirrors no more: the engine owns what is armed (see NextArm.h

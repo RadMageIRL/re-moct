@@ -471,6 +471,19 @@ int main(int argc, char* argv[]) {
         // after the engine and before any UI: it outlives the UI.
         EngineServer server(engine, playlist, REMOCT_VERSION, "remoct-x");
 
+        // The media card with its keys, and Discord: the engine's, whether or not an
+        // interface is there. Started below, when what it needs exists; it ends
+        // before the engine does.
+        Integrations integrations([&] {
+            Integrations::Ways w;
+            w.post         = [&engine](const engineproto::Command& k) { return engine.post(k); };
+            w.recorder_art = [&engine](const std::string& np, const std::vector<std::uint8_t>& b) { engine.recorderArt(np, b); };
+            return w;
+        }());
+        engine.on_facts     = [&integrations](Integrations::Facts f) { integrations.look(std::move(f)); };
+        engine.cover_now    = [&integrations] { return integrations.stationCover(); };
+        engine.cover_wanted = [&integrations] { integrations.wantStationCover(); };
+
         // ── Command-line args ─────────────────────────────────────────────
         for (int i = 1; i < argc; ++i) {
             std::string arg(argv[i]);
@@ -523,6 +536,7 @@ int main(int argc, char* argv[]) {
             // processes say what should play. It ends when a client asks for it
             // (remoct-x shutdown) or when it is told to by the system.
             if (listener) server.start(std::move(listener), core::localEndpointPath(endpoint));
+            integrations.start();
             engine.startClock();
             installStopSignals();
             Log::write("engine", "running with no UI");
@@ -548,6 +562,7 @@ int main(int argc, char* argv[]) {
             Log::write("engine", g_stop.load() ? "told to end by the system" : "told to end by a client");
             server.stop();
             engine.stopClock();
+            integrations.stop();
             {
                 Engine::Guard g(engine);
                 engine.services().flushBook();       // where a book or an episode is, if one plays
@@ -561,13 +576,14 @@ int main(int argc, char* argv[]) {
             g_ui    = &ui;
             if (listener) server.start(std::move(listener), core::localEndpointPath(endpoint));
             ui.quit_requested = [&server] { return server.shutdownRequested(); };   // remoct-x shutdown ends this player too
+            integrations.start();       // after the window exists: on Windows the card belongs to it
             // Whatever ends this scope, the clock stops and forgets the UI before the
             // UI is destroyed (declared after it, so destroyed first).
             struct ClockScope {
                 Engine& e;
                 ~ClockScope() {
                     e.stopClock();
-                    e.on_track_replayed = nullptr; e.cd_reopen = nullptr;
+                    e.cd_reopen = nullptr;
                 }
             } clock_scope { engine };
             // The engine's own clock. REMOCT_X_CLOCK=off leaves it off: the engine is
@@ -589,6 +605,7 @@ int main(int argc, char* argv[]) {
             ui.run();
             server.stop();        // run() has given the lock up: the clients are told goodbye
             engine.stopClock();   // nothing ticks while the settings are saved
+            integrations.stop();  // before the window goes
             last_dir_at_exit = ui.currentDir();
         }
 

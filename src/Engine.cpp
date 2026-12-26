@@ -70,6 +70,7 @@ void Engine::tick() {
     if (t0 - last_services_at_ >= std::chrono::milliseconds(50)) {
         last_services_at_ = t0;
         services_.tick((long)std::time(nullptr));
+        if (on_facts) on_facts(facts());
     }
     // Tell whoever listens when the situation changed: at once after a command
     // (so what a command did is never skipped over by the next one), otherwise
@@ -259,7 +260,6 @@ void Engine::onTrackEnd() {
             // guard from suppressing it. Reachable by files and CD only -
             // a stream never fires this callback.
             services_.trackReplayed();
-            if (on_track_replayed) on_track_replayed();
             playPath(p.value());
         }
         return;
@@ -428,6 +428,37 @@ void Engine::queueNamed(const std::string& text, engineproto::Reply& r) {
     audio_.clearNext();        // whatever was armed is no longer what plays next
 }
 
+Integrations::Facts Engine::facts() const {
+    Integrations::Facts f;
+    f.rec    = services_.nowPlaying();
+    f.state  = audio_.state();
+    f.stream = audio_.streamMode();
+    if (f.stream) { f.station_line = audio_.streamNowPlaying(); f.station_art = audio_.streamArtUrl(); }
+    f.file   = audio_.currentTrack().path;
+    f.live_position = audio_.positionSec();
+    // The card's slider: a station has no length; a CD's place is the drive's and
+    // not the file decoder's, which is at 0 then.
+    if (f.stream)               f.card_position = (double)audio_.streamPositionSec();
+    else if (audio_.cdMode()) { f.card_position = (double)audio_.cdPositionSec(); f.card_duration = (double)audio_.cdDurationSec(); }
+    else                      { f.card_position = f.live_position; f.card_duration = audio_.durationSec(); }
+    f.row        = (int)playlist_.current();
+    f.recording  = f.stream && audio_.streamRecorder().recording();
+    f.rip_active = rip_active_;
+    f.media_on   = services_.mediaCardOn();
+    f.discord_on = services_.discordOn();
+    f.replays    = services_.replays();
+    if (services_.playingEpisode()) {
+        const auto& x = services_.episodeExtras();
+        f.episode_art = x.art; f.episode_art_disk = x.art_disk; f.episode_art_is_feed = x.art_is_feed;
+    }
+    return f;
+}
+
+void Engine::recorderArt(const std::string& np, const std::vector<std::uint8_t>& bytes) {
+    Guard g(*this);
+    audio_.streamRecorder().onArt(np, bytes);
+}
+
 std::vector<std::string> Engine::devices() {
     devices_ = audio_.enumerateDevices();
     std::vector<std::string> names;
@@ -579,7 +610,10 @@ engineproto::Reply Engine::execute(const engineproto::Command& c) {
             if (!audio_.openCD(c.text)) { r.result = Result::Refused; r.message = "no audio disc in that drive"; }
             break;
         case Cmd::CdClose:       audio_.closeCD(); if (c.flag) audio_.clearTrackEnd(); break;
-        case Cmd::CdQuietReader: audio_.cdSource().stopReader(); break;
+        case Cmd::CdQuietReader: audio_.cdSource().stopReader(); rip_active_ = true; break;
+        case Cmd::CdRipEnds:     rip_active_ = false; break;
+        case Cmd::EpisodeArt:    services_.setEpisodeArt(c.text, c.text2, c.flag); break;
+        case Cmd::EpisodeChapters: services_.setEpisodeChapters(c.text); break;
         case Cmd::EpisodeMark:   services_.markEpisode(c.text, c.text2); break;
         case Cmd::EpisodeChosen: services_.episodeChosen(); break;
         case Cmd::BookChosen:    services_.bookChosen(c.text); break;

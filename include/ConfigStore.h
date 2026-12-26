@@ -17,6 +17,8 @@ public:
     services::Accounts accounts() const override {
         return { c_.lastfm_key, c_.lastfm_secret, c_.lastfm_session, c_.listenbrainz_token };
     }
+    bool mediaCardOn() const override { return c_.os_media_control; }
+    bool discordOn() const override   { return c_.discord_presence; }
     void   recordPlay(const std::string& path) override { c_.recordPlay(path); }
     double bookPosition(const std::string& path) const override { return c_.bookPos(path); }
     void   setBookPosition(const std::string& path, double seconds) override { c_.setBookPos(path, seconds); }

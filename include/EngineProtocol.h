@@ -76,6 +76,9 @@ enum class Cmd : int {
     EpisodeChosen, // a place in the episode was chosen by hand: no jump to a remembered one
     BookChosen,    // text: the book. The same for an audiobook
     RowMoved,      // the current row's number changed and nothing was started. index: the row (-1: where it is now)
+    CdRipEnds,     // the rip that CdQuietReader announced is over
+    EpisodeArt,    // text: the address of the episode's picture. text2: where the show's own is kept. flag: it is the show's own
+    EpisodeChapters, // text: the address of the episode's chapters
 };
 
 struct Command {
@@ -85,7 +88,7 @@ struct Command {
     int           index  = -1;
     bool          flag   = false;
     std::uint64_t id     = 0;        // chosen by the sender, returned in the reply
-    std::string   text2;             // only where the command says so (last, so that the short forms stay as they are)
+    std::string   text2 {};          // only where the command says so (last, so that the short forms stay as they are)
 };
 
 enum class Result : int {
@@ -234,11 +237,14 @@ inline bool validate(const Command& c, std::string& why) {
             if (c.text.empty()) { why = "no file was named"; return false; }
             if (c.text.size() > kMaxTextBytes || c.text2.size() > kMaxTextBytes) { why = "the name is too long"; return false; }
             return true;
+        case Cmd::EpisodeArt: case Cmd::EpisodeChapters:                  // both may be empty: there is none
+            if (c.text.size() > kMaxTextBytes || c.text2.size() > kMaxTextBytes) { why = "the name is too long"; return false; }
+            return true;
         case Cmd::RowMoved:
             if (c.index < -1 || c.index > 1000000) { why = "no such row"; return false; }
             return true;
         case Cmd::SetReplayGain: case Cmd::EqEnable: case Cmd::EqReset: case Cmd::PreferDigital: case Cmd::ProbeMinted:
-        case Cmd::DeepLog: case Cmd::RecordStop: case Cmd::CdClose: case Cmd::CdQuietReader: case Cmd::EpisodeChosen:
+        case Cmd::DeepLog: case Cmd::RecordStop: case Cmd::CdClose: case Cmd::CdQuietReader: case Cmd::EpisodeChosen: case Cmd::CdRipEnds:
         case Cmd::Pause: case Cmd::Resume: case Cmd::Toggle: case Cmd::Stop:
         case Cmd::Next: case Cmd::Previous: case Cmd::SetShuffle: case Cmd::ToggleMute: case Cmd::PlaylistClear:
         case Cmd::QueueClear: case Cmd::GetStatus:

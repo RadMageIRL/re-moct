@@ -39,6 +39,9 @@ std::optional<std::string> backendDecode(const std::string& tag,
                                          const std::string& raw);
 } // namespace detail
 
+// Is this stored value one that protect() made (and not plain text of an old file)?
+inline bool isProtected(const std::string& stored) { return stored.rfind("enc:", 0) == 0; }
+
 // Dispatch contract (platform-agnostic, hence shared here):
 //   1. No recognized "enc:" prefix, any value -> LEGACY plaintext, returned as-is
 //      (includes the empty string).

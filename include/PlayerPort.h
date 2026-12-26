@@ -26,6 +26,7 @@
 
 #include "CDSource.h"              // CDTrack, and OpenFail
 #include "EngineProtocol.h"
+#include "Integrations.h"          // StationCover
 #include "PlaybackServices.h"      // services::Notice, nowplaying::Record
 #include "PlaybackState.h"
 #include "PlaylistGate.h"
@@ -134,14 +135,13 @@ public:
     }
     // Those that carry more. Recording: the options' `pull` is not looked at.
     virtual engineproto::Reply beginRecording(const RecOptions& opt, const std::string& station, const std::string& out_dir) = 0;
-    virtual void recorderArt(const std::string& raw_now_playing, const std::vector<std::uint8_t>& bytes) = 0;
     virtual void setDiscTitles(std::map<int, nowplaying::DiscTrack> titles, bool assumed) = 0;
     virtual void clearDiscTitles() = 0;
     // Where the book or episode that plays is, written now: this interface ends
     // and the player with it. Remote: nothing, the player goes on.
     virtual void endOfPlayer() = 0;
     // What the engine asks an interface in its own process. Remote: ignored.
-    virtual void setHooks(std::function<void()> track_replayed, std::function<bool(const std::string&)> cd_reopen) = 0;
+    virtual void setHooks(std::function<bool(const std::string& drive)> cd_reopen) = 0;
     virtual void clearHooks() = 0;
 
     // The old setters, said as commands. One line each, so that the interface's
@@ -166,7 +166,11 @@ public:
         return execute(k).result == engineproto::Result::Ok;
     }
     void closeCD(bool forget_track_end = false) { command(engineproto::Cmd::CdClose, 0.0, -1, forget_track_end); }
+    void quietReader()                { command(engineproto::Cmd::CdQuietReader); }      // a rip begins
+    void ripEnds()                    { command(engineproto::Cmd::CdRipEnds); }
     void markEpisode(const std::string& path, const std::string& id) { command(engineproto::Cmd::EpisodeMark, 0.0, -1, false, path, id); }
+    void episodeArt(const std::string& url, const std::string& disk, bool is_feed) { command(engineproto::Cmd::EpisodeArt, 0.0, -1, is_feed, url, disk); }
+    void episodeChapters(const std::string& url) { command(engineproto::Cmd::EpisodeChapters, 0.0, -1, false, url); }
     void episodeChosen()              { command(engineproto::Cmd::EpisodeChosen); }
     void bookChosen(const std::string& path) { command(engineproto::Cmd::BookChosen, 0.0, -1, false, path); }
     void rowMoved(int row = -1)       { command(engineproto::Cmd::RowMoved, 0.0, row); }   // -1: where it is now
@@ -226,10 +230,13 @@ public:
     virtual CdInfo cdSource() const = 0;
     std::vector<CDTrack> cdTracks() const { return cdSource().track_list; }
 
-    virtual nowplaying::Record nowPlaying() const = 0;
+    // The cover of the song a station plays, found by the engine. Asking says that
+    // somebody shows it, so it is looked for from then on.
+    virtual StationCover stationCover() = 0;
     virtual int  sleepMinutes() const = 0;
     virtual int  sleepRemaining() const = 0;
     virtual bool playingEpisode() const = 0;
     virtual std::string episodeId() const = 0;
     virtual std::string episodePath() const = 0;
+    virtual PlaybackServices::EpisodeExtras episodeExtras() const = 0;
 };

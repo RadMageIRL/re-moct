@@ -9,6 +9,7 @@
 #include "CursesSeam.h"
 
 #include "UIManager.h"
+#include "ArtFetch.h"
 #include "CoverArt.h"
 #include "PortUtil.h"   // port::exeDir - locate a bundled wingui font beside the exe
 #include "BrowserPins.h" // the one pinned-row order, shared by refreshDir and the sort
@@ -293,9 +294,8 @@ static int parseMp3VbrQ(const std::string& s) {
 
 UIManager::UIManager(PlayerPort& player, DigiConfig& config,
                      const std::string& initial_dir,
-                     core::INotify* notify, core::IMediaControl* media)
+                     core::INotify* notify)
     : notify_(notify ? notify : &core::notifier()),
-      media_(media),   // default resolved AFTER initscr (SMTC needs a live HWND)
       playlist_(player.playlist()), audio_(player), config_(config)
 {
     // ── THE ONE ENUMERATION of the virtual-section flags (slice 17) ─────────
@@ -421,21 +421,10 @@ UIManager::UIManager(PlayerPort& player, DigiConfig& config,
     // (The three saved station settings are given to the player by the program,
     // with the volume and the equaliser: an engine with no interface needs them too.)
 
-    // OS media control (osmedia-seam): resolve the production default HERE, at the
-    // END of the ctor - after initscr() so the SMTC impl has the live wingui HWND
-    // (PDC_hWnd), which does not exist until the screen is open. Tests inject a
-    // fake, so mediaControl() (SMTC/MPRIS) is never constructed under test. Then
-    // register the inbound sinks + handler; outbound publish rides updateScrobbler
-    // and the loop pumps+drains.
-    if (!media_) media_ = &core::mediaControl();
-    wireMediaControl();
-
-    // What an engine in this process asks its interface: that a track is about
-    // to be replayed (Discord's clock), and whether the disc in a drive is there.
-    // Called under the engine's lock, on whichever thread ticks; neither draws.
-    // The program clears them before this interface goes (main.cpp).
-    audio_.setHooks([this]() { onTrackReplayed(); },
-                    [this](const std::string& drive) { return reopenCDForAction(drive); });
+    // What an engine in this process asks its interface: whether the disc in a
+    // drive is there. Called under the engine's lock, on whichever thread ticks;
+    // it does not draw. The program clears it before this interface goes.
+    audio_.setHooks([this](const std::string& drive) { return reopenCDForAction(drive); });
 
     // Slice 13: say ONCE that play counts were merged, and where the backup is.
     // A migration the user did not ask for should say so and get out of the way -
@@ -472,15 +461,12 @@ void UIManager::showTrackToast(const std::string& title, const std::string& arti
 }
 
 UIManager::~UIManager() {
-    if (media_) media_->clear();   // drop the OS now-playing surface on exit
     audio_.endOfPlayer();   // persist resume position if quitting mid-book
     running_ = false;
     lf_poll_active_.store(false);
     if (lf_poll_thread_.joinable()) lf_poll_thread_.join();
     lb_validate_active_.store(false);
     if (lb_validate_thread_.joinable()) lb_validate_thread_.join();
-    if (discord_art_thread_.joinable()) discord_art_thread_.join();
-    if (radio_art_thread_.joinable())   radio_art_thread_.join();
     if (info_art_thread_.joinable())    info_art_thread_.join();
     if (podcast_fetch_thread_.joinable()) podcast_fetch_thread_.join();  // podcasts: never terminate on a joinable thread
     library_scanner_.cancel();   // library: a 15.8 s scan must not hold up a quit
@@ -1156,73 +1142,9 @@ void UIManager::requestSeek(double delta) {
         flushPendingSeek();
 }
 
-void UIManager::requestSeekAbs(double target) {
-    // OS scrubber SetPosition. Last-write-wins absolute lane; NOT folded to a
-    // delta now (a drag emits many SetPositions in one window). Same immediate/
-    // coalesce timing as the relative path.
-    seek_.setAbsolute(target, (int)playlist_.current());
-    using namespace std::chrono;
-    if (steady_clock::now() - last_seek_apply_ >= milliseconds(100))
-        flushPendingSeek();
-}
 
-// ─── OS media control (osmedia-seam) ──────────────────────────────────────────
-core::MediaStatus UIManager::mediaStatus() const {
-    switch (audio_.state()) {
-        case PlaybackState::Playing: return core::MediaStatus::Playing;
-        case PlaybackState::Paused:  return core::MediaStatus::Paused;
-        default:                     return core::MediaStatus::Stopped;
-    }
-}
 
-// Register the inbound split sink + the command handler. Each sink routes to the
-// EXACT function the keyboard uses (no parallel transport); seek goes through the
-// coalescer, never a raw seekTo. The handler only enqueues (the marshal).
-void UIManager::wireMediaControl() {
-    MediaRouter::Sinks s;
-    // Through the engine's commands (step B2c). The conditions these four had
-    // are the commands' own (Engine::execute).
-    auto cmd = [this](engineproto::Cmd c) { audio_.command(c); };
-    s.play        = [cmd]{ cmd(engineproto::Cmd::Resume); };
-    s.pause       = [cmd]{ cmd(engineproto::Cmd::Pause); };
-    s.togglePause = [cmd]{ cmd(engineproto::Cmd::Toggle); };
-    s.stop        = [cmd]{ cmd(engineproto::Cmd::Stop); };
-    s.next        = [this]{ manualNext(); };
-    s.prev        = [this]{ manualPrevious(); };
-    s.seekAbs     = [this](double t){ requestSeekAbs(t); };
-    s.seekRel     = [this](double d){ requestSeek(d); };
-    media_router_.setSinks(std::move(s));
-    media_->setCommandHandler([this](core::MediaEvent e){ media_router_.post(e); });
-    // Hand the impl the bundled logo bytes ONCE for the empty-art floor
-    // (osmedia-art-floor). logoBytes() lazy-loads remoct_logo.jpg here.
-    media_->setDefaultArt(logoBytes());
-}
 
-// Publish now-playing to the OS on a real change. Called from updateScrobbler's
-// tail with the SAME resolved values Discord uses (no second assembler). The
-// change-trigger is independent of the Discord toggle.
-void UIManager::publishMedia(const std::string& artist, const std::string& track,
-                             const std::string& album, const std::string& art_url,
-                             const std::vector<uint8_t>& art_bytes, int pos, int dur) {
-    if (!config_.os_media_control) return;
-    // Art precedence (osmedia-art-floor): resolved cover BYTES first (a local
-    // file's embedded picture, or radio's resolved cover from the shared
-    // radio-art machinery), then a URL, then the RE-MOCT logo floor. The
-    // DECISION lives once, consumer-side.
-    std::string art_eff = art_bytes.empty() ? core::floorArt(art_url) : std::string();
-    // The art size joins the change trigger so a cover that RESOLVES a tick after
-    // the title (the radio song-entity lookup) re-publishes on the still-current
-    // song - the Discord path's deferred-art-commit, expressed via the trigger.
-    std::string art_id = std::to_string(art_bytes.size()) + "|" + art_eff;
-    if (artist != media_last_artist_ || track != media_last_track_ || art_id != media_last_art_) {
-        media_last_artist_ = artist; media_last_track_ = track; media_last_art_ = art_id;
-        media_last_valid_  = true;
-        core::MediaMeta m;
-        m.artist = artist; m.title = track; m.album = album;
-        m.art = art_eff; m.art_bytes = art_bytes;
-        media_->updateNowPlaying(m, mediaStatus(), (double)pos, (double)dur);
-    }
-}
 
 // Manual next/previous, extracted VERBATIM from the case 'n'/'p' bodies so the
 // keyboard AND an OS Next/Previous command route through the IDENTICAL logic
@@ -1483,21 +1405,9 @@ void UIManager::run() {
         // calls stood, so a frame sees the same state as before; the engine's own
         // clock calls it too, in between, while this loop waits for a key.
         audio_.pump();
-        // OS media control (osmedia-seam): service the transport (Linux MPRIS bus;
-        // Windows no-op) then drain queued transport commands on THIS (UI) thread,
-        // beside the seek flush. Commands from an OS callback are applied here, not
-        // inline in the callback - the marshal. pump()/drain() are cheap no-ops when
-        // media is disabled or idle.
-        if (config_.os_media_control) {
-            media_->pump();
-            // Transport applies regardless of any open modal - a media key should
-            // work whatever the TUI is showing - EXCEPT during an active CD rip,
-            // where the ripper owns the drive and a background track-switch
-            // (manualNext -> closeCD/playCDTrack) would corrupt it. Drop queued
-            // commands for that window only (osmedia-seam, the modal confirm).
-            if (cd_ripper_.isActive()) media_router_.clear();
-            else                       media_router_.drain();
-        }
+        // (The media card, its keys and Discord are the engine's: Integrations.h.)
+        // A rip that was announced to the engine is over: the drive is free again.
+        if (rip_told_ && !cd_ripper_.isActive()) { rip_told_ = false; audio_.ripEnds(); }
         // Flush a coalesced seek once the user stops hammering [/] (the cooldown
         // makes single taps instant and turns held repeats into a few seeks, not many).
         if (seek_.pending() &&
@@ -1509,67 +1419,10 @@ void UIManager::run() {
         pollPodcastIndexSearch(); // podcasts slice 6: install finished byterm search results
         pollPodcastDownload(); // podcasts: refresh download %, play the episode when it lands
         pollPodcastChapters(); // podcasts: open the chapter pane when a fetched document lands
-        // OS media control: per-tick position refresh (cheap; the impl throttles
-        // its own signal emission) + clear on the transition to stopped so the OS
-        // surface does not keep a dead track. Metadata itself is pushed on change
-        // by publishMedia from updateScrobbler.
-        if (config_.os_media_control) {
-            core::MediaStatus st = mediaStatus();
-            if (st == core::MediaStatus::Stopped) {
-                if (media_last_valid_) {
-                    media_->clear();
-                    media_last_valid_ = false;
-                    media_last_artist_.clear(); media_last_track_.clear(); media_last_art_.clear();
-                }
-            } else {
-                double pos = audio_.streamMode() ? (double)audio_.streamPositionSec()
-                                                 : audio_.positionSec();
-                double dur = audio_.streamMode() ? 0.0 : audio_.durationSec();
-                // CD override, mirroring drawProgress: durationSec() reads the
-                // file-decoder duration, which is 0 in CD mode - without this
-                // the OS card showed duration 0 for a playing CD. (Streams
-                // stay 0 above: live, no meaningful duration.)
-                if (audio_.cdMode()) {
-                    pos = (double)audio_.cdPositionSec();
-                    dur = (double)audio_.cdDurationSec();
-                }
-                media_->updatePosition(pos, dur, st);
-            }
-        }
-        // Stream-record R2: hand the polled now-playing to the recorder -
-        // onTitle dedups internally (a repeat can never cut twice) and
-        // no-ops when idle/split-off, so the unconditional per-tick call is
-        // safe; the fetch is one the scrobbler/art paths already make. The
-        // panel refreshes its live state at ~2 Hz (80 ms ticks x 6).
+        // The recorder's titles and covers are told to it by the engine. The panel
+        // refreshes its live state at ~2 Hz (80 ms ticks x 6).
         if (audio_.streamMode()) {
             const bool recording = audio_.recorder().recording();
-            // Drive the SAME radio-art machinery the Info pane uses (single-
-            // in-flight guard, negative cache, provider order: station cover
-            // then an iTunes/Deezer song-entity lookup) whenever radio art is
-            // WANTED - for the recorder OR the OS media card - so radio_bytes_
-            // resolves even with the pane closed and nothing recording. This is
-            // the same resolution the Discord path does; radio_bytes_ is the one
-            // home, reused here instead of a second lookup.
-            if (recording || config_.os_media_control) {
-                std::string np = audio_.streamNowPlaying();
-                std::string artist, title;
-                std::string key = radioSongIdentity(np, artist, title);
-                radioArtPickup(key);
-                if (!key.empty()) radioArtKick(artist, title, key);
-                else radioArtFloor(key);   // metadata dip: reset so the song's
-                                           // return re-kicks (radio-art-refresh-fix)
-                if (recording) {
-                    // (The title itself is told to the recorder by the engine:
-                    // PlaybackServices::watchStation. The cover is this side's.)
-                    // Hand the resolved image to the recorder keyed by the RAW
-                    // now-playing (matches cut_raw_ at tag time). Once per title.
-                    if (!key.empty() && radio_bytes_key_ == key && radio_bytes_resolved_ &&
-                        !radio_bytes_.empty() && np != rec_art_pushed_key_) {
-                        rec_art_pushed_key_ = np;
-                        audio_.recorderArt(np, radio_bytes_);
-                    }
-                }
-            }
             if (recording && ui_overlay_ == UIOverlay::RecPanel && (++rec_panel_tick_ % 6) == 0)
                 redraw_needed_.store(true);
         }
@@ -5190,41 +5043,7 @@ void UIManager::drawDevices() {
     }
 }
 
-// Pull the embedded front-cover (or first picture) bytes from a file's tags via
-// TagLib's generic complexProperties("PICTURE"). Empty vector = no art / any
-// failure. Local + synchronous (fast); no network. (Radio/streams have no file -
-// they degrade to metadata-only, matching the isCDTrackPath skip.)
-static std::vector<uint8_t> extractEmbeddedArt(const std::string& path_in) {
-    // A cue track has the cover of the audio file it lies in.
-    const std::string path = cue::sourceOf(path_in);
-    if (path.empty()) return {};
-    try {
-#ifdef _WIN32
-        auto wp = utf8_to_wide(path);
-        TagLib::FileRef ref(wp.c_str(), false);
-#else
-        TagLib::FileRef ref(path.c_str(), false);
-#endif
-        if (ref.isNull()) return {};
-        const auto pics = ref.complexProperties("PICTURE");
-        TagLib::ByteVector first, front;
-        for (const auto& pic : pics) {
-            auto d = pic.find("data");
-            if (d == pic.end()) continue;
-            TagLib::ByteVector bv = d->second.value<TagLib::ByteVector>();
-            if (bv.isEmpty()) continue;
-            if (first.isEmpty()) first = bv;
-            auto t = pic.find("pictureType");
-            if (t != pic.end() && t->second.value<TagLib::String>() == "Front Cover") {
-                front = bv; break;
-            }
-        }
-        const TagLib::ByteVector& use = front.isEmpty() ? first : front;
-        if (!use.isEmpty())
-            return std::vector<uint8_t>(use.data(), use.data() + use.size());
-    } catch (...) {}
-    return {};
-}
+// (A file's own picture: ArtFetch.h.)
 
 // Allocate curses colours + pairs for a rendered cover, filling out_pairs (one
 // pair index per cell). Uses a DEDICATED slot/pair range so it never disturbs the
@@ -5374,7 +5193,7 @@ void UIManager::startInfoArtDecode(const std::string& path, const std::string& k
     if (info_art_thread_.joinable()) info_art_thread_.join();   // prior worker already done
     std::string p = path; int bc = box_cols, br = box_rows;
     info_art_thread_ = std::thread([this, p, bc, br]() {
-        std::vector<uint8_t> bytes = extractEmbeddedArt(p);
+        std::vector<uint8_t> bytes = artfetch::embeddedCover(p);
         cover::Rendered r;
         if (!bytes.empty()) r = cover::render(bytes, bc, br);   // r.ok stays false if no art
         { std::lock_guard<std::mutex> lk(info_art_mtx_); info_art_result_ = std::move(r); }
@@ -5418,52 +5237,14 @@ void UIManager::refreshInfoArt(const std::string& path, int box_cols, int box_ro
     startInfoArtDecode(path, key, box_cols, box_rows);
 }
 
-// Lazy-load the bundled RE-MOCT logo (the radio-art floor). Tried once; if the
-// asset isn't found the floor is simply blank (metadata reflows full width, same
-// as a local file with no embedded cover). Copied beside the exe at build time
-// (remoct_logo.jpg); a couple of source-tree relatives cover in-place dev runs.
+// The bundled RE-MOCT logo (the radio-art floor), read once. If the asset isn't
+// found the floor is simply blank (metadata reflows full width, same as a local
+// file with no embedded cover).
 const std::vector<uint8_t>& UIManager::logoBytes() {
-    if (logo_load_tried_) return logo_bytes_;
-    logo_load_tried_ = true;
-    const fs::path exe = fs::path(port::exeDir());
-    for (const fs::path& p : { exe / "remoct_logo.jpg",
-                               exe / "icon" / "remoct_logo.jpg",
-                               exe / ".." / "icon" / "remoct_logo.jpg",
-                               exe / ".." / ".." / "icon" / "remoct_logo.jpg" }) {
-        std::error_code ec;
-        if (!fs::exists(p, ec)) continue;
-        std::ifstream f(p, std::ios::binary | std::ios::ate);
-        if (!f) continue;
-        std::streamoff n = f.tellg();
-        if (n <= 0) continue;
-        logo_bytes_.resize((size_t)n);
-        f.seekg(0);
-        if (f.read((char*)logo_bytes_.data(), n)) break;
-        logo_bytes_.clear();   // short read -> treat as absent
-    }
+    if (!logo_load_tried_) { logo_load_tried_ = true; logo_bytes_ = artfetch::logo(); }
     return logo_bytes_;
 }
 
-// Spawn the one-shot radio-art fetch worker: resolve the cover URL (station-
-// supplied iHeart cover if given, else a song-entity urlBySong lookup) and GET
-// the bytes, all off the UI thread. Single in-flight (guarded by radio_art_active_).
-void UIManager::startRadioArtFetch(const std::string& artist, const std::string& title,
-                                   const std::string& station_art) {
-    if (radio_art_active_.load()) return;
-    radio_art_active_.store(true);
-    radio_art_done_.store(false);
-    radio_fetch_station_ = !station_art.empty();
-    { std::lock_guard<std::mutex> lk(radio_art_mtx_);
-      radio_art_want_key_ = artist + "\t" + title; radio_art_result_.clear(); }
-    if (radio_art_thread_.joinable()) radio_art_thread_.join();   // prior worker already done
-    std::string a = artist, t = title, sa = station_art;
-    radio_art_thread_ = std::thread([this, a, t, sa]() {
-        std::string url = sa.empty() ? CoverArt::urlBySong(a, t) : sa;
-        std::vector<uint8_t> bytes = CoverArt::bytesByUrl(url);   // {} when url empty or not an image
-        { std::lock_guard<std::mutex> lk(radio_art_mtx_); radio_art_result_ = std::move(bytes); }
-        radio_art_done_.store(true);
-    });
-}
 
 // Resolve + decode the cover for the currently-committed radio song into the
 // Info-pane art box. Mirrors the Discord committed-song decision but runs
@@ -5488,93 +5269,22 @@ std::string UIManager::radioSongIdentity(const std::string& np,
     return song_key;
 }
 
-// rec-cover-art: the pickup half of the radio-art machinery, extracted
-// VERBATIM from refreshRadioArt so the recording wiring can consume fetch
-// results with the Info pane closed. Pick up a finished fetch for the
-// still-current song. A confirmed miss on a urlBySong lookup is remembered in
-// the shared negative cache so the same song returning in rotation keeps the
-// logo without re-querying (station-art misses are NOT neg-cached: a
-// late-landing station cover should still get a chance).
-void UIManager::radioArtPickup(const std::string& song_key) {
-    if (radio_art_done_.exchange(false)) {
-        std::vector<uint8_t> bytes; std::string forkey; bool was_station = radio_fetch_station_;
-        { std::lock_guard<std::mutex> lk(radio_art_mtx_);
-          bytes = std::move(radio_art_result_); forkey = radio_art_want_key_; }
-        if (radio_art_thread_.joinable()) radio_art_thread_.join();
-        radio_art_active_.store(false);
-        if (forkey == song_key) {
-            radio_bytes_ = std::move(bytes);
-            radio_bytes_key_ = song_key;
-            radio_bytes_resolved_ = true;
-            radio_render_key_.clear();                       // force a re-decode
-            if (radio_bytes_.empty() && !was_station)
-                discord_art_neg_.add(song_key, port::tickMs());
-            requestRedraw();                                 // cover landed -> repaint
-        }
-        // else: the song moved on mid-fetch; the (re)trigger handles the new one.
-    }
-}
 
-// rec-cover-art: the trigger half, extracted VERBATIM from refreshRadioArt.
-// (Re)start resolution on a committed song-change, or when the station
-// supplies a new non-empty cover URL for the same song (iHeart digital art
-// can land a tick after the title commits). While a fetch is in flight we
-// hold off so the in-flight result isn't discarded; once it clears we
-// re-evaluate and catch up.
-void UIManager::radioArtKick(const std::string& artist, const std::string& title,
-                             const std::string& song_key) {
-    if (song_key.empty()) return;
-    const std::string station_art = audio_.streamArtUrl();
-    const bool song_changed    = (song_key != radio_bytes_key_);
-    const bool station_changed = (!station_art.empty() && station_art != radio_last_station_art_);
-    if ((song_changed || station_changed) && !radio_art_active_.load()) {
-        radio_last_station_art_ = station_art;
-        radio_bytes_key_        = song_key;
-        radio_bytes_resolved_   = false;                 // show the logo floor while we fetch
-        radio_render_key_.clear();
-        if (!station_art.empty())
-            startRadioArtFetch(artist, title, station_art);
-        else if (!discord_art_neg_.hit(song_key, port::tickMs()))
-            startRadioArtFetch(artist, title, "");       // song-entity lookup
-        else { radio_bytes_.clear(); radio_bytes_resolved_ = true; }   // fresh miss -> floor
-    }
-}
 
-// radio-art-refresh-fix: the empty-key floor reset, hoisted from
-// refreshRadioArt's inline else-branch so BOTH drivers (the pane and the
-// recording tick) share it. The confirmed stale-until-bounce bug existed
-// precisely because the tick driver was extracted with a SUBSET of the
-// original's branches: a fetch completing during a metadata dip was
-// discarded while radio_bytes_key_ still named the song, so the catch-up
-// re-kick (song_changed) never fired when the song returned. With all four
-// operations (identity/pickup/kick/floor) shared, the drivers cannot
-// diverge again.
-void UIManager::radioArtFloor(const std::string& song_key) {
-    if (song_key != radio_bytes_key_) {
-        // No parseable now-playing (ad break / LIVE / pre-title): float on the logo.
-        radio_bytes_key_ = song_key;   // ""
-        radio_bytes_.clear();
-        radio_bytes_resolved_ = true;
-        radio_render_key_.clear();
-    }
-}
 
 void UIManager::refreshRadioArt(int box_cols, int box_rows) {
-    // Committed-song identity - same parse as updateScrobbler's radio branch.
+    // The bytes are the engine's to find (Integrations.h): one search for the
+    // card, the recorder and this pane. Here they are only drawn.
     std::string artist, title;
-    std::string song_key = radioSongIdentity(audio_.streamNowPlaying(), artist, title);
-
-    radioArtPickup(song_key);
-    if (!song_key.empty())
-        radioArtKick(artist, title, song_key);
-    else
-        radioArtFloor(song_key);   // same code, new home - behavior identical
+    const std::string song_key = radioSongIdentity(audio_.streamNowPlaying(), artist, title);
+    const StationCover found = audio_.stationCover();
+    const bool mine = found.key == song_key && found.resolved && found.bytes;
 
     // Decode step: real cover if we have one, else the logo floor. Cached on
     // (source | box), so no per-frame re-decode and the logo doesn't thrash.
-    const bool use_logo = !(radio_bytes_resolved_ && !radio_bytes_.empty());
-    const std::vector<uint8_t>& src = use_logo ? logoBytes() : radio_bytes_;
-    std::string rkey = (use_logo ? std::string("\x01logo") : song_key)
+    const bool use_logo = !mine;
+    const std::vector<uint8_t>& src = use_logo ? logoBytes() : *found.bytes;
+    std::string rkey = (use_logo ? std::string("\x01logo") : song_key + "#" + std::to_string(found.version))
                      + "|" + std::to_string(box_cols) + "x" + std::to_string(box_rows);
     if (rkey == radio_render_key_) return;
     radio_render_key_ = rkey;
@@ -6435,28 +6145,6 @@ std::string UIManager::stationLabel(const std::string& url) const {
 // (normTrackId moved verbatim to StringUtils.h with the scrobble rule: the rule is the
 // engine's now, and the Discord gate below still shares its identity.)
 
-// Spawn a one-shot worker to resolve an album-cover URL (iTunes/Deezer) off the
-// UI thread. Single in-flight at a time; the result is picked up by the deferred
-// art-commit in updateScrobbler. No-op if a lookup is already running.
-// Portable since slice 4 (CoverArt has been WinINet-free since group (c)).
-void UIManager::startDiscordArtLookup(const std::string& artist,
-                                      const std::string& album,
-                                      const std::string& key,
-                                      bool song) {
-    if (discord_art_active_.load()) return;
-    discord_art_active_.store(true);
-    discord_art_done_.store(false);
-    { std::lock_guard<std::mutex> lk(discord_art_mtx_);
-      discord_art_key_ = key; discord_art_url_.clear(); }
-    if (discord_art_thread_.joinable()) discord_art_thread_.join();  // prior worker already done
-    std::string a = artist, al = album;
-    discord_art_thread_ = std::thread([this, a, al, song]() {
-        std::string u = song ? CoverArt::urlBySong(a, al)
-                             : CoverArt::urlByText(a, al);
-        { std::lock_guard<std::mutex> lk(discord_art_mtx_); discord_art_url_ = u; }
-        discord_art_done_.store(true);
-    });
-}
 
 // The repeat-one loop restarted the same track. A repeated play is a distinct
 // listen - the scrobble format is (track, start time), so consecutive identical
@@ -6538,23 +6226,6 @@ void UIManager::drainEngineNotices() {
     }
 }
 
-void UIManager::onTrackReplayed() {
-    // The scrobble rule's own reset for this is the engine's (the rule lives
-    // there: PlaybackServices::trackReplayed, and the play instance number in
-    // the record). What is left here is the presentation of the same event.
-    // Discord Rich Presence has the same blind spot, for the same reason: its
-    // change gate is keyed on artist and title, so a replay of the same track
-    // never opens it and discord_start_ is never re-based - Discord keeps counting
-    // up from the FIRST play and sails past the track's length.
-    //
-    // force_update rather than clearing discord_artist_/discord_track_: the
-    // deferred art commit builds its cache key from those two strings, so blanking
-    // them would leave an in-flight cover lookup with an empty key to match
-    // against. This flag is the mechanism already built for "push the current
-    // track on the next tick" (the Discord toggle uses it), and it opens the gate
-    // without lying about what was last sent.
-    discord_force_update_ = true;
-}
 
 void UIManager::updateScrobbler() {
     // Portable since slice 2 (the scrobble clients + MD5 signing run on both
@@ -6603,180 +6274,8 @@ void UIManager::updateScrobbler() {
         }
     }
 
-    if (config_.lastfm_session.empty() && config_.listenbrainz_token.empty()
-        && !config_.discord_presence
-        )
-        return;   // nothing to drive (no scrobbler, no Discord) -> no-op
-
-    // WHAT IS PLAYING is the engine's record now (NowPlaying.h): the engine
-    // makes it once and its scrobble rule reads the same one. What follows is
-    // the presentation of that record: the OS media card and Discord.
-    const nowplaying::Record rec = audio_.nowPlaying();
-    if (rec.kind == nowplaying::Kind::Nothing) {
-        // Stopped. (The scrobble identity is reset by the rule itself.)
-        if (discord_active_) { discord_.clearActivity(); discord_active_ = false; }
-        // discord_normid_ goes with them: it is what the gate now compares, so
-        // leaving it set would make playing the SAME song again after a stop look
-        // like the activity already on screen, and the elapsed bar would never
-        // re-anchor to the new play.
-        discord_artist_.clear(); discord_track_.clear(); discord_normid_.clear();
-        return;
-    }
-    // A new play instance? Then Discord's time bar belongs to the previous play,
-    // even when the track is byte-identical. (The rule does its own reset from
-    // the same number.)
-    if (rec.play != discord_play_gen_) {
-        discord_play_gen_ = rec.play;
-        onTrackReplayed();
-    }
-    const bool is_radio = rec.radio;
-    if (!rec.named) {
-        // No parseable title line of a station yet, or empty metadata (an ad break,
-        // an unresolved stream, a file with no title): nothing is shown.
-        static bool warned = false;
-        if (!warned && !(audio_.streamMode() && audio_.streamNowPlaying().find(" - ") == std::string::npos)) {
-            sclog("skip: empty artist/track (radio=%d) np=\"%s\"",
-                  (int)is_radio, audio_.streamMode() ? audio_.streamNowPlaying().c_str() : "(file)"); warned = true; }
-        return;
-    }
-    const std::string& artist = rec.artist;
-    const std::string& track  = rec.title;
-    const std::string& album  = rec.album;
-    const int pos = rec.position, dur = rec.duration;
-    // OS media control (osmedia-seam): publish to SMTC / MPRIS on a real change,
-    // reusing these resolved values (no second assembler) and independent of the
-    // Discord toggle. Radio art is the stream cover URL; local-file cover via the
-    // OS surface is a v1 follow-up (title/artist/status/scrubber are full).
-    // Resolve the OS-card cover BYTES, reusing existing machinery (no new lookup):
-    //  - radio: radio_bytes_ from the shared radio-art machinery (station cover or
-    //    the iTunes/Deezer song lookup - the same the pane/recorder/Discord use),
-    //    driven each tick above; resolved+non-empty means it belongs to this song.
-    //  - local file: the embedded picture, extracted ONCE per file (path-cached).
-    static const std::vector<uint8_t> kNoArt;
-    const std::vector<uint8_t>* art_bytes = &kNoArt;
-    std::string art_url;
-    if (isPlayingPodcast()) {
-        // Podcast episode (ruling A): the OS card shows the RSS art, not the file's
-        // embedded picture. Resolve the bytes here every tick - independent of the Info
-        // pane - so the card has art even with the pane closed (mirrors radio_bytes_);
-        // also hand the URL through for the MPRIS art-URL path.
-        resolvePodcastArtBytes(podcast_playing_art_url_, podcast_playing_art_is_feed_,
-                               podcast_playing_art_disk_);
-        art_url = podcast_playing_art_url_;
-        if (podcast_art_have_url_ == podcast_playing_art_url_ && !podcast_art_bytes_.empty())
-            art_bytes = &podcast_art_bytes_;
-    } else if (audio_.streamMode()) {
-        if (radio_bytes_resolved_ && !radio_bytes_.empty()) art_bytes = &radio_bytes_;
-    } else {
-        const std::string& p = audio_.currentTrack().path;
-        if (p != media_art_path_) {   // extract once per file, not per tick
-            media_art_path_  = p;
-            media_art_cache_ = p.empty() ? std::vector<uint8_t>{} : extractEmbeddedArt(p);
-        }
-        if (!media_art_cache_.empty()) art_bytes = &media_art_cache_;
-    }
-    publishMedia(artist, track, album, art_url, *art_bytes, pos, dur);
-    // Discord Rich Presence - same resolved metadata, independent of scrobbling.
-    // Portable since slice 4 (Unix-socket IIpc twin).
-    if (config_.discord_presence) {
-        // iHeart digital cover (empty in raw mode / on ad breaks -> logo). Tracked so a
-        // cover that lands a tick after the track commits still refreshes the presence.
-        std::string radio_art = audio_.streamMode() ? audio_.streamArtUrl() : std::string();
-        // Compare CANONICAL identity, not the raw strings: iHeart relabels the song
-        // it is already playing (the featured artist hops between fields, spacing
-        // shifts), and a raw comparison reads that as a different song. The
-        // scrobbler has always collapsed those with normTrackId; this gate did not,
-        // so a relabel re-fired the activity and reset the elapsed bar mid-song.
-        // The scrobbler's own call site is left alone - a second call here is cheap
-        // and keeps this fix out of its code.
-        const std::string dnorm = normTrackId(artist, track);
-        if (dnorm != discord_normid_ || discord_force_update_
-            || radio_art != discord_radio_art_) {
-            // Which of the three reasons opened the gate decides whether the bar is
-            // re-anchored. Captured BEFORE discord_normid_ is overwritten below.
-            const bool song_changed = (dnorm != discord_normid_);
-            discord_radio_art_ = radio_art;
-            discord_normid_ = dnorm;
-            discord_artist_ = artist; discord_track_ = track; discord_album_ = album;
-            long nowt = (long)std::time(nullptr);
-            // Anchor the elapsed bar only when the SONG changed, or a replay asked
-            // for it. Artwork arriving is a reason to push an updated activity, not
-            // to claim the song restarted - and on a stream the anchor would snap to
-            // zero, because a stream has no position to anchor to.
-            if (song_changed || discord_force_update_)
-                discord_start_ = (pos > 0) ? (nowt - pos) : nowt;
-            std::string det = track;
-            std::string sta = album.empty() ? artist : (artist + " - " + album);
-
-            // Cover image: file OR cd -> async iTunes/Deezer lookup by artist+album
-            // (the cd scrobble branch already set album = rel.title). The Cover Art
-            // Archive is unreliable here (often no front cover, esp. Discogs-sourced
-            // releases) -> a bad CAA URL shows Discord's broken-image dice, so we use
-            // the same proven lookup files use. radio / no album -> the logo.
-            std::string image = "remoct_logo";
-            const std::string key = artist + "\t" + track;
-            if (isPlayingPodcast()) {
-                // Episode (ruling B): the RSS art URL directly. Discord fetches URLs (like
-                // radio art), so no ID3-tag cover lookup (which finds the wrong album) and
-                // no CAA dice. Logo stays if the feed has no art.
-                if (!podcast_playing_art_url_.empty()) image = podcast_playing_art_url_;
-            } else if (!radio_art.empty()) {
-                image = radio_art;                            // iHeart digital cover for the live song
-            } else if (!audio_.streamMode() && !album.empty()) {
-                if (key == discord_art_cache_key_ && !discord_art_cache_url_.empty())
-                    image = discord_art_cache_url_;            // resolved earlier
-                else
-                    startDiscordArtLookup(artist, album, key); // logo now, cover when it lands
-            } else if (audio_.streamMode()) {
-                // Radio with no station-supplied cover (ICY always; iHeart raw mode;
-                // iHeart digital during ad/boundary skew). Fall back to a song-entity
-                // lookup keyed on artist+title. Logo stays until/unless one lands; a
-                // confirmed miss is remembered so rotation repeats don't re-query.
-                if (key == discord_art_cache_key_ && !discord_art_cache_url_.empty())
-                    image = discord_art_cache_url_;            // resolved earlier this session
-                else if (!discord_art_neg_.hit(key, port::tickMs()))
-                    startDiscordArtLookup(artist, track, key, /*song=*/true);
-            }
-
-            discord_.setActivity(det, sta, discord_start_, image, "RE-MOCT");
-            discord_active_       = true;
-            discord_force_update_ = false;
-        }
-
-        // Deferred art commit: when an async file lookup finishes, swap the logo
-        // for the real cover on the still-current track.
-        if (discord_art_done_.exchange(false)) {
-            std::string url, forkey;
-            { std::lock_guard<std::mutex> lk(discord_art_mtx_);
-              url = discord_art_url_; forkey = discord_art_key_; }
-            if (discord_art_thread_.joinable()) discord_art_thread_.join();
-            discord_art_active_.store(false);
-            const std::string curkey = discord_artist_ + "\t" + discord_track_;
-            if (forkey == curkey) {
-                if (!url.empty()) {
-                    discord_art_cache_key_ = forkey;
-                    discord_art_cache_url_ = url;
-                    std::string sta = discord_album_.empty() ? discord_artist_
-                                    : (discord_artist_ + " - " + discord_album_);
-                    discord_.setActivity(discord_track_, sta, discord_start_, url, "RE-MOCT");
-                } else if (audio_.streamMode()) {
-                    // Radio lookup came back empty for the still-current track: remember
-                    // the miss (time-bounded - a transient failure self-heals after the
-                    // TTL) so the same song returning soon keeps the logo without
-                    // re-hitting iTunes/Deezer. Logo is already on screen.
-                    discord_art_neg_.add(forkey, port::tickMs());
-                }
-            } else if (!audio_.streamMode() && !discord_album_.empty() && !isPlayingPodcast()) {
-                // The finished lookup was for a since-skipped track - retry for the
-                // one we actually landed on (unless already cached). Covers file+cd.
-                // Skipped for an episode: its art is the RSS URL, never a tag lookup, so
-                // a stale music lookup landing mid-episode must not start a new one.
-                if (!(curkey == discord_art_cache_key_ && !discord_art_cache_url_.empty()))
-                    startDiscordArtLookup(discord_artist_, discord_album_, curkey);
-            }
-        }
-    }
-
+    // WHAT IS PLAYING, the scrobble rule, the media card and Discord are the
+    // engine's (NowPlaying.h, ScrobbleRule.h, Integrations.h).
     // Whether this is scrobbled, and when, is the engine's (ScrobbleRule.h): a
     // podcast never, an unmatched CD track never, an assumed disc never. What the
     // engine has to say about it arrives as a notice (drainEngineNotices).
@@ -7336,7 +6835,7 @@ void UIManager::handleInput(int ch) {
         // worker embeds and writes THESE bytes instead of re-fetching a front
         // cover and quietly overriding the choice. Empty = it fetches as before.
         cd_ripper_.setArtOverride(rip_art_bytes_);
-        if (!cd_ripper_.isActive()) transport(engineproto::Cmd::CdQuietReader);   // the ripper reads the drive now
+        if (!cd_ripper_.isActive()) { audio_.quietReader(); rip_told_ = true; }   // the ripper reads the drive now
         cd_ripper_.start(audio_.cdSource(), tracks, out_dir, rel, chosen, std::move(opt),
             [this](const RipProgress& p) {
                 rip_status_ = p.status_msg;
@@ -8301,15 +7800,7 @@ void UIManager::handleInput(int ch) {
         case 4:  // Ctrl+D - toggle Discord Rich Presence
             config_.discord_presence = !config_.discord_presence;
             config_.save();
-            if (config_.discord_presence) {
-                discord_force_update_ = true;   // push the current track on the next tick
-                showTrackToast("Discord presence: ON", "", "");
-            } else {
-                discord_.clearActivity();
-                discord_active_ = false;
-                discord_artist_.clear(); discord_track_.clear(); discord_normid_.clear();
-                showTrackToast("Discord presence: OFF", "", "");
-            }
+            showTrackToast(config_.discord_presence ? "Discord presence: ON" : "Discord presence: OFF", "", "");
             break;
         case 2:  // Ctrl+B - ListenBrainz login (paste user token; no browser/handshake)
             if (config_.listenbrainz_token.empty())
@@ -12309,22 +11800,7 @@ void UIManager::startPodcastArtFetch(const std::string& url, bool is_feed, const
     if (podcast_art_thread_.joinable()) podcast_art_thread_.join();
     std::string u = url, d = disk; bool feed = is_feed;
     podcast_art_thread_ = std::thread([this, u, d, feed]() {
-        std::vector<std::uint8_t> bytes;
-        if (feed && !d.empty()) {                       // offline path: disk cache first
-            std::error_code ec;
-            if (fs::exists(d, ec)) {
-                std::ifstream f(d, std::ios::binary);
-                bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-            }
-        }
-        if (bytes.empty()) {
-            bytes = CoverArt::bytesByUrl(u);            // {} if empty / not a real image
-            if (feed && !bytes.empty() && !d.empty()) { // cache the show art for offline reuse
-                std::error_code ec; fs::create_directories(fs::path(d).parent_path(), ec);
-                std::ofstream of(d, std::ios::binary);
-                of.write((const char*)bytes.data(), (std::streamsize)bytes.size());
-            }
-        }
+        std::vector<std::uint8_t> bytes = artfetch::episodeCover(u, feed, d);
         { std::lock_guard<std::mutex> lk(podcast_art_mtx_); podcast_art_result_ = std::move(bytes); }
         podcast_art_done_.store(true);
     });
@@ -12398,6 +11874,8 @@ void UIManager::playEpisodeFile(const std::string& local_path, const std::string
     // What an episode is (it does not scrobble, nothing is armed behind it, it
     // stops at its end, its place is remembered) is the engine's from here.
     audio_.markEpisode(local_path, id);
+    audio_.episodeArt(art_url, art_disk, art_is_feed);
+    audio_.episodeChapters(chapters_url);
     // slice 5: the art shown in the Info pane while this episode plays.
     podcast_playing_art_url_     = art_url;
     podcast_playing_art_is_feed_ = art_is_feed;

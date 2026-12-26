@@ -517,7 +517,6 @@ int main() {
                     Engine::Guard g(engine);                         // attach: everything a client sets
                     engine.on_status         = [](const engineproto::Status&) {};
                     engine.on_reply          = [](const engineproto::Reply&) {};
-                    engine.on_track_replayed = [] {};
                     engine.cd_reopen         = [](const std::string&) { return false; };
                     (void)engine.status();                           // and everything it reads
                     (void)engine.services().nowPlaying();
@@ -526,7 +525,6 @@ int main() {
                 Sleep(3);
                 {
                     Engine::Guard g(engine);                         // detach: all of it taken away again
-                    engine.on_status = nullptr; engine.on_reply = nullptr; engine.on_track_replayed = nullptr;
                     engine.cd_reopen = nullptr;
                 }
                 Sleep(2);

@@ -79,6 +79,8 @@ set(REMOCT_SOURCES
     src/MBLookup.cpp
     src/CDRipper.cpp
     src/CoverArt.cpp
+    src/ArtFetch.cpp              # experimental-detachengine: where a cover comes from (engine and interface)
+    src/Integrations.cpp          # experimental-detachengine: the media card and Discord, the engine's
     src/CoverArtRender.cpp        # decode + half-block render of cover art (Info pane)
     # Phase 4: the streaming source is driven through the plugin C ABI. Slice (c)
     # moved StreamSource + IHeartRadio + IHeartNowPlayingSM + IHeartDeepLog + the

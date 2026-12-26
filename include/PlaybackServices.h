@@ -60,6 +60,9 @@ public:
     // With neither it did nothing at all, and the log said nothing.
     virtual bool     servicesWanted() const = 0;
     virtual Accounts accounts() const = 0;
+    // Whether the media card and Discord are switched on (Integrations.h).
+    virtual bool     mediaCardOn() const { return false; }
+    virtual bool     discordOn() const   { return false; }
     // Accounting. One play of a file; where an audiobook was left (seconds, 0:
     // nowhere); and "write the settings now".
     virtual void   recordPlay(const std::string& path) = 0;
@@ -114,6 +117,12 @@ public:
     bool playingEpisode() const;
     const std::string& episodeId() const   { return episode_id_; }
     const std::string& episodePath() const { return episode_path_; }
+    // What belongs to the episode and a client that comes later wants too: its
+    // picture (and where the show's own is kept), its chapters. Forgotten with it.
+    struct EpisodeExtras { std::string art, art_disk, chapters; bool art_is_feed = false; };
+    void setEpisodeArt(const std::string& url, const std::string& disk, bool is_feed) { extras_.art = url; extras_.art_disk = disk; extras_.art_is_feed = is_feed; }
+    void setEpisodeChapters(const std::string& url) { extras_.chapters = url; }
+    const EpisodeExtras& episodeExtras() const { return extras_; }
     // A place in the episode was chosen by hand: no seek to a remembered one.
     void episodeChosen() { episode_resume_pending_ = false; }
     void flushEpisode();                // write where it is now (at exit)
@@ -130,7 +139,10 @@ public:
     void tick(long now);
 
     // Repeat-one is about to play the same track again: a new listen.
-    void trackReplayed() { rule_.replayed(); }
+    void trackReplayed() { rule_.replayed(); ++replays_; }
+    std::uint64_t replays() const { return replays_; }
+    bool mediaCardOn() const { return store_ && store_->mediaCardOn(); }
+    bool discordOn() const   { return store_ && store_->discordOn(); }
 
     // ── The sleep timer ─────────────────────────────────────────────────────
     // Stop playback after `minutes`, counted from now. 0 switches it off.
@@ -182,6 +194,8 @@ private:
     std::string                          episode_path_, episode_id_;
     double                               episode_pos_ = 0.0, episode_dur_ = 0.0;
     bool                                 episode_resume_pending_ = false;
+    EpisodeExtras                        extras_;
+    std::uint64_t                        replays_ = 0;
 
     void watchStation();
     void countRow();

@@ -2,6 +2,7 @@
 #include "Config.h"
 #include "StringUtils.h"
 #include "AwesomeThemes.h"   // kNumAwesomeThemes for clamping awesome_theme on load
+#include "SettingsMerge.h"   // more than one process, one file
 #include "SecretStore.h"     // secret-at-rest: protect()/unprotect() the sensitive fields
 // libidx::detail::foldPathKey - THE path-identity rule, and its third user after the
 // slice-10 play-stat join and the slice-11 root comparison. A third path-equality
@@ -14,7 +15,10 @@
 // assumed to be fine.
 #include "LibraryIndex.h"
 
+#include <chrono>
 #include <fstream>
+#include <sstream>
+#include <thread>
 #include <algorithm>
 #include <filesystem>
 #include <system_error>
@@ -23,6 +27,11 @@
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
+#else
+#  include <cerrno>
+#  include <fcntl.h>
+#  include <sys/file.h>
+#  include <unistd.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -276,9 +285,95 @@ std::size_t DigiConfig::mergeStatKeys() {
     return removed;
 }
 
+namespace {
+// Held while the settings file is read and written again, by every process of
+// this user that does so. Never waited for longer than three seconds: a save
+// that can not have the lock is made without it, as every save used to be.
+class SettingsLock {
+public:
+    explicit SettingsLock(const std::string& file) {
+#ifdef _WIN32
+        unsigned long long h = 1469598103934665603ull;
+        for (unsigned char ch : file) { h ^= static_cast<unsigned char>(std::tolower(ch)); h *= 1099511628211ull; }
+        const std::wstring name = L"Local\\remoct-settings-" + std::to_wstring(h);
+        m_ = CreateMutexW(nullptr, FALSE, name.c_str());
+        if (m_) { const DWORD r = WaitForSingleObject(m_, 3000); held_ = r == WAIT_OBJECT_0 || r == WAIT_ABANDONED; }
+#else
+        // The folder itself is locked, so that no further file appears in it.
+        fd_ = ::open(fs::path(file).parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        for (int i = 0; fd_ >= 0 && i < 300 && !held_; ++i) {
+            if (::flock(fd_, LOCK_EX | LOCK_NB) == 0) held_ = true;
+            else if (errno == EWOULDBLOCK || errno == EINTR) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            else break;
+        }
+#endif
+    }
+    ~SettingsLock() {
+#ifdef _WIN32
+        if (held_) ReleaseMutex(m_);
+        if (m_) CloseHandle(m_);
+#else
+        if (fd_ >= 0) ::close(fd_);              // gives the lock up
+#endif
+    }
+    SettingsLock(const SettingsLock&) = delete; SettingsLock& operator=(const SettingsLock&) = delete;
+private:
+#ifdef _WIN32
+    HANDLE m_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
+    bool held_ = false;
+};
+
+bool readWhole(const std::string& file, std::string& out) {
+    std::ifstream f(file, std::ios::binary);
+    if (!f) return false;
+    std::ostringstream o; o << f.rdbuf();
+    out = o.str();
+    return true;
+}
+} // namespace
+
 void DigiConfig::load() {
-    std::ifstream f(configPath());
-    if (!f) return;
+    std::string text;
+    if (!readWhole(configPath(), text)) return;
+    std::istringstream in(text);
+    parse(in);
+    seen_ = std::move(text); base_ = serialize(); known_ = true; behind_ = false;
+}
+
+bool DigiConfig::adopt() {
+    if (!poked_->exchange(false) && !behind_) return false;
+    std::string theirs;
+    if (!known_ || !readWhole(configPath(), theirs)) return false;
+    if (theirs == seen_ && !behind_) return false;
+    const std::string merged = settingsmerge::merge(base_, serialize(), theirs, attached_client);
+    // Written only when they are set, so a line that is gone means "not set".
+    rec_dir.clear(); wingui_cols = wingui_rows = 0;
+    lastfm_key.clear(); lastfm_secret.clear(); lastfm_session.clear(); lastfm_user.clear(); lastfm_pending.clear();
+    listenbrainz_token.clear(); listenbrainz_user.clear(); podcastindex_key.clear(); podcastindex_secret.clear();
+    std::istringstream in(merged);
+    parse(in);
+    // What was changed here and not written yet is still to be written: the base
+    // is the file's state, read the way this process reads it.
+    DigiConfig as_file;
+    std::istringstream file(theirs);
+    as_file.parse(file);
+    as_file.blobs_ = blobs_;
+    base_ = as_file.serialize();
+    seen_ = std::move(theirs); behind_ = false;
+    return true;
+}
+
+// One line of a protected secret. An unchanged secret keeps the bytes it has.
+std::string DigiConfig::protectedLine(const char* key, const std::string& plain) const {
+    Blob& b = blobs_[key];
+    if (b.blob.empty() || b.plain != plain) { b.plain = plain; b.blob = secret::protect(plain); }
+    return std::string(key) + "=" + b.blob + "\n";
+}
+
+void DigiConfig::parse(std::istream& f) {
     playlist_paths.clear();
     bookmarks.clear();
     fav_tracks.clear();
@@ -386,14 +481,14 @@ void DigiConfig::load() {
         // -> re-auth) on a foreign/corrupt value. lastfm-key and the *-user fields
         // stay plaintext (low value, keeps the conf debuggable).
         else if (key == "lastfm-key")       lastfm_key        = val;
-        else if (key == "lastfm-secret")    lastfm_secret     = secret::unprotect(val).value_or("");
-        else if (key == "lastfm-session")   lastfm_session    = secret::unprotect(val).value_or("");
+        else if (key == "lastfm-secret")    { lastfm_secret     = secret::unprotect(val).value_or(""); if (secret::isProtected(val)) blobs_[key] = { lastfm_secret, val }; }
+        else if (key == "lastfm-session")   { lastfm_session    = secret::unprotect(val).value_or(""); if (secret::isProtected(val)) blobs_[key] = { lastfm_session, val }; }
         else if (key == "lastfm-user")      lastfm_user       = val;
-        else if (key == "lastfm-pending")   lastfm_pending    = secret::unprotect(val).value_or("");
-        else if (key == "lb-token")          listenbrainz_token = secret::unprotect(val).value_or("");
+        else if (key == "lastfm-pending")   { lastfm_pending    = secret::unprotect(val).value_or(""); if (secret::isProtected(val)) blobs_[key] = { lastfm_pending, val }; }
+        else if (key == "lb-token")          { listenbrainz_token = secret::unprotect(val).value_or(""); if (secret::isProtected(val)) blobs_[key] = { listenbrainz_token, val }; }
         else if (key == "lb-user")           listenbrainz_user  = val;
         else if (key == "podcastindex-key")    podcastindex_key    = val;
-        else if (key == "podcastindex-secret") podcastindex_secret = secret::unprotect(val).value_or("");
+        else if (key == "podcastindex-secret") { podcastindex_secret = secret::unprotect(val).value_or(""); if (secret::isProtected(val)) blobs_[key] = { podcastindex_secret, val }; }
         else if (key.substr(0,3) == "eq_" && key.size() == 4) {
             int b = key[3] - '0';
             if (b >= 0 && b <= 9) try { eq_gains[b] = std::stof(val); } catch (...) {}
@@ -534,10 +629,8 @@ void DigiConfig::load() {
     }
 }
 
-void DigiConfig::save() const {
-    const std::string dest = configPath();
-    const std::string tmp  = dest + ".tmp";
-
+// The whole file, as this process would write it if it were the only one.
+std::string DigiConfig::serialize() const {
     // Strip line-structure-breaking control chars from a persisted value. CR/LF
     // would split one logical value across config lines on reload. Tabs are left
     // intact here (they are legal in paths and only dangerous in the station
@@ -547,12 +640,8 @@ void DigiConfig::save() const {
         return s;
     };
 
-    // Write the full config to a sibling temp file first, then atomically swap it
-    // over the real file. A crash, full disk, or power loss mid-write can only
-    // damage the temp; the live config is replaced in one step or not at all.
+    std::ostringstream f;
     {
-        std::ofstream f(tmp, std::ios::trunc);
-        if (!f) return;
         f << "# RE-MOCT configuration - auto-generated\n";
         f << "last_dir="         << nl(last_dir)     << "\n";
         f << "playlist_current=" << playlist_current << "\n";
@@ -615,14 +704,14 @@ void DigiConfig::save() const {
         // secret-at-rest: protect() the four sensitive fields (output is clean
         // base64, so nl() would be a no-op and is dropped); key + *-user stay plain.
         if (!lastfm_key.empty())     f << "lastfm-key="     << nl(lastfm_key)     << "\n";
-        if (!lastfm_secret.empty())  f << "lastfm-secret="  << secret::protect(lastfm_secret)  << "\n";
-        if (!lastfm_session.empty()) f << "lastfm-session=" << secret::protect(lastfm_session) << "\n";
+        if (!lastfm_secret.empty())  f << protectedLine("lastfm-secret", lastfm_secret);
+        if (!lastfm_session.empty()) f << protectedLine("lastfm-session", lastfm_session);
         if (!lastfm_user.empty())    f << "lastfm-user="    << nl(lastfm_user)    << "\n";
-        if (!lastfm_pending.empty()) f << "lastfm-pending=" << secret::protect(lastfm_pending) << "\n";
-        if (!listenbrainz_token.empty()) f << "lb-token=" << secret::protect(listenbrainz_token) << "\n";
+        if (!lastfm_pending.empty()) f << protectedLine("lastfm-pending", lastfm_pending);
+        if (!listenbrainz_token.empty()) f << protectedLine("lb-token", listenbrainz_token);
         if (!listenbrainz_user.empty())  f << "lb-user="  << nl(listenbrainz_user)  << "\n";
         if (!podcastindex_key.empty())    f << "podcastindex-key="    << nl(podcastindex_key) << "\n";
-        if (!podcastindex_secret.empty()) f << "podcastindex-secret=" << secret::protect(podcastindex_secret) << "\n";
+        if (!podcastindex_secret.empty()) f << protectedLine("podcastindex-secret", podcastindex_secret);
         for (int b = 0; b < 10; ++b)
             f << "eq_" << b << "=" << eq_gains[b] << "\n";
         for (const auto& p : playlist_paths)  f << "track="    << nl(p) << "\n";
@@ -684,6 +773,31 @@ void DigiConfig::save() const {
               << "|" << (long long)kv.second.last_played << "\n";
             ++written;
         }
+    }
+    return f.str();
+}
+
+void DigiConfig::save() const {
+    const std::string dest = configPath();
+    const std::string tmp  = dest + ".tmp";
+    SettingsLock lock(dest);
+
+    // Did somebody else write since this process last read or wrote the file?
+    const std::string mine = serialize();
+    std::string out = mine, theirs;
+    bool others = false;
+    if (known_ && readWhole(dest, theirs) && (theirs != seen_ || behind_ || attached_client)) {
+        out    = settingsmerge::merge(base_, mine, theirs, attached_client);
+        others = theirs != seen_ || behind_;
+    }
+
+    // Write the full config to a sibling temp file first, then atomically swap it
+    // over the real file. A crash, full disk, or power loss mid-write can only
+    // damage the temp; the live config is replaced in one step or not at all.
+    {
+        std::ofstream f(tmp, std::ios::trunc);
+        if (!f) return;
+        f << out;
         f.flush();
         if (!f.good()) {                 // write failed - leave the live config untouched
             f.close();
@@ -711,4 +825,10 @@ void DigiConfig::save() const {
         fs::copy_file(tmp, dest, fs::copy_options::overwrite_existing, ec2);
         std::error_code ec3; fs::remove(tmp, ec3);
     }
+
+    // What the file holds now, read back so that the line ends are the file's own.
+    std::string now;
+    if (readWhole(dest, now)) seen_ = std::move(now);
+    base_ = mine; known_ = true; behind_ = others;   // others' changes are in the file and not in memory: adopt() takes them over
+    if (others) poked_->store(true);
 }

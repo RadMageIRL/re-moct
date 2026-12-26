@@ -29,7 +29,6 @@ namespace cue { struct Album; }   // CueResolve.h; the browser holds one by poin
 #include <deque>            // podcasts slice 4: the download queue
 #include "LastFm.h"
 #include "ListenBrainz.h"
-#include "DiscordRP.h"
 #include "PlayerPort.h"      // the player: all this interface knows of it
 #include "VizFFT.h"
 #include "LrcData.h"
@@ -42,8 +41,6 @@ namespace cue { struct Album; }   // CueResolve.h; the browser holds one by poin
 #include "ConvertJob.h"     // convert-core: decode -> IEncoder batch convert engine
 #include "MarkSet.h"        // convert-core: the browser's path-keyed marked set
 #include "core/INotify.h"
-#include "core/IMediaControl.h"   // OS media control seam (osmedia-seam)
-#include "MediaRouter.h"          // OS-command marshal + split sink
 #include "SeekCoalescer.h"        // shared seek lanes (TUI [/] + OS SetPosition/Seek)
 
 class PlaylistManager;
@@ -60,12 +57,9 @@ class UIManager {
 public:
     // notify == nullptr -> the production platform notifier (core::notifier());
     // tests inject a fake here (constructor injection - no setNotify global).
-    // media == nullptr -> the production platform impl (core::mediaControl());
-    // tests inject a fake here (constructor injection, the notify_ pattern).
     UIManager(PlayerPort& player, DigiConfig& config,
               const std::string& initial_dir = "",
-              core::INotify* notify = nullptr,
-              core::IMediaControl* media = nullptr);
+              core::INotify* notify = nullptr);
     ~UIManager();
     // The player this interface shows and drives: an engine in this process or in
     // another one (PlayerPort.h). The interface holds its lock for all of its
@@ -82,12 +76,6 @@ public:
     // Podcast episode finished (slice 3): if the ended track is the playing episode,
     // mark it played and stop, returning true so the auto-advance callback in main
     // does NOT advance into the music queue. Public: called from that callback.
-    // A new pass of the SAME track began (the repeat-one loop). Public: called
-    // from that same auto-advance callback. Scrobbling identifies a track by its
-    // metadata, which is byte-identical across a loop, so without being told a
-    // new pass started the scrobbler cannot tell a repeat from the song it is
-    // already counting. See the definition for why this is a clear, not a flag.
-    void onTrackReplayed();
     // wingui only: repaint live during Windows' modal resize-drag loop (the app's
     // getch() loop is blocked there, so without this the window is blank mid-drag).
     // Registered as PDCurses' window-resized callback; a no-op elsewhere.
@@ -110,27 +98,7 @@ public:
 private:
     // Notifications seam (slice 7): injected fake in tests, core::notifier() in prod.
     core::INotify* notify_;
-    // OS media control seam (osmedia-seam): SMTC / MPRIS, injected fake in tests,
-    // core::mediaControl() in prod. Bidirectional - outbound now-playing +
-    // inbound transport via media_router_ (marshalled to the UI-loop drain).
-    core::IMediaControl* media_;
-    MediaRouter         media_router_;
-    void wireMediaControl();           // ctor: register sinks + command handler
-    // updateScrobbler tail: publish now-playing to the OS on a real change
-    // (the resolved Discord-feed values, reused - no second assembler).
-    void publishMedia(const std::string& artist, const std::string& track,
-                      const std::string& album, const std::string& art_url,
-                      const std::vector<uint8_t>& art_bytes, int pos, int dur);
-    // Local-file embedded cover, extracted once per file (path-keyed) so the
-    // per-tick OS-media publish never re-reads the tag (osmedia-art-floor).
-    std::string          media_art_path_;
-    std::vector<uint8_t> media_art_cache_;
-    core::MediaStatus   mediaStatus() const;
-    // Last-published OS-media identity (independent of the Discord toggle so the
-    // two features are orthogonal).
-    std::string media_last_artist_, media_last_track_, media_last_art_;
-    bool        media_last_valid_ = false;
-    void        manualNext();         // the case 'n' body, one home (OS Next routes here too)
+    void        manualNext();         // the case 'n' body, one home
     void        manualPrevious();     // the case 'p' body, one home
     // Same name/arity as the pre-slice-7 free function, so every toast call site
     // in UIManager.cpp compiles unchanged (class scope hides the 4-arg adapter in
@@ -240,11 +208,6 @@ private:
     // SAME fetch path (same guard, caches, providers) with the pane closed.
     std::string radioSongIdentity(const std::string& np,
                                   std::string& artist, std::string& title);
-    void radioArtPickup(const std::string& song_key);
-    void radioArtKick(const std::string& artist, const std::string& title,
-                      const std::string& song_key);
-    void radioArtFloor(const std::string& song_key);   // radio-art-refresh-fix: the
-                                                       // empty-key reset BOTH drivers share
     void handleMBSearchInput(int ch);
     void drawProgress();
     void drawCmdLine();
@@ -487,18 +450,6 @@ private:
     // confident match => the bundled RE-MOCT logo floor (its own cache key so it
     // never thrashes against real covers). Best-effort/decorative: a slow fetch
     // shows the logo now and fills the cover when it lands (never stalls the UI).
-    std::thread          radio_art_thread_;
-    std::atomic<bool>    radio_art_active_{false};   // fetch worker in flight
-    std::atomic<bool>    radio_art_done_{false};     // bytes ready for pickup
-    std::mutex           radio_art_mtx_;
-    std::string          radio_art_want_key_;        // "artist\ttitle" the worker fetches for (guarded)
-    std::vector<uint8_t> radio_art_result_;          // downloaded image bytes (guarded; {} => no match)
-    bool                 radio_fetch_station_ = false; // worker used the station URL (skip neg-cache on miss)
-    // Bytes cache (one committed song): avoids re-GET on rotation-return and on box resize.
-    std::string          radio_bytes_key_;           // song key the bytes belong to ("" = none/floor)
-    std::vector<uint8_t> radio_bytes_;               // cached cover bytes ({} + resolved => logo floor)
-    bool                 radio_bytes_resolved_ = false; // fetch finished for radio_bytes_key_
-    std::string          radio_last_station_art_;    // station art URL a resolution was based on
     // Decoded-block cache (keyed on song + box + logo-vs-cover), parallel to info_art_.
     std::string          radio_render_key_;
     cover::Rendered      radio_art_;      // pair indices live in the shared art_pairs_ (see above)
@@ -506,8 +457,6 @@ private:
     std::vector<uint8_t> logo_bytes_;                // loaded lazily from remoct_logo.jpg
     bool                 logo_load_tried_ = false;
     void refreshRadioArt(int box_cols, int box_rows);              // UI thread: resolve/fetch/decode
-    void startRadioArtFetch(const std::string& artist, const std::string& title,
-                            const std::string& station_art);       // spawn the off-UI fetch worker
     const std::vector<uint8_t>& logoBytes();                       // lazy-load the bundled logo bytes
 
     // CD state
@@ -800,6 +749,7 @@ private:
     WINDOW*           mb_search_win_ = nullptr;  // cached modal window
 
     CDRipper    cd_ripper_;
+    bool        rip_told_ = false;       // the engine was told that a rip owns the drive
     UIOverlay   ui_overlay_    = UIOverlay::None;
     UIOverlay   overlay_drawn_ = UIOverlay::None;   // last overlay actually rendered; the
                                                     // None-transition triggers repaintAfterOverlay()
@@ -1011,43 +961,7 @@ private:
     void startListenBrainzValidate(const std::string& token);
 
     // (The scrobble rule and its state are the engine's: ScrobbleRule.h.)
-    std::string discord_radio_art_;      // last iHeart digital cover URL pushed to Discord ("" = logo)
-    // Discord Rich Presence (Ctrl+D). Mirrors the scrobbler's track-change moment.
-    DiscordRP   discord_{"1519141025195491338"};   // RE-MOCT application id
-    bool        discord_active_       = false;      // an activity is currently set
-    bool        discord_force_update_ = false;      // push current track on next tick
-    std::string discord_artist_, discord_track_;    // last activity sent (raw, for display + art key)
-    // Canonical identity of the song the current activity belongs to. The gate and
-    // the elapsed-bar anchor compare THIS, not the raw strings above, so a station
-    // relabelling the song it is already playing is recognised as the same song.
-    // The raw strings stay raw: they feed the display and the art-lookup cache key.
-    std::string discord_normid_;
-    std::string discord_album_;                     // for rebuilding state on art commit
-    long        discord_start_ = 0;
-    // Async album-art URL resolution (files: iTunes/Deezer lookup, off the UI thread).
-    std::thread       discord_art_thread_;
-    std::atomic<bool> discord_art_active_{false};   // worker in flight
-    std::atomic<bool> discord_art_done_{false};     // result ready for pickup
-    std::mutex        discord_art_mtx_;
-    std::string       discord_art_url_;             // resolved url   (guarded)
-    std::string       discord_art_key_;            // "artist\ttrack" the result is for (guarded)
-    std::string       discord_art_cache_key_;       // last resolved key (UI thread only)
-    std::string       discord_art_cache_url_;       // last resolved url (UI thread only)
-    ArtMissCache      discord_art_neg_;             // radio keys whose art lookup MISSED -
-                                                    // time-bounded (radio-art-refresh-fix Fix #2:
-                                                    // a transient failure self-heals after the
-                                                    // TTL; a genuine no-art song stays
-                                                    // rate-limited). UI thread only. Stream-only;
-                                                    // shared by the pane and Discord paths.
-    void startDiscordArtLookup(const std::string& artist,
-                               const std::string& album,
-                               const std::string& key,
-                               bool song = false);
-    // The play instance Discord's time bar belongs to. When the record's number
-    // moves, a new play started - which is the one thing metadata cannot tell us
-    // when the replayed track is the same one.
-    std::uint64_t discord_play_gen_ = 0;
-    void        updateScrobbler();       // called each tick; logins, OS media card, Discord (the rule is the engine's)
+    void        updateScrobbler();       // called each tick: a login that came through
     std::vector<RadioStation> radio_results_;
     std::map<std::string, std::string> directory_ids_;   // address -> Radio Browser id, for stations started from a search
     // [Podcasts] level-2 backing store: the episodes of the entered feed. The
@@ -1381,7 +1295,6 @@ private:
     SeekCoalescer seek_;
     std::chrono::steady_clock::time_point last_seek_apply_ {};
     void        requestSeek(double delta);      // relative ([/] + MPRIS Seek)
-    void        requestSeekAbs(double target);  // absolute (OS SetPosition)
     void        flushPendingSeek();
     bool        seekPending() const { return seek_.pending(); }
     int         marquee_ticks_   = 0;

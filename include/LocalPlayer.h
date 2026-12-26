@@ -28,15 +28,11 @@ public:
 
     engineproto::Reply execute(const engineproto::Command& c) override { return engine_.execute(c); }
     engineproto::Reply beginRecording(const RecOptions& o, const std::string& station, const std::string& dir) override { return engine_.beginRecording(o, station, dir); }
-    void recorderArt(const std::string& np, const std::vector<std::uint8_t>& b) override { audio_.streamRecorder().onArt(np, b); }
     void setDiscTitles(std::map<int, nowplaying::DiscTrack> t, bool assumed) override { engine_.services().setDiscTitles(std::move(t), assumed); }
     void clearDiscTitles() override { engine_.services().clearDiscTitles(); }
     void endOfPlayer() override { engine_.services().flushBook(); engine_.services().flushEpisode(); }
-    void setHooks(std::function<void()> replayed, std::function<bool(const std::string&)> cd_reopen) override {
-        engine_.on_track_replayed = std::move(replayed);
-        engine_.cd_reopen = std::move(cd_reopen);
-    }
-    void clearHooks() override { engine_.on_track_replayed = nullptr; engine_.cd_reopen = nullptr; }
+    void setHooks(std::function<bool(const std::string&)> cd_reopen) override { engine_.cd_reopen = std::move(cd_reopen); }
+    void clearHooks() override { engine_.cd_reopen = nullptr; }
 
     const PlaylistManager& playlist() const override { return playlist_; }
     PlaylistGate& edit() override                    { return engine_.edit(); }
@@ -87,12 +83,16 @@ public:
     int    cdCurrentTrack() const override { return audio_.cdCurrentTrack(); }
     CdInfo cdSource() const override       { return cdInfo(audio_); }
 
-    nowplaying::Record nowPlaying() const override { return engine_.services().nowPlaying(); }
+    StationCover stationCover() override {
+        if (engine_.cover_wanted) engine_.cover_wanted();
+        return engine_.cover_now ? engine_.cover_now() : StationCover{};
+    }
     int  sleepMinutes() const override     { return engine_.services().sleepMinutes(); }
     int  sleepRemaining() const override   { return engine_.services().sleepRemaining(); }
     bool playingEpisode() const override   { return engine_.services().playingEpisode(); }
     std::string episodeId() const override   { return engine_.services().episodeId(); }
     std::string episodePath() const override { return engine_.services().episodePath(); }
+    PlaybackServices::EpisodeExtras episodeExtras() const override { return engine_.services().episodeExtras(); }
 
 private:
     Engine&          engine_;

@@ -360,6 +360,17 @@ target_include_directories(config_stats_test PRIVATE
 target_link_libraries(config_stats_test PRIVATE ${SECRET_LIBS})
 add_test(NAME config_stats_test COMMAND config_stats_test)
 
+# One settings file, several processes (experimental-detachengine, F2c).
+add_executable(settings_merge_test
+    settings_merge_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/Config.cpp
+    ${SECRET_IMPL}
+)
+target_include_directories(settings_merge_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib)
+target_link_libraries(settings_merge_test PRIVATE ${SECRET_LIBS})
+add_test(NAME settings_merge_test COMMAND settings_merge_test)
+
 add_executable(podcast_state_test
     podcast_state_test.cpp
     ${CMAKE_SOURCE_DIR}/src/Config.cpp
@@ -575,6 +586,21 @@ add_executable(discord_ipc_test
 target_include_directories(discord_ipc_test PRIVATE
     ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib)
 add_test(NAME discord_ipc_test COMMAND discord_ipc_test)
+
+# The media card and Discord as the engine's (experimental-detachengine, F4),
+# with imitations of the card, the pipe and every search. The test defines the
+# real ones itself, as functions that must not be reached.
+add_executable(integrations_test
+    integrations_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/Integrations.cpp
+    ${CMAKE_SOURCE_DIR}/src/DiscordRP.cpp
+)
+target_include_directories(integrations_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib)
+if(NOT WIN32)
+    target_link_libraries(integrations_test PRIVATE pthread)
+endif()
+add_test(NAME integrations_test COMMAND integrations_test)
 
 # slice 4 - REAL-transport IPC test (the fixture twin of http_cancel_test): a
 # real local server (Windows: CreateNamedPipe; Linux: Unix-socket listener in a

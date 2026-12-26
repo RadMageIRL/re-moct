@@ -139,6 +139,9 @@ inline constexpr CmdName kCmdNames[] = {
     { engineproto::Cmd::EpisodeChosen, "episode_chosen" },
     { engineproto::Cmd::BookChosen, "book_chosen" },
     { engineproto::Cmd::RowMoved, "row_moved" },
+    { engineproto::Cmd::CdRipEnds, "cd_rip_ends" },
+    { engineproto::Cmd::EpisodeArt, "episode_art" },
+    { engineproto::Cmd::EpisodeChapters, "episode_chapters" },
 };
 inline const char* nameOf(engineproto::Cmd c) {
     for (const CmdName& n : kCmdNames) if (n.cmd == c) return n.name;

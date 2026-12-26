@@ -35,7 +35,7 @@ jobs:
           sed -i 's/^Components: main.*/Components: main contrib non-free non-free-firmware/' /etc/apt/sources.list.d/*.sources
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential g++ cmake ninja-build pkg-config git ca-certificates \
+            build-essential g++ cmake ninja-build pkg-config git ca-certificates python3 \
             libflac-dev libmp3lame-dev libebur128-dev libfdk-aac-dev \
             libopus-dev libopusfile-dev libopusenc-dev libwavpack-dev libvorbis-dev \
             libncurses-dev libtag-dev libcurl4-openssl-dev libnotify-dev \
@@ -54,10 +54,12 @@ jobs:
         run: |
           cmake -S . -B build-silent -G Ninja -DCMAKE_BUILD_TYPE=Release \
                 -DCMAKE_C_FLAGS="$SILENT" -DCMAKE_CXX_FLAGS="$SILENT"
-          cmake --build build-silent --target $ENGINE_TESTS
+          cmake --build build-silent --target remoct $ENGINE_TESTS
           # Not as root: the endpoint's tests are about what one ordinary user may do.
           useradd -m tester && chown -R tester build-silent
           su tester -c "cd build-silent && ctest --no-tests=error --output-on-failure --timeout 600 -R '^($(echo $ENGINE_TESTS | tr ' ' '|'))\$'"
+      - name: Two accounts on one machine
+        run: bash tests/accounts/two_accounts_linux.sh build-silent/bin/remoct-x
 
   windows:
     name: Experimental, Windows (MSYS2 UCRT64)
@@ -111,8 +113,12 @@ jobs:
           done
       - name: The engine's tests, silent
         run: |
-          cmake -S . -B build-silent -G Ninja -DCMAKE_BUILD_TYPE=Release -DREMOCT_PDCURSES=ON \
+          cmake -S . -B build-silent -G Ninja -DCMAKE_BUILD_TYPE=Release -DREMOCT_PDCURSES=ON -DREMOCT_STATIC_PROBE=ON \
                 -DCMAKE_C_FLAGS="$SILENT" -DCMAKE_CXX_FLAGS="$SILENT"
-          cmake --build build-silent --target $ENGINE_TESTS $WINDOWS_TESTS
+          cmake --build build-silent --target remoct $ENGINE_TESTS $WINDOWS_TESTS
+          cp /ucrt64/bin/libfdk-aac-2.dll /ucrt64/bin/libebur128.dll build-silent/bin/
           cd build-silent
           ctest --no-tests=error --output-on-failure --timeout 600 -R "^($(echo $ENGINE_TESTS $WINDOWS_TESTS | tr ' ' '|'))\$"
+      - name: Two accounts on one machine
+        shell: powershell
+        run: ./tests/accounts/two_accounts_windows.ps1 build-silent/bin

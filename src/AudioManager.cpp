@@ -1511,6 +1511,11 @@ bool AudioManager::playCDTrack(int track_number) {
         // arrive here: this early-returns unless CD mode is live, and beginStream
         // tears CD mode down before it starts.
         play_gen_.fetch_add(1);
+        // The end of the track before belongs to that track, as in play(). Between
+        // the moment the UI thread takes the flag and the moment the next track
+        // starts, a callback still finds the old track over and raises it again:
+        // the track that has just begun was then skipped.
+        track_ended_flag_.store(false); track_end_advanced_.store(false);
     }
     return ok;
 }

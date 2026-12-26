@@ -51,6 +51,7 @@ enum class Cmd : int {
     PlayRow,       // index: a row of the playlist, from 0. Selected and started
     PlayPath,      // text: a file. Played by itself: no row is added and none is selected
     PlayStream,    // text: the address of a station. index: its row, selected first (-1: no row)
+    SetSleep,      // index: stop playback after this many minutes, counted from now (0: no sleep timer)
 };
 
 struct Command {
@@ -173,6 +174,9 @@ inline bool validate(const Command& c, std::string& why) {
             return true;
         case Cmd::PlayRow:
             if (c.index < 0 || c.index > 1000000) { why = "no such row"; return false; }
+            return true;
+        case Cmd::SetSleep:
+            if (c.index < 0 || c.index > 1440) { why = "the sleep timer is 0 to 1440 minutes"; return false; }
             return true;
         case Cmd::Pause: case Cmd::Resume: case Cmd::Toggle: case Cmd::Stop:
         case Cmd::Next: case Cmd::Previous: case Cmd::SetShuffle:

@@ -12,7 +12,11 @@
 //   - the accounting: play counts, and where an audiobook or a podcast episode
 //     was left,
 //   - what a podcast episode is: it plays by itself, never runs on into the
-//     music, and is stopped at its end.
+//     music, and is stopped at its end,
+//   - the sleep timer; the stop after a station died for good; the recorder's
+//     title feed (which cuts a recording at a song change) and the end of a
+//     recording that stopped by itself; the rows a playlist loader read in the
+//     background.
 // The engine holds exactly one of these. A client holds none, so a client that
 // comes or goes can neither run the rule a second time nor reset it.
 //
@@ -31,6 +35,7 @@
 #include "NowPlaying.h"
 #include "ScrobbleRule.h"
 
+#include <chrono>
 #include <functional>
 #include <map>
 #include <string>
@@ -72,6 +77,10 @@ struct Notice {
     enum class Kind {
         AssumedDiscNotScrobbled,    // the CD's medium was assumed: this track is not scrobbled
         TrackCounted,               // a play was counted for a file: title, artist, album
+        SleepTimerFired,            // the sleep timer ran out and playback was stopped
+        StationLost,                // a station that was playing died for good; playback was stopped. text: why
+        RecordingStopped,           // a recording ended by itself (disk full, a format that can not be copied). text: why
+        PlaylistLoaded,             // rows that a loader read in the background were installed
         EpisodeLeft,                // the podcast episode is no longer what plays. text: "ended" when it
                                     // played to its end (playback was stopped), "" when something else took over
     };
@@ -121,6 +130,13 @@ public:
     // Repeat-one is about to play the same track again: a new listen.
     void trackReplayed() { rule_.replayed(); }
 
+    // ── The sleep timer ─────────────────────────────────────────────────────
+    // Stop playback after `minutes`, counted from now. 0 switches it off.
+    void setSleep(int minutes);
+    int  sleepMinutes() const { return sleep_minutes_; }     // what was set (0: off)
+    int  sleepRemaining() const;                             // whole minutes left, as they are shown
+    void backdateSleepForTest(std::chrono::seconds by) { sleep_start_ -= by; }
+
     // ── Accounting ──────────────────────────────────────────────────────────
     // A play is counted when the playlist's current row changes while a file is
     // loaded. That is the old trigger, quirks and all: a replay of the same row
@@ -159,11 +175,16 @@ private:
     double                               episode_pos_ = 0.0, episode_dur_ = 0.0;
     bool                                 episode_resume_pending_ = false;
 
+    void watchStation();
     void countRow();
     void followBook();
     void followEpisode();
     void forgetEpisode();
     void notice(services::Notice n);
+
+    int         sleep_minutes_ = 0;     // 0 = disabled
+    std::chrono::steady_clock::time_point sleep_start_ {};
+    bool        rec_was_on_ = false;    // a recording was running at the last look
 
     int         counted_row_ = 0;       // the row the last look saw (the play-count trigger)
     std::string book_path_;             // the audiobook that plays ("" when none)

@@ -302,8 +302,8 @@ private:
     // the ABI (audio_.setDeepLog) rather than read back from the plugin. Diagnostic,
     // not persisted.
     bool deeplog_on_     = false;
-    int  sleep_minutes_  = 0;   // 0 = disabled
-    std::chrono::steady_clock::time_point sleep_start_;  // show hidden (dot) files in browser   // show wall clock in title bar
+    // (The sleep timer is the engine's: PlaybackServices.)
+     // show hidden (dot) files in browser   // show wall clock in title bar
 
     // Dir browser
     enum class BrowserSort { Name, Modified, Size };
@@ -631,6 +631,7 @@ private:
     void clearCdIdentity();
     void pushCdIdentity();
     void drainEngineNotices();   // what the engine's services have to tell the listener
+    void radioProblem(const char* what, const std::string& why);
 
     // ── The release / medium picker (^R), two stages in one overlay ──────────
     // Stage 0 chooses between the releases a disc ID resolves to; stage 1
@@ -849,7 +850,6 @@ private:
     bool        rec_copy_     = false;             // 3rd radio: Copy (as broadcast,
                                                    // no re-encode); wins over rec_fmt_
     bool        rec_split_on_ = true;              // split on title change
-    bool        rec_was_on_   = false;             // to notice a recording that ended by itself
     std::string rec_dir_;                          // "" = recordingsDir() at start
     int         rec_offset_ms_ = 1200;             // split-trim hold (session, [T])
     bool        rec_ads_discard_ = false;          // ad-aware: [A] Save/Discard

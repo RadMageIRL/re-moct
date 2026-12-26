@@ -238,7 +238,61 @@ bool PlaybackServices::episodeTrackEnded() {
     return true;
 }
 
+void PlaybackServices::setSleep(int minutes) {
+    sleep_minutes_ = minutes > 0 ? minutes : 0;
+    if (sleep_minutes_ > 0) sleep_start_ = std::chrono::steady_clock::now();
+}
+
+int PlaybackServices::sleepRemaining() const {
+    if (sleep_minutes_ <= 0) return 0;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::minutes>(
+        std::chrono::steady_clock::now() - sleep_start_).count();
+    return sleep_minutes_ - (int)elapsed;
+}
+
+// A station and its recording. These stood in the UI loop between the toasts.
+void PlaybackServices::watchStation() {
+    // A stream that was playing and has now died for good. The producer
+    // exhausts its reconnect budget and returns; nothing else moved, so the
+    // program sat in stream mode showing [BUFFERING] forever. stop() rather than
+    // bespoke teardown, and the order matters: its first act is endRecording(),
+    // so a stream that dies mid-recording finalizes the capture instead of
+    // leaving the file open forever.
+    if (audio_.streamLost()) {
+        const std::string why = audio_.streamLastError();
+        audio_.stop();                       // clears stream mode -> this cannot re-fire
+        notice({ services::Notice::Kind::StationLost, why, "", "" });
+    }
+    // A recording that ended by itself (disk full, or a format that cannot be
+    // copied) says so, also when nobody looks at its panel.
+    if (audio_.streamRecorder().recording()) rec_was_on_ = true;
+    else if (rec_was_on_) {
+        rec_was_on_ = false;
+        const std::string why = audio_.streamRecorder().lastError();
+        if (!why.empty()) { audio_.endRecording(); notice({ services::Notice::Kind::RecordingStopped, why, "", "" }); }
+    }
+    // The recorder is told the title that is on: it cuts at a song change.
+    // onTitle dedups internally (a repeat can never cut twice) and no-ops when
+    // idle or when splitting is off, so the call at every look is safe.
+    if (audio_.streamMode() && audio_.streamRecorder().recording())
+        audio_.streamRecorder().onTitle(audio_.streamNowPlaying());
+}
+
 void PlaybackServices::tick(long now) {
+    // What needs no settings: the sleep timer, a station that died, the
+    // recorder's titles, rows a loader read.
+    if (sleep_minutes_ > 0) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::minutes>(
+            std::chrono::steady_clock::now() - sleep_start_).count();
+        if (elapsed >= sleep_minutes_) {
+            audio_.stop();
+            sleep_minutes_ = 0;
+            notice({ services::Notice::Kind::SleepTimerFired, "", "", "" });
+        }
+    }
+    watchStation();
+    if (playlist_.drainPending()) notice({ services::Notice::Kind::PlaylistLoaded, "", "", "" });
+
     if (!store_) return;
     // The accounting runs whether or not an account is set up.
     countRow();

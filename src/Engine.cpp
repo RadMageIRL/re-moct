@@ -510,6 +510,7 @@ engineproto::Reply Engine::execute(const engineproto::Command& c) {
             else { playlist_.queueRemoveAt(c.index); audio_.clearNext(); }
             break;
         case Cmd::QueueClear: playlist_.queueClear(); audio_.clearNext(); break;
+        case Cmd::SetSleep:   services_.setSleep(c.index); break;
         case Cmd::GetStatus:  break;
     }
     if (r.result != Result::Ok) r.started = false;

@@ -54,9 +54,8 @@ it for one tick. The audio callback takes no lock, as before.
 `REMOCT_X_CLOCK=off` in the environment leaves the clock thread off: the engine is then
 driven by the UI loop alone, as the program was before this step.
 
-Still driven by the UI loop only, because the code still lives in the UI: OS media control,
-the recorder's title feed, the sleep timer. Scrobbling, play counts, the audiobook position
-and everything a podcast episode is are the engine's (below).
+Still driven by the UI loop only, because the code still lives in the UI: OS media control
+and Discord. Everything else that has to happen with nobody watching is the engine's (below).
 
 ## The services
 
@@ -91,6 +90,14 @@ behind it, playback stops at its end and it is marked as heard, and where it was
 remembered under its id and sought to once when it plays again. The episode's cover and
 chapters stay with the UI, which drops them when the engine says the episode is no longer
 what plays.
+
+**The rest of what must happen with nobody watching** moved in one step, each piece a few
+lines that stood in the UI loop: the sleep timer (set with a command, `sleep`); the stop
+after a station died for good, which also closes a recording that was running; the end of
+a recording that stopped by itself (a full disk); the recorder's title feed, which is what
+cuts a recording at a song change; and the rows a playlist loader read in the background.
+The engine does them and tells a client what happened as a notice; the message to the
+listener is the client's.
 
 **Whoever moves rows for a reason that is no start says so** (`rowMoved`): a sort, a row
 moved up or down, a removal above the playing row. The UI did that by resetting a marker
@@ -194,8 +201,8 @@ It reads no settings of a normal installation and writes none.
 
 ## Not built yet
 
-OS media control, Discord, the sleep timer and the recorder's title feed are still driven by
-the UI loop. The transport, the
+OS media control and Discord are still driven by the UI loop, and so is everything about a
+CD in the drive. The transport, the
 command line, attach and detach, and everything measured against them, are not started.
 A future web front end is an idea only; the command and event interface is to be kept
 open for it (versioned, fields added and never renamed), and nothing of it is built.

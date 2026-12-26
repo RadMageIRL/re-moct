@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <map>
 #include <atomic>
+#include <chrono>
 #include <ctime>
 #include <thread>
 #include <cmath>
@@ -824,6 +825,60 @@ int main() {
                     (unsigned long long)(engine.ticks() - engine.clockTicks()));
         CHECK(engine.ticks() == engine.clockTicks());
         for (const std::string& f : { EP, EPL }) std::remove(f.c_str());
+    }
+
+    // ── 9. The sleep timer, with no UI ───────────────────────────────────────
+    // It was a pair of fields of the UI and a check in its loop. The engine
+    // keeps it now and stops playback when it runs out, with nobody watching.
+    // The clock is not waited for: the timer's start is moved back instead.
+    {
+        const std::string LONG = "eng_sleep.wav";
+        CHECK(writeWav(LONG, 30.0, 280.0));
+        using engineproto::Cmd;
+        AudioManager am;
+        am.setVolume(0.0f);
+        am.toggleMute();
+        am.crossfade_secs = 0.0f;
+        PlaylistManager pl;
+        pl.addTrack(LONG);
+        Engine engine(am, pl);
+        engine.installAdvancePolicy();
+        engine.startClock();
+        auto until = [&](auto pred, int ms) { const DWORD t0 = GetTickCount(); while ((long)(GetTickCount() - t0) < ms) { if (pred()) return true; Sleep(10); } return pred(); };
+        auto cmd   = [&](engineproto::Command c) { Engine::Guard g(engine); return engine.execute(c); };
+        auto playing = [&] { Engine::Guard g(engine); return am.state() == PlaybackState::Playing; };
+        CHECK(cmd({ Cmd::PlayRow, "", 0.0, 0 }).started);
+        { Engine::Guard g(engine); CHECK(engine.services().sleepMinutes() == 0 && engine.services().sleepRemaining() == 0); }
+        CHECK(cmd({ Cmd::SetSleep, "", 0.0, 15 }).result == engineproto::Result::Ok);
+        { Engine::Guard g(engine); CHECK(engine.services().sleepMinutes() == 15 && engine.services().sleepRemaining() == 15); }
+        CHECK(cmd({ Cmd::SetSleep, "", 0.0, 5000 }).result == engineproto::Result::BadArgument);
+        { Engine::Guard g(engine); CHECK(engine.services().sleepMinutes() == 15); }
+        // 14 minutes and 58 seconds later: one minute is shown, and it still plays.
+        { Engine::Guard g(engine); engine.services().backdateSleepForTest(std::chrono::seconds(14 * 60 + 58)); }
+        Sleep(300);
+        { Engine::Guard g(engine); CHECK(engine.services().sleepRemaining() == 1); }
+        CHECK(playing());
+        // Two seconds more and it is over: stopped, the timer is off, and it was said.
+        CHECK(until([&] { return !playing(); }, 5000));
+        {
+            Engine::Guard g(engine);
+            CHECK(am.state() == PlaybackState::Stopped && engine.services().sleepMinutes() == 0);
+            int said = 0;
+            for (const auto& n : engine.services().takeNotices()) said += (n.kind == services::Notice::Kind::SleepTimerFired);
+            CHECK(said == 1);
+        }
+        // Switched off before it runs out: nothing happens.
+        CHECK(cmd({ Cmd::PlayRow, "", 0.0, 0 }).started);
+        cmd({ Cmd::SetSleep, "", 0.0, 30 });
+        cmd({ Cmd::SetSleep, "", 0.0, 0 });
+        { Engine::Guard g(engine); engine.services().backdateSleepForTest(std::chrono::seconds(31 * 60)); }
+        Sleep(500);
+        CHECK(playing());
+        cmd({ Cmd::Stop });
+        engine.stopClock();
+        std::printf("E9 sleep timer: ui_ticks=%llu\n", (unsigned long long)(engine.ticks() - engine.clockTicks()));
+        CHECK(engine.ticks() == engine.clockTicks());
+        std::remove(LONG.c_str());
     }
 
     for (const std::string& f : { IMG, SHEET, A, B, C }) std::remove(f.c_str());

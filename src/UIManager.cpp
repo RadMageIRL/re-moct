@@ -1572,7 +1572,8 @@ void UIManager::run() {
                 else radioArtFloor(key);   // metadata dip: reset so the song's
                                            // return re-kicks (radio-art-refresh-fix)
                 if (recording) {
-                    audio_.streamRecorder().onTitle(np);
+                    // (The title itself is told to the recorder by the engine:
+                    // PlaybackServices::watchStation. The cover is this side's.)
                     // Hand the resolved image to the recorder keyed by the RAW
                     // now-playing (matches cut_raw_ at tag time). Once per title.
                     if (!key.empty() && radio_bytes_key_ == key && radio_bytes_resolved_ &&
@@ -1651,43 +1652,12 @@ void UIManager::run() {
             std::string t = stationLabel(audio_.streamUrl());
             showTrackToast("Streaming", t, "");
         }
-        // The reason also goes to the message line: a notification may be turned off.
-        auto radioProblem = [&](const char* what, const std::string& why) {
-            showTrackToast(what, why, "");
-            status_msg_ = foldForDisplay(why.empty() ? std::string(what) : what + (": " + why));
-            status_msg_ticks_ = 0;
-            status_msg_yellow_ = true;
-            redraw_needed_.store(true);
-        };
         if (audio_.takeStreamFailed())
             radioProblem("Radio stream connect FAILED", audio_.streamLastError());
 
-        // A stream that was playing and has now died for good. The producer
-        // exhausts its reconnect budget and returns; nothing else moved, so the
-        // app sat in stream mode showing [BUFFERING] forever - indistinguishable
-        // from a stream that is merely slow, which is the one thing that marker
-        // must never be able to mean. Poll here rather than latch: takeStreamFailed
-        // is the CONNECT worker's latch and giving it a second meaning would make
-        // its name untrue.
-        //
-        // stop() rather than bespoke teardown, and the order matters: its first
-        // act is endRecording(), so a stream that dies mid-recording finalizes the
-        // capture instead of leaving the file open forever.
-        if (audio_.streamLost()) {
-            const std::string why = audio_.streamLastError();
-            audio_.stop();                       // clears stream mode -> this cannot re-fire
-            // A recording that was played to its end is not a loss.
-            radioProblem(why == "the stream has ended" ? "Radio" : "Stream lost", why);
-        }
-
-        // A recording that ended by itself (disk full, or a format that cannot be copied)
-        // says so, also when its panel is closed.
-        if (audio_.streamRecorder().recording()) rec_was_on_ = true;
-        else if (rec_was_on_) {
-            rec_was_on_ = false;
-            const std::string why = audio_.streamRecorder().lastError();
-            if (!why.empty()) { audio_.endRecording(); radioProblem("Recording stopped", why); }
-        }
+        // (A station that died for good is stopped by the engine, and a recording
+        // that ended by itself is closed by it: PlaybackServices::watchStation.
+        // Both are told here as notices.)
 
         // Windows-console size poll + forced ~80ms repaint. This whole heartbeat is
         // a Windows-ONLY workaround: ConPTY (Windows Terminal/conhost) doesn't
@@ -1755,16 +1725,7 @@ void UIManager::run() {
         if (right_pane_ == RightPane::Lyrics)
             redraw_needed_.store(true);
 
-        // Sleep timer check
-        if (sleep_minutes_ > 0) {
-            auto elapsed = std::chrono::duration_cast<std::chrono::minutes>(
-                std::chrono::steady_clock::now() - sleep_start_).count();
-            if (elapsed >= sleep_minutes_) {
-                audio_.stop();
-                sleep_minutes_ = 0;
-                redraw_needed_.store(true);
-            }
-        }
+        // (The sleep timer is the engine's: PlaybackServices::tick.)
 
         // Slice 3: the old stopped-state media poll here was removed. Slice 1
         // proved it never checked real media - stop() closes the handle, so it
@@ -1803,8 +1764,8 @@ void UIManager::run() {
             pl_cursor_ = std::min(pl_cursor_, std::max(0, (int)playlist_.size() - 1));
             redraw_needed_.store(true);   // scroll: invariant reveals the clamped cursor
         }
-        if (playlist_.drainPending())
-            redraw_needed_.store(true);
+        // (Rows a loader read in the background are installed by the engine and
+        // told here as a notice.)
         // Clear MB error message after ~5 seconds (62 ticks * 80ms)
         static int mb_err_ticks = 0;
         {
@@ -3428,10 +3389,8 @@ void UIManager::drawTitleBar() {
         const std::string lbl = releaseLabel(mb_release_, resolvedPick(mb_release_, ntr));
         if (!lbl.empty()) modes += " [" + lbl + "]";
     }
-    if (sleep_minutes_ > 0) {
-        auto elapsed = std::chrono::duration_cast<std::chrono::minutes>(
-            std::chrono::steady_clock::now() - sleep_start_).count();
-        int remaining = sleep_minutes_ - (int)elapsed;
+    if (engine_ && engine_->services().sleepMinutes() > 0) {
+        int remaining = engine_->services().sleepRemaining();
         char sstr[24];
         std::snprintf(sstr, sizeof(sstr), " [SLEEP %dm]", remaining);
         modes += sstr;
@@ -6543,6 +6502,16 @@ void UIManager::startDiscordArtLookup(const std::string& artist,
 // the track-end callback, which runs from audio_.pollEvents() earlier in the
 // same tick than the rule's step, so the clear is already visible when the rule
 // next looks.
+// A problem with a station or its recording. The reason also goes to the
+// message line: a notification may be turned off.
+void UIManager::radioProblem(const char* what, const std::string& why) {
+    showTrackToast(what, why, "");
+    status_msg_ = foldForDisplay(why.empty() ? std::string(what) : what + (": " + why));
+    status_msg_ticks_ = 0;
+    status_msg_yellow_ = true;
+    redraw_needed_.store(true);
+}
+
 // What the engine's services have to tell the listener. The engine decides
 // that something happened; how it is shown is decided here.
 void UIManager::drainEngineNotices() {
@@ -6555,6 +6524,17 @@ void UIManager::drainEngineNotices() {
                 // explanation with its own result would lose the more useful half.
                 showTrackToast("Not scrobbling: this disc is assumed, not confirmed",
                                "F5 to choose which disc", "");
+                break;
+            case services::Notice::Kind::SleepTimerFired:
+            case services::Notice::Kind::PlaylistLoaded:
+                redraw_needed_.store(true);
+                break;
+            case services::Notice::Kind::StationLost:
+                // A recording that was played to its end is not a loss.
+                radioProblem(n.text == "the stream has ended" ? "Radio" : "Stream lost", n.text);
+                break;
+            case services::Notice::Kind::RecordingStopped:
+                radioProblem("Recording stopped", n.text);
                 break;
             case services::Notice::Kind::EpisodeLeft:
                 if (n.text == "ended") requestRedraw();
@@ -8664,13 +8644,12 @@ void UIManager::handleInput(int ch) {
             // Cycle through sleep presets: 0→15→30→45→60→90→0
             static const int presets[] = {15,30,45,60,90,0};
             static const int npresets  = 6;
-            int cur = sleep_minutes_;
+            int cur = engine_ ? engine_->services().sleepMinutes() : 0;
             int next = 0;
             for (int i = 0; i < npresets; ++i) {
                 if (presets[i] > cur) { next = presets[i]; break; }
             }
-            sleep_minutes_ = next;
-            if (next > 0) sleep_start_ = std::chrono::steady_clock::now();
+            transport(engineproto::Cmd::SetSleep, 0.0, next);
             break;
         }
         case 'w': case 'W':

@@ -1916,6 +1916,9 @@ void UIManager::run() {
                 redraw_needed_.store(true);
             }
         }
+        // Told to end from outside (remoct-x shutdown): as Ctrl+Q and yes.
+        if (quit_requested && quit_requested()) { transport(engineproto::Cmd::Stop); running_ = false; }
+
         // The play count is the engine's (PlaybackServices: countRow). What it
         // counted arrives as a notice, with the rest of what the engine has to say.
         drainEngineNotices();

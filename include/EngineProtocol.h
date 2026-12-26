@@ -31,7 +31,7 @@ inline constexpr std::size_t kMaxTextBytes = 4096;
 inline constexpr double      kMaxSeekSeconds = 7.0 * 24 * 3600;   // a week
 
 enum class Cmd : int {
-    Play = 1,      // text: a file, folder, playlist file, cue sheet or address. Added to the playlist and played
+    Play = 1,      // text: a file, folder, playlist file, cue sheet or address. Added to the playlist and played. flag: the playlist is emptied first
     Pause,
     Resume,
     Toggle,
@@ -53,6 +53,9 @@ enum class Cmd : int {
     PlayStream,    // text: the address of a station. index: its row, selected first (-1: no row)
     SetSleep,      // index: stop playback after this many minutes, counted from now (0: no sleep timer)
     ToggleMute,
+    PlaylistAdd,    // text: as for Play. Added to the end of the playlist; nothing is started
+    PlaylistRemove, // index: a row of the playlist, from 0
+    PlaylistClear,  // every row goes; what plays goes on until its end
 };
 
 struct Command {
@@ -150,6 +153,7 @@ inline bool validate(const Command& c, std::string& why) {
         case Cmd::Play:
         case Cmd::QueueAdd:
         case Cmd::PlayPath:
+        case Cmd::PlaylistAdd:
             return detail::textOk(c.text, why);
         case Cmd::PlayStream:
             if (!detail::textOk(c.text, why)) return false;
@@ -174,13 +178,14 @@ inline bool validate(const Command& c, std::string& why) {
             if (c.index < 0 || c.index > 1000000) { why = "no such entry"; return false; }
             return true;
         case Cmd::PlayRow:
+        case Cmd::PlaylistRemove:
             if (c.index < 0 || c.index > 1000000) { why = "no such row"; return false; }
             return true;
         case Cmd::SetSleep:
             if (c.index < 0 || c.index > 1440) { why = "the sleep timer is 0 to 1440 minutes"; return false; }
             return true;
         case Cmd::Pause: case Cmd::Resume: case Cmd::Toggle: case Cmd::Stop:
-        case Cmd::Next: case Cmd::Previous: case Cmd::SetShuffle: case Cmd::ToggleMute:
+        case Cmd::Next: case Cmd::Previous: case Cmd::SetShuffle: case Cmd::ToggleMute: case Cmd::PlaylistClear:
         case Cmd::QueueClear: case Cmd::GetStatus:
             return true;
     }

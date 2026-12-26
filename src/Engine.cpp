@@ -356,38 +356,41 @@ bool Engine::startRow(const std::string& path, engineproto::Reply& r) {
     return true;
 }
 
-void Engine::playNamed(const std::string& text, engineproto::Reply& r) {
+// `start` false: the rows are added and nothing else happens (Cmd::PlaylistAdd).
+void Engine::playNamed(const std::string& text, engineproto::Reply& r, bool start) {
     namespace fs = std::filesystem;
     using engineproto::Result;
     auto refuse = [&](const char* why) { r.result = Result::Refused; r.message = why; };
     auto startAt = [&](std::size_t row) {
-        if (row == std::string::npos || !playlist_.selectAt(row)) { refuse("nothing to play"); return; }
+        if (row == std::string::npos) { refuse("nothing to play"); return; }
+        if (!start) return;                                       // added; that was all that was asked
+        if (!playlist_.selectAt(row)) { refuse("nothing to play"); return; }
         r.row_changed = true;
         const std::string p = playlist_.currentPath().value_or("");
         if (isStreamPath(p)) { audio_.play(p); return; }          // connects in the background
         if (audio_.cdMode()) audio_.closeCD();
         if (!audio_.play(p)) refuse("it can not be played");
     };
-    if (isStreamPath(text)) { startAt(playlist_.addStream(text, PlaylistManager::streamLabel(text))); return; }
+    if (isStreamPath(text)) { startAt(edit_.addStream(text, PlaylistManager::streamLabel(text))); return; }
     if (isCDTrackPath(text)) { refuse("a CD track is played from the drive list"); return; }
     if (cue::isCuePath(text)) {
         cue::VirtualTrack vt;
         if (!cue::resolve(text, vt) || !vt.playable) { refuse("that cue track can not be played"); return; }
-        startAt(playlist_.addTrack(text));
+        startAt(edit_.addTrack(text));
         return;
     }
     std::error_code ec;
     const fs::path p = cue::detail::toFsPath(text);
     if (fs::is_directory(p, ec) && !ec) {
         const std::size_t before = playlist_.size();
-        playlist_.addDirectory(text);
+        edit_.addDirectory(text);
         if (playlist_.size() == before) { refuse("nothing new to play in that folder"); return; }
         startAt(before);
         return;
     }
     if (!fs::is_regular_file(p, ec) || ec) { refuse("no such file"); return; }
     if (cue::isSheetFile(text)) {
-        const std::size_t first = playlist_.addCueAlbum(text);
+        const std::size_t first = edit_.addCueAlbum(text);
         if (first == std::string::npos) { refuse("no playable track in that cue sheet"); return; }
         startAt(first);
         return;
@@ -395,13 +398,13 @@ void Engine::playNamed(const std::string& text, engineproto::Reply& r) {
     const std::string ext = audioext::extensionOf(text);
     if (ext == ".m3u" || ext == ".m3u8" || ext == ".pls" || ext == ".xspf") {
         const std::size_t before = playlist_.size();
-        playlist_.loadPlaylist(text);
+        edit_.loadPlaylist(text);
         if (playlist_.size() == before) { refuse("nothing new to play in that playlist"); return; }
         startAt(before);
         return;
     }
     if (!PlaylistManager::isSupportedAudio(text)) { refuse("not something that can be played"); return; }
-    startAt(playlist_.addTrack(text));
+    startAt(edit_.addTrack(text));
 }
 
 void Engine::queueNamed(const std::string& text, engineproto::Reply& r) {
@@ -478,7 +481,27 @@ engineproto::Reply Engine::execute(const engineproto::Command& c) {
         case Cmd::VolumeBy:   audio_.adjustVolume((float)(c.number / 100.0)); break;
         case Cmd::SetShuffle: playlist_.setShuffle(c.flag); break;
         case Cmd::SetRepeat:  playlist_.setRepeat(c.index == 1 ? RepeatMode::One : c.index == 2 ? RepeatMode::All : RepeatMode::Off); break;
-        case Cmd::Play:       playNamed(c.text, r); break;
+        case Cmd::Play:
+            if (c.flag) edit_.clear();                            // "play this", not "play this as well"
+            playNamed(c.text, r, /*start=*/true);
+            // The play count goes by the number of the row, and after "play
+            // this" the row is the first one again: the same number would look
+            // like the same row, and the new play would not be counted. So a
+            // source that started is a row nobody has seen yet. One that was
+            // refused is no play, and the emptied list must not be read as a
+            // move to another row either (it would count the file that was
+            // loaded before).
+            if (c.flag) {
+                if (r.result == Result::Ok && r.row_changed) services_.rowMovedTo(-1);
+                else                                         services_.rowMoved();
+            }
+            break;
+        case Cmd::PlaylistAdd:    playNamed(c.text, r, /*start=*/false); break;
+        case Cmd::PlaylistRemove:
+            if ((std::size_t)c.index >= playlist_.size()) { r.result = Result::Refused; r.message = "no such row"; }
+            else edit_.removeAt((std::size_t)c.index);
+            break;
+        case Cmd::PlaylistClear:  edit_.clear(); break;
         case Cmd::PlayRow: {
             // Enter on a row, moved from the UI. Unlike next it closes no CD
             // first: starting a file leaves CD mode by itself.

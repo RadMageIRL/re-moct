@@ -669,6 +669,8 @@ int main() {
         CHECK(pos() < 24.0);
         cmd({ Cmd::SeekTo, "", 5.5 }); Sleep(300);
         CHECK(pos() < 8.0);                                     // once means once: a seek back is not undone
+        cmd({ Cmd::SeekTo, "", 0.5 }); Sleep(300);
+        CHECK(pos() < 3.0);                                     // not even one to the very beginning, where the first look was made
         // Stopped near the end: finished, so the next time starts at the beginning.
         cmd({ Cmd::SeekTo, "", 30.0 }); Sleep(300);
         cmd({ Cmd::Stop });
@@ -683,8 +685,10 @@ int main() {
         // A place chosen by hand wins over a remembered one.
         { Engine::Guard g(engine); ledger.book[BOOK] = 25.0; engine.services().bookChosen(BOOK); }
         CHECK(cmd({ Cmd::PlayRow, "", 0.0, 3 }).started);
+        Sleep(300);
+        CHECK(pos() < 3.0);                                     // the engine does not go to 25 by itself this time
         cmd({ Cmd::SeekTo, "", 10.0 }); Sleep(700);
-        CHECK(pos() > 9.5 && pos() < 14.0);                     // not carried off to 25
+        CHECK(pos() > 9.5 && pos() < 14.0);                     // and the place chosen by hand stays
         // Something else plays: the book's place is written without a stop.
         CHECK(cmd({ Cmd::PlayRow, "", 0.0, 0 }).started);
         CHECK(until([&] { return lastSet() > 9.5 && lastSet() < 14.0; }, 2000));
@@ -795,8 +799,14 @@ int main() {
         }
         CHECK(notices() == std::vector<std::string>{ "" });
         // Started again and a place chosen by hand at once: no seek to the remembered one.
-        CHECK(episode(EPL, "ep-long"));
-        { Engine::Guard g(engine); engine.services().episodeChosen(); }
+        // (Start, mark and choice under one hold of the lock, as the UI does them:
+        // otherwise the clock may look in between and seek, which is what it should do.)
+        {
+            Engine::Guard g(engine);
+            CHECK(engine.execute({ Cmd::PlayPath, EPL }).started);
+            engine.services().markEpisode(EPL, "ep-long");
+            engine.services().episodeChosen();
+        }
         Sleep(700);
         CHECK(pos() < 3.0);
         // Stopped near its end: heard, and it starts over the next time.
@@ -974,6 +984,37 @@ int main() {
             engine.edit().clear();
             CHECK(view.empty());
             CHECK(engine.edit().edits() >= 20);
+        }
+        // "Play this" (the command line's play with a source) empties the list
+        // first, so the new row has the number the old one had. It is a play
+        // all the same, every time. A source that is refused is none, and it
+        // does not count the file that was loaded before either.
+        {
+            auto last = [&] { Engine::Guard g(engine); return counts.plays.empty() ? std::string() : counts.plays.back(); };
+            const std::size_t n0 = plays();
+            engineproto::Command p{ Cmd::Play, A }; p.flag = true;
+            CHECK(cmd(p).result == engineproto::Result::Ok); settled();
+            CHECK(plays() == n0 + 1 && last() == A);
+            p.text = B;
+            CHECK(cmd(p).result == engineproto::Result::Ok); settled();
+            CHECK(plays() == n0 + 2 && last() == B);              // row 0 again, and counted
+            CHECK(cmd({ Cmd::PlaylistAdd, A }).result == engineproto::Result::Ok);
+            CHECK(cmd({ Cmd::PlayRow, "", 0.0, 1 }).started); settled();
+            CHECK(plays() == n0 + 3 && last() == A);              // an ordinary move to another row
+            p.text = "eng_no_such_file.wav";
+            CHECK(cmd(p).result == engineproto::Result::Refused); settled();
+            CHECK(plays() == n0 + 3);                             // refused: nothing counted, not the file before it either
+            { Engine::Guard g(engine); CHECK(view.empty()); }
+            // A station row is no play of the file that is still loaded: the list
+            // moves to it (past the gate, so the move is seen) and nothing is counted.
+            {
+                Engine::Guard g(engine);
+                CHECK(engine.edit().addTrack(B) == 0);
+                const std::size_t station = engine.edit().addStream("http://127.0.0.1:9/none", "RADIO: none");
+                CHECK(station == 1 && pl.selectAt(station));
+                CHECK(!am.currentTrack().path.empty());           // a file is loaded, and it is not what the row says
+            }
+            settled(); CHECK(plays() == n0 + 3);
         }
         cmd({ Cmd::Stop });
         engine.stopClock();

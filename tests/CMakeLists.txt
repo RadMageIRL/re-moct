@@ -736,6 +736,56 @@ if(WIN32)
         ${WAVPACK_LIB} wininet winmm ole32)
     add_test(NAME engine_clock_test COMMAND engine_clock_test)
     set_tests_properties(engine_clock_test PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+    # engine_server_test (experimental-detachengine, B3): the same engine, reached by
+    # clients over the system's local endpoint in the format of EngineWire.h.
+    add_executable(engine_server_test
+        engine_server_test.cpp
+        ${CMAKE_SOURCE_DIR}/src/Engine.cpp
+        ${CMAKE_SOURCE_DIR}/src/PlaybackServices.cpp
+        ${CMAKE_SOURCE_DIR}/src/EngineServer.cpp
+        ${CMAKE_SOURCE_DIR}/src/platform/win/LocalEndpointWin.cpp
+        ${CMAKE_SOURCE_DIR}/src/AudioManager.cpp
+        # P3 product-path block: the real PlaylistManager drives the repeat/queue
+        # decisions exactly as main.cpp's callbacks do (TagLib already linked).
+        ${CMAKE_SOURCE_DIR}/src/PlaylistManager.cpp
+        # stream-record R1: AudioManager owns the capture engine (the tap's
+        # teardown ordering lives inside AudioManager), so this target carries
+        # the recorder + its two encoders. Inert here - nothing arms it.
+        ${CMAKE_SOURCE_DIR}/src/StreamRecorder.cpp
+        ${CMAKE_SOURCE_DIR}/src/MuxWriter.cpp
+        ${CMAKE_SOURCE_DIR}/src/Mp3Encoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/OpusRipEncoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/M4aEncoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/LocalFileSource.cpp
+        ${CMAKE_SOURCE_DIR}/src/PluginSource.cpp
+        ${CMAKE_SOURCE_DIR}/src/PluginHostServices.cpp
+        ${CMAKE_SOURCE_DIR}/src/PluginHost.cpp
+        ${CMAKE_SOURCE_DIR}/src/platform/win/PluginLoaderWin.cpp
+        ${CMAKE_SOURCE_DIR}/src/CDSource.cpp
+        ${CMAKE_SOURCE_DIR}/src/AacDecoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/OpusDecoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/WavPackDecoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/VorbisDecoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/CustomBackends.cpp
+        ${CMAKE_SOURCE_DIR}/src/Mp4Chapters.cpp
+        ${CMAKE_SOURCE_DIR}/src/Log.cpp
+        ${CMAKE_SOURCE_DIR}/src/platform/win/HttpWinInet.cpp
+        ${CMAKE_SOURCE_DIR}/src/platform/win/CdIoWin.cpp
+    )
+    target_include_directories(engine_server_test PRIVATE
+        ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib
+        ${FDKAAC_INCLUDE} ${OPUS_INCLUDE} ${OPUS_INCLUDE}/opus ${WAVPACK_INCLUDE}
+        ${TAGLIB_INCLUDE_DIRS})
+    target_compile_definitions(engine_server_test PRIVATE UNICODE _UNICODE)
+    target_include_directories(engine_server_test PRIVATE
+        ${LAME_INCLUDE} ${EBUR128_INCLUDE})   # stream-record R1: recorder deps
+    target_link_libraries(engine_server_test PRIVATE
+        ${TAGLIB_LIBRARIES} ${FDKAAC_LIB} ${OPUSENC_LIB} ${OPUSFILE_LIB} ${OPUS_LIB}
+        ${VORBISFILE_LIB} ${VORBIS_LIB} ${OGG_LIB}
+        ${LAME_LIB} ${EBUR128_LIB}            # stream-record R1: recorder deps
+        ${WAVPACK_LIB} wininet winmm ole32 advapi32)
+    add_test(NAME engine_server_test COMMAND engine_server_test)
+    set_tests_properties(engine_server_test PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77)
 endif()
 
 # ── Phase 4 slice (a) - the plugin C-ABI: freeze the contract against a
@@ -975,6 +1025,27 @@ add_test(NAME engine_protocol_test COMMAND engine_protocol_test)
 add_executable(scrobble_rule_test scrobble_rule_test.cpp)
 target_include_directories(scrobble_rule_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 add_test(NAME scrobble_rule_test COMMAND scrobble_rule_test)
+
+# engine_wire_test (experimental-detachengine): the engine protocol on a byte
+# stream (EngineWire.h): frames, and the six kinds of message in them. Whatever
+# bytes arrive must be refused with a reason and without a throw. Header-only.
+add_executable(engine_wire_test engine_wire_test.cpp)
+target_include_directories(engine_wire_test PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib)
+add_test(NAME engine_wire_test COMMAND engine_wire_test)
+
+# local_endpoint_test (experimental-detachengine, B3): the engine's own endpoint on
+# the system it is built for: one listener per name, the current user only, no
+# waiting for ever, a name that can be taken again.
+if(WIN32)
+    set(LOCAL_ENDPOINT_IMPL ${CMAKE_SOURCE_DIR}/src/platform/win/LocalEndpointWin.cpp)
+else()
+    set(LOCAL_ENDPOINT_IMPL ${CMAKE_SOURCE_DIR}/src/platform/linux/LocalEndpointUnix.cpp)
+endif()
+add_executable(local_endpoint_test local_endpoint_test.cpp ${LOCAL_ENDPOINT_IMPL})
+target_include_directories(local_endpoint_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(local_endpoint_test PRIVATE $<$<PLATFORM_ID:Linux>:pthread> $<$<PLATFORM_ID:Windows>:advapi32>)
+add_test(NAME local_endpoint_test COMMAND local_endpoint_test)
+set_tests_properties(local_endpoint_test PROPERTIES TIMEOUT 120)
 
 # cue_playback_test: the resolver (CueResolve.h) and the region in the SHIPPING
 # LocalFileSource, on generated audio whose samples are a counter, so a

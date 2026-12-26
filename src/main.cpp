@@ -26,12 +26,23 @@
 #include "Engine.h"
 #include "ConfigStore.h"
 #include "ScrobbleSender.h"
+#include "EngineServer.h"       // experimental-detachengine: the engine, reachable by other processes of this user
+#include "EngineCli.h"          // experimental-detachengine: the command line as a client of a running engine
+#include "core/ILocalEndpoint.h"
+#include "Log.h"
+#include <atomic>
+#include <chrono>
+#include <thread>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/types.h>
+#endif
 #include "Config.h"
 #include "StringUtils.h"
 #include "Version.h"
 #include "CueResolve.h"   // cue sheets: settings and the .cue operand
 #ifdef __linux__
-#include "Log.h"
 #include "TlsChain.h"
 #endif
 #ifdef _WIN32
@@ -62,8 +73,11 @@ static const char* const kUsage =
     "Options:\n"
     "  -h, --help     show this message and exit\n"
     "  -V, --version  show the version and exit\n"
+    "  --daemon       (experimental) run the playback engine with no window and no terminal,\n"
+    "                 and return when it listens; --foreground with it: stay in this terminal\n"
     "\n"
-    "Press ? inside RE-MOCT for the key bindings.\n";
+    "Press ? inside RE-MOCT for the key bindings.\n"
+    "\n";
 
 #ifdef _WIN32
 // THE AppUserModelID string - used for BOTH the shortcut stamp and the process call.
@@ -205,6 +219,101 @@ static void handle_sigsegv(int sig) {
     std::raise(sig);
 }
 
+// ── The engine with no UI (experimental-detachengine) ──────────────────────
+static std::atomic<bool> g_stop { false };       // the system asked the engine to end
+
+#ifdef _WIN32
+static BOOL WINAPI onConsoleEvent(DWORD) { g_stop.store(true); return TRUE; }
+static void installStopSignals() { SetConsoleCtrlHandler(onConsoleEvent, TRUE); }
+static void reportReady(int, const char*) {}
+
+// Starts this program again as an engine with no window and no console, and
+// waits until it listens. The exit code of the starting process.
+static int detachDaemon(int argc, char* argv[], int&) {
+    std::string why;
+    if (core::connectLocal(enginecli::endpointName(REMOCT_IPC_PREFIX), why)) {
+        std::cerr << "remoct-x: an engine is already running\n";
+        return enginecli::kAlreadyRunning;
+    }
+    wchar_t self[MAX_PATH * 4];
+    const DWORD n = GetModuleFileNameW(nullptr, self, MAX_PATH * 4);
+    if (n == 0 || n >= MAX_PATH * 4) { std::cerr << "remoct-x: the program's own path can not be read\n"; return EXIT_FAILURE; }
+    std::wstring cmd = L"\"" + std::wstring(self) + L"\" --daemon --foreground";
+    for (int i = 1; i < argc; ++i) {
+        const std::string a(argv[i]);
+        if (a == "--daemon" || a == "--foreground") continue;
+        cmd += L" \"" + utf8_to_wide(a) + L"\"";
+    }
+    STARTUPINFOW si{}; si.cb = sizeof si;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(self, cmd.data(), nullptr, nullptr, FALSE,
+                        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        std::cerr << "remoct-x: the engine could not be started (error " << GetLastError() << ")\n";
+        return EXIT_FAILURE;
+    }
+    int rc = EXIT_FAILURE;
+    for (int i = 0; i < 150; ++i) {                                  // fifteen seconds
+        if (core::connectLocal(enginecli::endpointName(REMOCT_IPC_PREFIX), why)) { rc = 0; break; }
+        if (WaitForSingleObject(pi.hProcess, 100) == WAIT_OBJECT_0) {  // it ended before it listened
+            DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
+            std::cerr << "remoct-x: the engine ended while starting (exit code " << code << ")\n";
+            rc = code == (DWORD)enginecli::kAlreadyRunning ? enginecli::kAlreadyRunning : EXIT_FAILURE;
+            break;
+        }
+    }
+    if (rc == EXIT_FAILURE && WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0)
+        std::cerr << "remoct-x: the engine was started and does not listen yet\n";
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return rc;
+}
+#else
+static void onStopSignal(int) { g_stop.store(true); }
+static void installStopSignals() {
+    std::signal(SIGTERM, onStopSignal);
+    std::signal(SIGINT,  onStopSignal);
+    std::signal(SIGHUP,  SIG_IGN);              // the terminal it was started from may go away
+    std::signal(SIGPIPE, SIG_IGN);
+}
+// The detached engine tells the process that started it how it went.
+static void reportReady(int fd, const char* word) {
+    if (fd < 0) return;
+    ssize_t n = ::write(fd, word, std::strlen(word)); (void)n;
+    ::close(fd);
+}
+
+// Makes this process two: the one that was started returns its exit code here
+// when the other, detached from the terminal, has said that it listens. The
+// detached one returns -1 and goes on as the engine, with `ready_fd` to report
+// on. Nothing has been started yet at this point (no thread, no device), which
+// is what makes this safe.
+static int detachDaemon(int, char*[], int& ready_fd) {
+    int fds[2];
+    if (::pipe(fds) != 0) { std::cerr << "remoct-x: no pipe\n"; return EXIT_FAILURE; }
+    const pid_t pid = ::fork();
+    if (pid < 0) { std::cerr << "remoct-x: the engine could not be started\n"; return EXIT_FAILURE; }
+    if (pid == 0) {
+        ::close(fds[0]);
+        ::setsid();                               // no terminal of its own any more
+        const int nul = ::open("/dev/null", O_RDWR);
+        if (nul >= 0) { ::dup2(nul, 0); ::dup2(nul, 1); ::dup2(nul, 2); if (nul > 2) ::close(nul); }
+        ::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+        ready_fd = fds[1];
+        return -1;
+    }
+    ::close(fds[1]);
+    char word[16] = {0};
+    pollfd p{}; p.fd = fds[0]; p.events = POLLIN;
+    ssize_t n = 0;
+    if (::poll(&p, 1, 20000) > 0) n = ::read(fds[0], word, sizeof word - 1);
+    ::close(fds[0]);
+    const std::string w(word, n > 0 ? (std::size_t)n : 0);
+    if (w == "ok") return 0;
+    if (w == "running") { std::cerr << "remoct-x: an engine is already running\n"; return enginecli::kAlreadyRunning; }
+    std::cerr << "remoct-x: the engine did not start" << (w.empty() ? "" : " (" + w + ")") << "\n";
+    return EXIT_FAILURE;
+}
+#endif
+
 int main(int argc, char* argv[]) {
     // Informational flags are answered FIRST, before any initialisation: they must
     // print to a plain stdout and exit, never opening an audio device, stamping the
@@ -219,12 +328,62 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         if (arg == "--help" || arg == "-h") {
-            std::cout << kUsage;
+            std::cout << kUsage << enginecli::usage();
             return 0;
         }
     }
 
-    win32_console_init();
+    // ── A command to a running engine? Then this process is no player. ──────
+    // (experimental-detachengine, the command line client: EngineCli.h)
+    if (argc > 1 && enginecli::isClientCommand(argv[1]))
+        return enginecli::run(argc, argv, enginecli::endpointName(REMOCT_IPC_PREFIX), REMOCT_VERSION);
+
+    // ── --daemon: the engine with no UI ─────────────────────────────────────
+    bool daemon_mode = false, daemon_foreground = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg(argv[i]);
+        if (arg == "--daemon")     daemon_mode = true;
+        if (arg == "--foreground") daemon_foreground = true;
+    }
+    int ready_fd = -1;                       // where a detached engine says that it listens (Linux)
+    if (daemon_mode && !daemon_foreground) {
+        const int rc = detachDaemon(argc, argv, ready_fd);
+        if (rc >= 0) return rc;              // this was the process that started it: its work is done
+        // (Linux only: this is the detached child, and it goes on as the engine.)
+    }
+
+    // ── The endpoint first: it says at once whether an engine of this user runs.
+    // One engine per user. A second player would write the same settings and
+    // open a second audio session; it is told so and ends before it has touched
+    // anything. REMOCT_X_NO_ENDPOINT=1 runs without an endpoint, as before.
+    const std::string endpoint = enginecli::endpointName(REMOCT_IPC_PREFIX);
+    std::unique_ptr<core::ILocalListener> listener;
+    {
+        const char* off = std::getenv("REMOCT_X_NO_ENDPOINT");
+        core::ListenResult lr = core::ListenResult::Failed; std::string lwhy;
+        if (!(off && *off && std::string(off) != "0")) {
+            listener = core::listenLocal(endpoint, lr, lwhy);
+            if (!listener && lr == core::ListenResult::AlreadyRunning) {
+                reportReady(ready_fd, "running");
+                std::cerr << "RE-MOCT-X is already running for this user (an engine listens at "
+                          << core::localEndpointPath(endpoint) << ").\n"
+                             "Talk to it with: remoct-x status, remoct-x pause, remoct-x queue list ...\n"
+                             "End it with:     remoct-x shutdown\n";
+                return enginecli::kAlreadyRunning;
+            }
+            if (!listener && daemon_mode) {
+                reportReady(ready_fd, "failed");
+                std::cerr << "remoct-x: the engine's endpoint can not be opened: " << lwhy << "\n";
+                return EXIT_FAILURE;
+            }
+            if (!listener) Log::write("engine", "no endpoint: " + lwhy);
+        } else if (daemon_mode) {
+            std::cerr << "remoct-x: --daemon needs the endpoint (REMOCT_X_NO_ENDPOINT is set)\n";
+            return EXIT_FAILURE;
+        }
+    }
+
+    if (!daemon_mode) win32_console_init();   // the engine alone needs no shortcut, no media identity, no console setup
 #ifdef __linux__
     tlschain::logTo() = +[](const std::string& s) { Log::write("tls", s); };
 #endif
@@ -301,10 +460,14 @@ int main(int argc, char* argv[]) {
         // the store and sends through this sender; a client has neither.
         engine.services().attachStore(&store);
         engine.services().send = services::accountSender(store);
+        // Other processes of this user reach the engine through this. Declared
+        // after the engine and before any UI: it outlives the UI.
+        EngineServer server(engine, playlist, REMOCT_VERSION, "remoct-x");
 
         // ── Command-line args ─────────────────────────────────────────────
         for (int i = 1; i < argc; ++i) {
             std::string arg(argv[i]);
+            if (arg == "--daemon" || arg == "--foreground") continue;     // not something to play
             if (PlaylistManager::isSupportedAudio(arg))
                 playlist.addTrack(arg);
             else if (cue::isSheetFile(arg)) {
@@ -318,60 +481,113 @@ int main(int argc, char* argv[]) {
                 playlist.addDirectory(arg);
         }
 
-        // ── Start UI ──────────────────────────────────────────────────────
-        UIManager ui(playlist, audio, config,
-                     config.last_dir.empty() ? "" : config.last_dir);
-        g_ui    = &ui;
-        ui.attachEngine(&engine);
-        // Whatever ends this scope, the clock stops and forgets the UI before the
-        // UI is destroyed (declared after it, so destroyed first).
-        struct ClockScope {
-            Engine& e;
-            ~ClockScope() {
-                e.stopClock();
-                e.on_track_replayed = nullptr; e.cd_reopen = nullptr;
+        // What is written at the end of a run, and by the engine with no UI now and
+        // then while it runs (it may be ended without a word).
+        auto writeSession = [&](const std::string& last_dir) {
+            config.last_dir         = last_dir;
+            config.volume           = audio.volume();
+            config.repeat_mode      = (int)playlist.repeatMode();
+            config.shuffle          = playlist.shuffle();
+            // toast_enabled is toggled in-place via UIManager's config reference, so
+            // it is already current here - no copy needed.
+            config.eq_enabled       = audio.eqEnabled();
+            for (int b = 0; b < AudioManager::EQ_BANDS; ++b)
+                config.eq_gains[b]  = audio.getEqGain(b);
+            config.playlist_current = playlist.current();
+            config.playlist_paths.clear();
+            for (const auto& e : playlist.entries()) {
+                if (isCDTrackPath(e.path)) continue;
+                config.playlist_paths.push_back(e.path);
             }
-        } clock_scope { engine };
-        // The engine's own clock. REMOCT_X_CLOCK=off leaves it off: the engine is
-        // then driven by the UI loop alone, as the program was before step B2a.
-        {
-            const char* ck = std::getenv("REMOCT_X_CLOCK");
-            if (!(ck && std::string(ck) == "off")) engine.startClock();
+            // If we exited during CD playback the saved index would be CD-relative.
+            // Reset to 0 so next launch starts from beginning of file playlist.
+            if (config.playlist_current >= config.playlist_paths.size())
+                config.playlist_current = 0;
+            config.save();
+        };
+
+        // What both ways of running write at their end.
+        std::string last_dir_at_exit = config.last_dir;
+
+        if (daemon_mode) {
+            // ── The engine alone ─────────────────────────────────────────────
+            // No UI is made. The engine's own clock does everything that has to
+            // happen while music plays; the server lets this user's other
+            // processes say what should play. It ends when a client asks for it
+            // (remoct-x shutdown) or when it is told to by the system.
+            if (listener) server.start(std::move(listener), core::localEndpointPath(endpoint));
+            engine.startClock();
+            installStopSignals();
+            Log::write("engine", "running with no UI");
+            reportReady(ready_fd, "ok");
+            // The session is also written while it runs, when the playlist, the row or
+            // a mode changed and half a minute has passed: an engine that is killed
+            // loses at most that.
+            auto signature = [&] {
+                return std::to_string(playlist.contentRevision()) + "/" + std::to_string(playlist.current()) + "/"
+                     + std::to_string(playlist.size()) + "/" + std::to_string((int)playlist.repeatMode()) + "/"
+                     + std::to_string(playlist.shuffle()) + "/" + std::to_string((int)(audio.volume() * 100.0f + 0.5f));
+            };
+            std::string written; { Engine::Guard g(engine); written = signature(); }
+            auto last_write = std::chrono::steady_clock::now();
+            while (!g_stop.load() && !server.shutdownRequested()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                if (std::chrono::steady_clock::now() - last_write < std::chrono::seconds(30)) continue;
+                last_write = std::chrono::steady_clock::now();
+                Engine::Guard g(engine);
+                const std::string now = signature();
+                if (now != written) { written = now; writeSession(config.last_dir); Log::write("engine", "session written"); }
+            }
+            Log::write("engine", g_stop.load() ? "told to end by the system" : "told to end by a client");
+            server.stop();
+            engine.stopClock();
+            {
+                Engine::Guard g(engine);
+                engine.services().flushBook();       // where a book or an episode is, if one plays
+                engine.services().flushEpisode();
+                audio.stop();
+            }
+        } else {
+            // ── Start UI ──────────────────────────────────────────────────────
+            UIManager ui(playlist, audio, config,
+                         config.last_dir.empty() ? "" : config.last_dir);
+            g_ui    = &ui;
+            ui.attachEngine(&engine);
+            if (listener) server.start(std::move(listener), core::localEndpointPath(endpoint));
+            ui.quit_requested = [&server] { return server.shutdownRequested(); };   // remoct-x shutdown ends this player too
+            // Whatever ends this scope, the clock stops and forgets the UI before the
+            // UI is destroyed (declared after it, so destroyed first).
+            struct ClockScope {
+                Engine& e;
+                ~ClockScope() {
+                    e.stopClock();
+                    e.on_track_replayed = nullptr; e.cd_reopen = nullptr;
+                }
+            } clock_scope { engine };
+            // The engine's own clock. REMOCT_X_CLOCK=off leaves it off: the engine is
+            // then driven by the UI loop alone, as the program was before step B2a.
+            {
+                const char* ck = std::getenv("REMOCT_X_CLOCK");
+                if (!(ck && std::string(ck) == "off")) engine.startClock();
+            }
+            g_audio = &audio;
+            std::signal(SIGSEGV, handle_sigsegv);
+
+            // NOTE deliberately NO custom SIGWINCH handler: ncursesw installs its
+            // own at initscr(), which is what turns a terminal resize into
+            // KEY_RESIZE through getch() - the resize path UIManager already
+            // handles (KEY_RESIZE → relayout). Installing ours DISPLACED that
+            // handler, so ncurses never learned the new size and redraws happened
+            // at the stale geometry (the Dos-found resize bug on the Debian VM).
+
+            ui.run();
+            server.stop();        // run() has given the lock up: the clients are told goodbye
+            engine.stopClock();   // nothing ticks while the settings are saved
+            last_dir_at_exit = ui.currentDir();
         }
-        g_audio = &audio;
-        std::signal(SIGSEGV, handle_sigsegv);
 
-        // NOTE deliberately NO custom SIGWINCH handler: ncursesw installs its
-        // own at initscr(), which is what turns a terminal resize into
-        // KEY_RESIZE through getch() - the resize path UIManager already
-        // handles (KEY_RESIZE → relayout). Installing ours DISPLACED that
-        // handler, so ncurses never learned the new size and redraws happened
-        // at the stale geometry (the Dos-found resize bug on the Debian VM).
-
-        ui.run();
-        engine.stopClock();   // run() has given the lock up; nothing ticks while the settings are saved
-
-        // ── Save config on exit ───────────────────────────────────────────
-        config.last_dir         = ui.currentDir();
-        config.volume           = audio.volume();
-        config.repeat_mode      = (int)playlist.repeatMode();
-        config.shuffle          = playlist.shuffle();
-        // toast_enabled is toggled in-place via UIManager's config reference, so
-        // it is already current here - no copy needed.
-        config.eq_enabled       = audio.eqEnabled();
-        for (int b = 0; b < AudioManager::EQ_BANDS; ++b)
-            config.eq_gains[b]  = audio.getEqGain(b);
-        config.playlist_current = playlist.current();
-        config.playlist_paths.clear();
-        for (const auto& e : playlist.entries()) {
-            if (isCDTrackPath(e.path)) continue;
-            config.playlist_paths.push_back(e.path);
-        }
-        // If we exited during CD playback the saved index would be CD-relative.
-        // Reset to 0 so next launch starts from beginning of file playlist.
-        if (config.playlist_current >= config.playlist_paths.size())
-            config.playlist_current = 0;
-        config.save();
+        // ── Save config on exit ─────────────────────────────────────────────
+        writeSession(last_dir_at_exit);
 
     } catch (const std::exception& ex) {
         endwin();

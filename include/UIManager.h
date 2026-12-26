@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <memory>
 class Engine;                    // Engine.h
 class PlaylistEdit;
@@ -74,6 +75,8 @@ public:
     // once, before run(). The UI holds the engine's lock for all of its loop
     // except the wait for a key.
     void attachEngine(Engine* e);
+    // Asked once per pass of the loop: has somebody outside told the program to end?
+    std::function<bool()> quit_requested;
     void transport(engineproto::Cmd c, double number = 0.0, int index = -1, bool flag = false);
     PlaylistEdit& edit();        // every change to the playlist and the queue: the engine's gate
     std::optional<std::string> playRow(std::size_t row);

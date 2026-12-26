@@ -143,7 +143,7 @@ private:
     void onTrackEnd();                           // a track ended: account, or start the next
     void playPath(const std::string& path);
     bool startRow(const std::string& path, engineproto::Reply& r);   // a playlist or queue row, CD rows through cd_reopen
-    void playNamed(const std::string& text, engineproto::Reply& r);
+    void playNamed(const std::string& text, engineproto::Reply& r, bool start);
     void queueNamed(const std::string& text, engineproto::Reply& r);
     std::mutex                       q_mtx_;          // only for the command queue, never held with work
     std::deque<engineproto::Command> q_;

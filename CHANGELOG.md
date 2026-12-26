@@ -5,6 +5,44 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0-dev.1-x.detach.2] - experimental, not released
+
+**An experiment on a branch of its own (`experimental-detachengine`). It is not part of the
+1.7.0 development line, it is not a release candidate, and nothing of it is in `dev` or `main`.**
+The program is called `remoct-x` and keeps everything under names of its own, so that it can
+stand beside an installed RE-MOCT. What it is and how far it goes is in `docs/detach-engine.md`.
+
+### Added (experimental)
+
+- **The playback engine has a clock of its own.** What has to happen while music plays (the next
+  track, counting a listen, remembering where a book was left) no longer waits for the terminal's
+  key loop. A terminal that stands still does not lose a scrobble any more.
+- **The engine with no UI:** `remoct-x --daemon`. It plays with no window and no terminal, and
+  survives the terminal it was started from.
+- **A command line:** `remoct-x status`, `play`, `pause`, `next`, `seek`, `volume`, `queue ...`,
+  `shutdown` and others talk to the engine that is running for this user. Predictable exit codes,
+  `--json` for `status` and `queue list`.
+- **An attached view:** `remoct-x attach` shows what plays and the playlist in a terminal and has
+  the transport keys. Leaving it does not stop the music. It is a small view, not the RE-MOCT
+  interface.
+- A local endpoint for all of this: a named pipe on Windows, a Unix socket on Linux, for the
+  current user only, with nothing on a network. One engine per user.
+
+### Changed (experimental)
+
+- Inside the player nothing is meant to behave differently. The engine was separated from the
+  interface step by step: every start, every transport key and every change to the playlist goes
+  through the engine now, and scrobbling, play counts, resume positions, the sleep timer and the
+  recorder's title feed are done by the engine.
+- A second `remoct-x` for the same user is told that one is running and ends. (An installed
+  RE-MOCT is not affected: it is another program under another name.)
+
+### Not in it
+
+- The full interface can not attach to an engine in another process. Quitting the player stops
+  the music, as always.
+- With no UI there is no OS media card, no media keys, no Discord and no CD.
+
 ## [1.7.0-dev.1] - not released
 
 A development candidate. It is not a release: there is no tag, no package and no download for

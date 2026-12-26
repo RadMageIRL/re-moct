@@ -42,6 +42,7 @@ public:
                            int duration_sec)                                    { ++edits_; return pl_.addCDTrack(fake_path, title, duration_sec); }
     std::size_t addCueAlbum(const std::string& container, int* added = nullptr) { ++edits_; return pl_.addCueAlbum(container, added); }
     void        addDirectoryAsync(const std::string& dir_path)                  { ++edits_; pl_.addDirectoryAsync(dir_path); }
+    void        addDirectory(const std::string& dir_path)                       { ++edits_; pl_.addDirectory(dir_path); }
     int         loadPlaylist(const std::string& path)                           { ++edits_; return pl_.loadPlaylist(path); }
 
     // ── Rows: removing, moving, renaming ─────────────────────────────────────

@@ -35,7 +35,8 @@ for a key, then the work). There is no place to cut that with one stroke. So the
 3. Commands and events, in the same process, until the UI needs nothing else for transport
    (done: every start, every transport key, every change to the playlist and the queue; see
    below).
-4. Only then a local transport (named pipe, Unix socket), the command line, attach and detach.
+4. Only then a local transport (named pipe, Unix socket), the command line, attach and detach
+   (built: see "Other processes" below; the attached view is a small one, and why is said there).
 
 Each step leaves a program that passes the whole test suite and behaves as before when
 used standalone.
@@ -208,17 +209,155 @@ installation. Every name it uses on the machine is defined once, in `include/App
 
 It reads no settings of a normal installation and writes none.
 
+## Other processes: the endpoint, the wire, the command line, the attached view
+
+```text
+remoct-x (player)        remoct-x attach      remoct-x pause, status, queue ...
+  UI + engine in one         a view               one command, one answer
+  process, as always           |                         |
+        |                      +------------+------------+
+        |                                   |
+        +---- the engine's endpoint: a named pipe (Windows), a Unix socket (Linux)
+                                            |
+                              remoct-x --daemon: the engine with no UI
+```
+
+### The endpoint (`include/core/ILocalEndpoint.h`)
+
+| | Windows | Linux |
+|---|---|---|
+| Where | `\\.\pipe\remoct-x-<16 hex digits made from the user's SID>` | `$XDG_RUNTIME_DIR/remoct-x/engine.sock`, else `/tmp/remoct-x-<uid>/engine.sock` |
+| The current user only | the pipe names this user as owner and gives access to this user alone, nothing inherited; a client looks at the owner of what it connected to before it says anything | the folder is made 0700 and must be a real folder of this user's with no access for others (a link is not followed); the socket is 0600; both sides ask the kernel who the other is |
+| Nothing on a network | the pipe rejects remote clients | a Unix socket has no network form |
+| One engine | the first instance of the pipe can be created once | a lock file is held for as long as the engine lives |
+| A stale endpoint | none: a pipe dies with its process | a socket nobody holds the lock for is removed by the next engine |
+
+There is one engine per user. A second engine, and a second player, is told that one is
+running and ends with exit code 4 before it has opened a device, read the settings or drawn
+anything. `REMOCT_X_NO_ENDPOINT=1` starts a player without an endpoint, as it was before;
+`REMOCT_X_ENDPOINT=<name>` gives a test's engine a name of its own.
+
+### The wire (`include/EngineWire.h`)
+
+Frames of four bytes of length (little endian) and one JSON object, at most 1 MiB, never
+empty. Six kinds of message: `hello` (both ways, first, with the protocol number and the
+version), `cmd`, `reply`, `status`, `list`, and `bye`. On the wire a command has a name:
+
+`play` `pause` `resume` `toggle` `stop` `next` `previous` `seek_to` `seek_by` `volume`
+`volume_by` `shuffle` `repeat` `queue_add` `queue_remove` `queue_clear` `play_row`
+`play_path` `play_stream` `sleep` `mute_toggle` `add` `remove` `clear` `status`, and five
+that only make sense on a connection: `subscribe` `rows` `queue_list` `queue_save`
+`shutdown`.
+
+A field that is not known is ignored, so that a newer side can say more. A known field of
+the wrong type is an error, and every command passes the same validator as a command from
+inside the process. Two sides with different protocol numbers part with a sentence that says
+which is older. Nothing in the reader throws, whatever bytes arrive.
+
+### The server (`include/EngineServer.h`)
+
+It runs in the player's process and in the engine without a UI alike. What a client can not
+do to the engine:
+
+- reach it unchecked (above);
+- make it wait: commands go into the engine's own queue and are executed by its tick; what
+  goes back waits in a queue of that client's, sent by a thread of that client's; a client
+  that does not read is dropped when 4 MiB wait for it. The engine's tick never writes to a
+  pipe or a socket;
+- change anything by coming or going: the scrobble rule, the play counts and the positions
+  are the engine's services, and a connection has no part in them.
+
+At most 16 clients. A client says hello within five seconds or is let go. Whoever is let go
+is told why in one sentence first.
+
+### The engine with no UI: `remoct-x --daemon`
+
+Starts the engine and returns when it listens (Linux: the process becomes two before
+anything is started, and the one that stays has no terminal; Windows: the program starts
+itself again with no console and no window). `--foreground` with it stays in the terminal.
+It ends when a client says `shutdown`, or on SIGTERM or SIGINT (Ctrl+C in the foreground);
+SIGHUP is ignored. At its end it writes the session as the player does: playlist, current
+row, volume, modes, and where a book or an episode is.
+
+What it does not have, because these are still the UI's: the OS media card and media keys,
+Discord, cover art, and anything about a CD in the drive. A CD row is refused.
+
+### The command line
+
+`remoct-x <command>`: when the first word is one of the commands, the program is no player;
+it connects, says one thing, prints the answer and ends. `remoct-x --help` lists them. A
+file that happens to be called `play` is still reachable as `./play`.
+
+| | |
+|---|---|
+| `status [--json]` | one line for a person, or one JSON object |
+| `play [SOURCE]` | SOURCE in place of the playlist; without it, go on with what is there |
+| `pause` `resume` `toggle` `stop` `next` `prev` `mute` | |
+| `volume N`, `+N`, `-N` | 0 to 200 |
+| `seek SECONDS`, `M:SS`, `+N`, `-N` | |
+| `shuffle on|off`, `repeat off|one|all`, `sleep MINUTES` | |
+| `queue add SOURCE...` | to the end of the playlist |
+| `queue next SOURCE` | after the current track, then on with the playlist |
+| `queue list [--json]`, `queue remove N`, `queue clear`, `queue save FILE` | the playlist; N as the list shows it |
+| `shutdown` | end the engine in order |
+| `attach` | the view below |
+
+"The queue" on the command line is the playlist: what is lined up, in order. RE-MOCT's own
+smaller queue ("play this next") is `queue next`.
+
+A path is made whole in the folder the command was typed in before it is sent; the engine
+treats it as one typed into the go-to bar.
+
+A call is read whole, and the engine's rules for values are applied, before anything
+connects: a wrong call is exit code 2 whether or not an engine runs.
+
+`play SOURCE` counts as a play each time it starts something. The play count goes by the
+number of the playlist row, as in the player, and a playlist that was just replaced has its
+first row on the same number as before; the engine is told that this row is new. A source
+that is refused counts nothing.
+
+| Exit code | |
+|---|---|
+| 0 | done |
+| 1 | the engine refused it, and says why on standard error |
+| 2 | the call itself is wrong |
+| 3 | no engine is running |
+| 4 | an engine is already running |
+| 5 | the engine speaks another protocol |
+| 6 | the engine did not answer in time |
+
+### The attached view: `remoct-x attach`
+
+A small terminal client: what plays, the position, the playlist, the transport keys
+(`Space` `s` `n` `p` `[` `]` `-` `=` `r` `z`, `Enter` on a row, `Del`). `d` detaches: the
+view ends, the music goes on. `Ctrl+Q` asks: detach and continue playback, stop playback
+and exit (which ends the engine), or cancel. A terminal that goes away is a detach.
+Several views and any number of command lines can be attached at once; each is told when
+the situation changes.
+
+**It is not the RE-MOCT interface, and it says so on its first line.** The full interface
+holds the engine in its own process and still calls the audio manager at 54 places for
+things that are no transport (the equaliser, the recorder, the drive, the output device).
+Until those are commands too, it can not be put at the other end of a pipe. So:
+
+- the player (`remoct-x`) is as it always was, with its engine inside. Quitting it stops
+  the music; nothing is left running;
+- playback that outlives a terminal is `remoct-x --daemon` with the command line and the
+  attached view.
+
 ## Test hooks of this build
 
 | Environment | Effect |
 |---|---|
 | `REMOCT_X_CLOCK=off` | the engine's clock thread is not started; the UI loop drives the engine alone, as before step 1 |
+| `REMOCT_X_NO_ENDPOINT=1` | the player opens no endpoint: no other process can reach it, and a second one is not turned away. A player as it was before the endpoint existed |
+| `REMOCT_X_ENDPOINT=<name>` | another name for the endpoint (letters, digits, `-`, `_`): a test's engine beside a real one |
 | `REMOCT_X_STALL=<after>,<for>` | `<after>` seconds into the run the UI thread stands still for `<for>` seconds with the lock given up. What the log shows in between was done without the UI |
 
 ## Not built yet
 
 OS media control and Discord are still driven by the UI loop, and so is everything about a
-CD in the drive. The transport, the
-command line, attach and detach, and everything measured against them, are not started.
+CD in the drive; an engine with no UI has none of them. The full interface as a client of
+an engine in another process is not built: what stands in the way is counted above.
 A future web front end is an idea only; the command and event interface is to be kept
 open for it (versioned, fields added and never renamed), and nothing of it is built.

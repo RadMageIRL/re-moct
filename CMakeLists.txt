@@ -67,6 +67,9 @@ set(REMOCT_SOURCES
     src/Engine.cpp                # experimental-detachengine: the engine's clock, lock and advance policy
     src/PlaybackServices.cpp      # experimental-detachengine: what is playing, the scrobble rule
     src/ScrobbleSender.cpp        # experimental-detachengine: the rule's decisions to Last.fm and ListenBrainz
+    src/EngineServer.cpp          # experimental-detachengine: the engine, reachable by other processes of the same user
+    src/EngineCli.cpp             # experimental-detachengine: the command line as a client of a running engine
+    src/AttachView.cpp            # experimental-detachengine: a terminal view of a running engine (remoct-x attach)
     src/PlaylistManager.cpp
     src/LibraryScanner.cpp        # library slice 3: the [Library] section now drives it
     src/Config.cpp
@@ -120,6 +123,7 @@ if(WIN32)
     list(APPEND REMOCT_SOURCES
         ${CMAKE_SOURCE_DIR}/src/platform/win/HttpWinInet.cpp
         ${CMAKE_SOURCE_DIR}/src/platform/win/IpcWinPipe.cpp
+        ${CMAKE_SOURCE_DIR}/src/platform/win/LocalEndpointWin.cpp
         ${CMAKE_SOURCE_DIR}/src/platform/win/NotifyWinToast.cpp
         ${CMAKE_SOURCE_DIR}/src/platform/win/CdIoWin.cpp
         ${CMAKE_SOURCE_DIR}/src/platform/win/PluginLoaderWin.cpp  # slice c: LoadLibrary seam in the host
@@ -137,6 +141,7 @@ if(UNIX)
     list(APPEND REMOCT_SOURCES
         ${CMAKE_SOURCE_DIR}/src/platform/linux/HttpCurl.cpp
         ${CMAKE_SOURCE_DIR}/src/platform/linux/IpcUnixSocket.cpp
+        ${CMAKE_SOURCE_DIR}/src/platform/linux/LocalEndpointUnix.cpp
         ${CMAKE_SOURCE_DIR}/src/platform/linux/NotifyNotifySend.cpp
         ${CMAKE_SOURCE_DIR}/src/platform/linux/CdIoSgIo.cpp
         ${CMAKE_SOURCE_DIR}/src/platform/linux/PluginLoaderPosix.cpp  # slice c: dlopen seam in the host
@@ -171,6 +176,7 @@ if(UNIX)
     # platform-clean even if the main target is mid-port).
     add_library(remoct_linux_seams OBJECT
         ${CMAKE_SOURCE_DIR}/src/platform/linux/IpcUnixSocket.cpp
+        ${CMAKE_SOURCE_DIR}/src/platform/linux/LocalEndpointUnix.cpp
         ${CMAKE_SOURCE_DIR}/src/platform/linux/NotifyNotifySend.cpp
         ${CMAKE_SOURCE_DIR}/src/platform/linux/CdIoSgIo.cpp
         # Phase 4 plugin-loader seam (dlopen). Now also a real host source (slice c

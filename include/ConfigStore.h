@@ -17,6 +17,10 @@ public:
     services::Accounts accounts() const override {
         return { c_.lastfm_key, c_.lastfm_secret, c_.lastfm_session, c_.listenbrainz_token };
     }
+    void   recordPlay(const std::string& path) override { c_.recordPlay(path); }
+    double bookPosition(const std::string& path) const override { return c_.bookPos(path); }
+    void   setBookPosition(const std::string& path, double seconds) override { c_.setBookPos(path, seconds); }
+    void   save() override { c_.save(); }
 private:
     DigiConfig& c_;
 };

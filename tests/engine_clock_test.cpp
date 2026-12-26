@@ -24,10 +24,13 @@
 #include "AudioManager.h"
 #include "CueResolve.h"
 #include "Engine.h"
+#include "M4aEncoder.h"
 #include "PlaylistManager.h"
 
 #include <windows.h>
 
+#include <algorithm>
+#include <map>
 #include <atomic>
 #include <ctime>
 #include <thread>
@@ -56,6 +59,24 @@ static bool writeWav(const std::string& path, double secs, double freq) {
     }
     std::fclose(f);
     return true;
+}
+
+// An audiobook for the accounting block, written with the program's own encoder.
+static bool writeM4b(const std::string& path, double secs) {
+    M4aEncoder enc;
+    const uint64_t frames = (uint64_t)(secs * 44100.0);
+    if (!enc.open(path, frames)) return false;
+    std::vector<int16_t> buf(4096 * 2);
+    for (uint64_t i = 0; i < frames; ) {
+        const size_t n = (size_t)std::min<uint64_t>(4096, frames - i);
+        for (size_t k = 0; k < n; ++k) {
+            const int16_t v = (int16_t)(0.2 * 32767.0 * std::sin(2.0 * 3.14159265358979 * 220.0 * (double)(i + k) / 44100.0));
+            buf[2 * k] = v; buf[2 * k + 1] = v;
+        }
+        if (!enc.writeFrames(buf.data(), n)) return false;
+        i += n;
+    }
+    return enc.finalize(true);
 }
 
 struct Seen { std::vector<std::string> titles; bool stopped = false; };
@@ -454,6 +475,10 @@ int main() {
         struct WantedStore : services::Store {
             bool servicesWanted() const override { return true; }
             services::Accounts accounts() const override { return {}; }
+            void   recordPlay(const std::string&) override {}
+            double bookPosition(const std::string&) const override { return 0.0; }
+            void   setBookPosition(const std::string&, double) override {}
+            void   save() override {}
         } store;
         using What = scrobble::Decision::What;
         using engineproto::Cmd;
@@ -560,6 +585,116 @@ int main() {
         CHECK(cycles.load() >= 100);                       // the client really came and went all the time
         CHECK(engine.ticks() == engine.clockTicks());      // nobody but the clock ticked: no UI
         for (const std::string& f : { LIMG, LSHEET }) std::remove(f.c_str());
+    }
+
+    // ── 7. Accounting with no UI: play counts and the audiobook position ─────
+    // Both were lines of the UI loop. Here the engine does them on its own
+    // clock, into a ledger that stands in for the settings. No account is set
+    // up: the accounting runs all the same.
+    {
+        const std::string BOOK = "eng_book.m4b";
+        CHECK(writeM4b(BOOK, 40.0));
+        struct Ledger : services::Store {
+            bool servicesWanted() const override { return false; }
+            services::Accounts accounts() const override { return {}; }
+            void   recordPlay(const std::string& p) override { plays.push_back(p); }
+            double bookPosition(const std::string& p) const override { auto it = book.find(p); return it == book.end() ? 0.0 : it->second; }
+            void   setBookPosition(const std::string& p, double sec) override { book[p] = sec; sets.push_back(sec); }
+            void   save() override { ++saves; }
+            std::vector<std::string> plays; std::map<std::string, double> book; std::vector<double> sets; int saves = 0;
+        } ledger;
+        using engineproto::Cmd;
+        AudioManager am;
+        am.setVolume(0.0f);
+        am.toggleMute();
+        am.crossfade_secs = 0.0f;
+        PlaylistManager pl;
+        pl.addTrack(A); pl.addTrack(B); pl.addTrack(C); pl.addTrack(BOOK);        // rows 0 to 3
+        Engine engine(am, pl);
+        engine.installAdvancePolicy();
+        engine.services().attachStore(&ledger);
+        engine.startClock();
+        auto until = [&](auto pred, int ms) { const DWORD t0 = GetTickCount(); while ((long)(GetTickCount() - t0) < ms) { if (pred()) return true; Sleep(10); } return pred(); };
+        auto cmd   = [&](engineproto::Command c) { Engine::Guard g(engine); return engine.execute(c); };
+        auto plays = [&] { Engine::Guard g(engine); return ledger.plays; };
+        auto pos   = [&] { Engine::Guard g(engine); return am.positionSec(); };
+        auto lastSet = [&] { Engine::Guard g(engine); return ledger.sets.empty() ? -1.0 : ledger.sets.back(); };
+        auto settled = [&] { Sleep(180); };                                       // three looks of the services
+
+        // The trigger is "the current row changed while a file is loaded", as it was.
+        CHECK(cmd({ Cmd::PlayRow, "", 0.0, 0 }).started); settled();
+        CHECK(plays().empty());                                 // the row the list stood on: no change, no count (as before)
+        CHECK(cmd({ Cmd::PlayRow, "", 0.0, 1 }).started); settled();
+        CHECK(plays() == std::vector<std::string>{ B });
+        CHECK(until([&] { return plays().size() == 2; }, 4000));                  // B ends, the clock advances to C
+        CHECK(plays().back() == C);
+        CHECK(cmd({ Cmd::PlayRow, "", 0.0, 2 }).started); settled();
+        CHECK(plays().size() == 2);                             // the same row again: not counted
+        CHECK(cmd({ Cmd::QueueAdd, A }).result == engineproto::Result::Ok);
+        cmd({ Cmd::Next }); settled();
+        CHECK(plays().size() == 2);                             // from the queue: the row did not move
+        { Engine::Guard g(engine); pl.selectAt(0); engine.services().rowMoved(); }   // rows moved for a reason that is no start
+        settled();
+        CHECK(plays().size() == 2);
+        { Engine::Guard g(engine); pl.selectAt(1); }            // moved and nobody said so: counted, with the file that is loaded
+        settled();
+        CHECK(plays().size() == 3 && plays().back() == A);
+        {   // each count was told to whoever listens, with the title
+            Engine::Guard g(engine);
+            int told = 0;
+            for (const auto& n : engine.services().takeNotices()) told += (n.kind == services::Notice::Kind::TrackCounted && !n.text.empty());
+            CHECK(told == 3);
+        }
+
+        // The audiobook: nothing remembered, so nothing is sought.
+        CHECK(cmd({ Cmd::PlayRow, "", 0.0, 3 }).started);
+        CHECK(until([&] { return plays().size() == 4; }, 2000) && plays().back() == BOOK);
+        { Engine::Guard g(engine); CHECK(am.durationSec() > 39.0 && am.durationSec() < 41.0); }
+        Sleep(400);
+        CHECK(pos() < 3.0);
+        // Stopped in the middle: the place is written.
+        cmd({ Cmd::SeekTo, "", 20.0 }); Sleep(300);
+        cmd({ Cmd::Stop });
+        CHECK(until([&] { return lastSet() > 19.0 && lastSet() < 22.0; }, 2000));
+        { Engine::Guard g(engine); CHECK(ledger.saves == 1 && ledger.book[BOOK] > 19.0); }
+        // Played again: sought there once, by the engine, with nobody asking.
+        CHECK(cmd({ Cmd::PlayRow, "", 0.0, 3 }).started);
+        CHECK(until([&] { return pos() > 19.0; }, 3000));
+        CHECK(pos() < 24.0);
+        cmd({ Cmd::SeekTo, "", 5.5 }); Sleep(300);
+        CHECK(pos() < 8.0);                                     // once means once: a seek back is not undone
+        // Stopped near the end: finished, so the next time starts at the beginning.
+        cmd({ Cmd::SeekTo, "", 30.0 }); Sleep(300);
+        cmd({ Cmd::Stop });
+        CHECK(until([&] { Engine::Guard g(engine); return ledger.saves == 2; }, 2000));
+        CHECK(lastSet() == 0.0);
+        CHECK(cmd({ Cmd::PlayRow, "", 0.0, 3 }).started); Sleep(500);
+        CHECK(pos() < 3.0);
+        // Stopped near the start: not begun.
+        cmd({ Cmd::Stop });
+        CHECK(until([&] { Engine::Guard g(engine); return ledger.saves == 3; }, 2000));
+        CHECK(lastSet() == 0.0);
+        // A place chosen by hand wins over a remembered one.
+        { Engine::Guard g(engine); ledger.book[BOOK] = 25.0; engine.services().bookChosen(BOOK); }
+        CHECK(cmd({ Cmd::PlayRow, "", 0.0, 3 }).started);
+        cmd({ Cmd::SeekTo, "", 10.0 }); Sleep(700);
+        CHECK(pos() > 9.5 && pos() < 14.0);                     // not carried off to 25
+        // Something else plays: the book's place is written without a stop.
+        CHECK(cmd({ Cmd::PlayRow, "", 0.0, 0 }).started);
+        CHECK(until([&] { return lastSet() > 9.5 && lastSet() < 14.0; }, 2000));
+        // And at the end of the program: whatever book plays is written.
+        CHECK(cmd({ Cmd::PlayRow, "", 0.0, 3 }).started);
+        CHECK(until([&] { return pos() > 9.0; }, 3000));        // sought to the place just written
+        cmd({ Cmd::SeekTo, "", 15.0 }); Sleep(300);
+        int saves_before = 0;
+        { Engine::Guard g(engine); saves_before = ledger.saves; engine.services().flushBook(); }
+        { Engine::Guard g(engine); CHECK(ledger.saves == saves_before + 1 && ledger.sets.back() > 14.5 && ledger.sets.back() < 18.0); }
+        cmd({ Cmd::Stop });
+        engine.stopClock();
+        std::printf("E7 accounting: plays=%zu book_writes=%zu saves=%d ui_ticks=%llu\n", ledger.plays.size(), ledger.sets.size(), ledger.saves,
+                    (unsigned long long)(engine.ticks() - engine.clockTicks()));
+        CHECK(engine.ticks() == engine.clockTicks());
+        std::remove(BOOK.c_str());
     }
 
     for (const std::string& f : { IMG, SHEET, A, B, C }) std::remove(f.c_str());

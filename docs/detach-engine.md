@@ -55,8 +55,8 @@ it for one tick. The audio callback takes no lock, as before.
 driven by the UI loop alone, as the program was before this step.
 
 Still driven by the UI loop only, because the code still lives in the UI: OS media control,
-the recorder's title feed, resume positions, the sleep timer, play counts. Scrobbling is the
-engine's (below).
+the recorder's title feed, the podcast position, the sleep timer. Scrobbling, play counts
+and the audiobook position are the engine's (below).
 
 ## The services
 
@@ -69,9 +69,10 @@ together inside the function and then used four times.
 |---|---|---|
 | The record | `include/NowPlaying.h` | plain facts in (playing or not, a station's title line, a CD track and what is known of it, a file's tags, the play instance number), one record out: artist, title, album, position, length, radio or not, and whether it may reach a listening history. No audio manager, no clock |
 | The rule | `include/ScrobbleRule.h` | the record and the wall clock in, decisions out: "now playing", "scrobble", a line for the log, "say that an assumed disc is not scrobbled". The old lines, moved one for one, with their state |
-| The services | `include/PlaybackServices.h`, `src/PlaybackServices.cpp` | owned by the engine. Gathers the facts, steps the rule 20 times a second from `Engine::tick`, keeps notices for a client |
+| The services | `include/PlaybackServices.h`, `src/PlaybackServices.cpp` | owned by the engine. Gathers the facts, steps the rule 20 times a second from `Engine::tick`, does the accounting, keeps notices for a client |
+| The accounting | the same | **play counts**: a play is counted when the playlist's current row changes while a file is loaded. That is the old trigger, moved with its quirks (a replay of the same row is not counted, a track from the queue is not), because the listener's statistics were built by it. **The audiobook position**: remembered while a book plays, written when it stops being what plays, sought to once when it plays again |
 | The sender | `include/ScrobbleSender.h`, `src/ScrobbleSender.cpp` | Last.fm and ListenBrainz, each request on a thread of its own, as before. Apart from the services, so that they build and are tested without the two clients and without a network |
-| The settings, as far as the services may see them | `include/ConfigStore.h` over `services::Store` | the two accounts and the old gate ("an account or Discord is set up"), nothing else |
+| The settings, as far as the services may see them | `include/ConfigStore.h` over `services::Store` | the two accounts, the old gate ("an account or Discord is set up"), one play to count, a book's position to read and write, and "write the settings now". Nothing else |
 
 **One rule per engine, none in a client.** The rule's state left the UI object. A client
 that comes or goes can neither run it a second time nor reset it.
@@ -81,6 +82,11 @@ cover art, the OS media card, Discord, and every message to the user. The card a
 are presentations of the record with art lookups of their own; with no client there is
 neither. That is a limit of this step and it is named here, not hidden: on Linux the card
 could live in the engine, on Windows it needs the program's window.
+
+**Whoever moves rows for a reason that is no start says so** (`rowMoved`): a sort, a row
+moved up or down, a removal above the playing row. The UI did that by resetting a marker
+of its own at seven places; the marker is the engine's now and the seven places tell it.
+When playlist changes become commands, the commands will say it themselves.
 
 **Two facts go from a client to the engine**, because only a client has them: the titles of
 the CD in the drive after a MusicBrainz lookup (`setDiscTitles`), and which file is a podcast
@@ -179,8 +185,8 @@ It reads no settings of a normal installation and writes none.
 
 ## Not built yet
 
-OS media control, Discord, resume positions, the sleep timer, play counts and the recorder's
-title feed are still driven by the UI loop. The transport, the
+OS media control, Discord, the podcast position, the sleep timer and the recorder's title
+feed are still driven by the UI loop. The transport, the
 command line, attach and detach, and everything measured against them, are not started.
 A future web front end is an idea only; the command and event interface is to be kept
 open for it (versioned, fields added and never renamed), and nothing of it is built.

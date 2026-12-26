@@ -8,7 +8,8 @@
 // are the engine's now:
 //   - the record of what is playing (NowPlaying.h), made once for everybody,
 //   - the scrobble rule (ScrobbleRule.h) and the sending to Last.fm and
-//     ListenBrainz.
+//     ListenBrainz,
+//   - the accounting: play counts, and where an audiobook was left.
 // The engine holds exactly one of these. A client holds none, so a client that
 // comes or goes can neither run the rule a second time nor reset it.
 //
@@ -51,15 +52,23 @@ public:
     // With neither it did nothing at all, and the log said nothing.
     virtual bool     servicesWanted() const = 0;
     virtual Accounts accounts() const = 0;
+    // Accounting. One play of a file; where an audiobook was left (seconds, 0:
+    // nowhere); and "write the settings now".
+    virtual void   recordPlay(const std::string& path) = 0;
+    virtual double bookPosition(const std::string& path) const = 0;
+    virtual void   setBookPosition(const std::string& path, double seconds) = 0;
+    virtual void   save() = 0;
 };
 
 // Something a client may want to tell the user. The engine does not decide how.
 struct Notice {
     enum class Kind {
         AssumedDiscNotScrobbled,    // the CD's medium was assumed: this track is not scrobbled
+        TrackCounted,               // a play was counted for a file: title, artist, album
     };
     Kind        kind;
-    std::string text;               // free for the kind's own use
+    std::string text;               // free for the kind's own use (TrackCounted: the title)
+    std::string text2, text3;       // TrackCounted: artist, album
 };
 
 } // namespace services
@@ -93,6 +102,21 @@ public:
     // Repeat-one is about to play the same track again: a new listen.
     void trackReplayed() { rule_.replayed(); }
 
+    // ── Accounting ──────────────────────────────────────────────────────────
+    // A play is counted when the playlist's current row changes while a file is
+    // loaded. That is the old trigger, quirks and all: a replay of the same row
+    // is not counted, a track from the queue is not, and a row that only moved
+    // (sorted, shifted by a removal) must not be. Whoever moves rows for a
+    // reason that is no start says so here, at once after it.
+    void rowMoved();                    // the current row is where it is now; no play
+    void rowMovedTo(int row) { counted_row_ = row; }
+    // The audiobook position: remembered while a book plays, written when it
+    // stops being the thing that plays, and sought to once when it plays again.
+    void flushBook();                   // write it now (at exit)
+    // A place in a book was chosen by hand: write the old position, and do not
+    // seek to a remembered one over the choice.
+    void bookChosen(const std::string& path);
+
     // What the rule decided to send goes here: the program sets the sender to
     // Last.fm and ListenBrainz (ScrobbleSender.h), a test sets one that counts.
     // Unset: decided and logged, sent nowhere.
@@ -113,6 +137,15 @@ private:
     std::map<int, nowplaying::DiscTrack> disc_titles_;
     bool                                 disc_assumed_ = false;
     std::string                          episode_path_;
+
+    void countRow();
+    void followBook();
+    void notice(services::Notice n);
+
+    int         counted_row_ = 0;       // the row the last look saw (the play-count trigger)
+    std::string book_path_;             // the audiobook that plays ("" when none)
+    double      book_pos_ = 0.0, book_dur_ = 0.0;
+    bool        book_resume_pending_ = false;
 
     scrobble::Rule                rule_;
     std::vector<services::Notice> notices_;

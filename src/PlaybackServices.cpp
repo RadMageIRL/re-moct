@@ -15,7 +15,7 @@
 #include <utility>
 
 PlaybackServices::PlaybackServices(AudioManager& audio, PlaylistManager& playlist)
-    : audio_(audio), playlist_(playlist) {}
+    : audio_(audio), playlist_(playlist), counted_row_((int)playlist.current()) {}
 
 void PlaybackServices::setDiscTitles(std::map<int, nowplaying::DiscTrack> titles, bool assumed) {
     disc_titles_  = std::move(titles);
@@ -85,13 +85,92 @@ nowplaying::Facts PlaybackServices::facts() const {
     return f;
 }
 
+void PlaybackServices::rowMoved() { counted_row_ = (int)playlist_.current(); }
+
+void PlaybackServices::notice(services::Notice n) {
+    if (notices_.size() >= 64) notices_.erase(notices_.begin());    // nobody is listening: keep the newest
+    notices_.push_back(std::move(n));
+}
+
+// The play count. These are the lines that stood at the end of the UI loop,
+// with the toast that followed them turned into a notice.
+void PlaybackServices::countRow() {
+    const int cur = (int)playlist_.current();
+    if (cur == counted_row_) return;
+    counted_row_ = cur;
+    // Not for a station: a station is not reflected in currentTrack() (it still
+    // holds the last file), so counting here would count the stale file again.
+    const bool curIsStream = (cur >= 0 && (std::size_t)cur < playlist_.size()
+                              && isStreamPath(playlist_.at((std::size_t)cur).path));
+    const auto& track = audio_.currentTrack();
+    if (!curIsStream && !track.path.empty()) {
+        store_->recordPlay(track.path);
+        notice({ services::Notice::Kind::TrackCounted, track.title, track.artist, track.album });
+    }
+}
+
+// The audiobook position. UIManager::updateBookProgress and flushBookProgress,
+// moved with their state.
+void PlaybackServices::flushBook() {
+    if (!store_ || book_path_.empty()) return;
+    const double pos = book_pos_;
+    // Near the start -> treat as not-started; within 15s of the end -> finished,
+    // so a replay begins fresh. Otherwise store the resume point.
+    if (pos < 5.0 || (book_dur_ > 0.0 && pos > book_dur_ - 15.0))
+        store_->setBookPosition(book_path_, 0.0);
+    else
+        store_->setBookPosition(book_path_, pos);
+    store_->save();
+}
+
+void PlaybackServices::bookChosen(const std::string& path) {
+    flushBook();
+    book_path_           = path;
+    book_dur_            = 0.0;
+    book_resume_pending_ = false;
+}
+
+void PlaybackServices::followBook() {
+    const auto& tr = audio_.currentTrack();
+    const bool playing = (audio_.state() != PlaybackState::Stopped);
+    // A .m4b PODCAST episode matches isAudiobook by extension, which would latch BOTH
+    // the book resume (here) and the podcast resume - a double seek. The podcast resume
+    // owns an episode, so exclude it here.
+    const bool isBook = playing && !tr.path.empty() && PlaylistManager::isAudiobook(tr.path)
+                     && !playingEpisode();
+    const std::string active = isBook ? tr.path : std::string();
+
+    if (active != book_path_) {                    // transition: flush old, latch new
+        flushBook();
+        book_path_           = active;
+        book_dur_            = isBook ? (double)tr.duration_sec : 0.0;
+        book_resume_pending_ = isBook;             // one-shot resume on the new book
+    }
+    if (isBook) {
+        if (book_resume_pending_) {
+            const double saved = store_->bookPosition(tr.path);
+            const double pos   = audio_.positionSec();
+            if (saved <= 1.0)      book_resume_pending_ = false;            // nothing saved
+            else if (pos < 2.0)  { audio_.seekTo(saved); book_resume_pending_ = false; }
+            else if (pos > 3.0)    book_resume_pending_ = false;            // already moved on
+            // else 2..3s: wait a tick for the decoder to settle
+        }
+        book_pos_ = audio_.positionSec();
+        if (tr.duration_sec > 0) book_dur_ = (double)tr.duration_sec;
+    }
+}
+
 void PlaybackServices::tick(long now) {
-    if (!store_ || !store_->servicesWanted()) return;
+    if (!store_) return;
+    // The accounting runs whether or not an account is set up.
+    countRow();
+    followBook();
+    if (!store_->servicesWanted()) return;
     ++steps_;
     const nowplaying::Record rec = nowPlaying();
     for (const scrobble::Decision& d : rule_.step(rec, now)) {
         if (d.what == scrobble::Decision::What::AssumedDisc) {
-            notices_.push_back({ services::Notice::Kind::AssumedDiscNotScrobbled, "" });
+            notice({ services::Notice::Kind::AssumedDiscNotScrobbled, "", "", "" });
             continue;
         }
         if (!d.log.empty()) Log::write("scrob", d.log);

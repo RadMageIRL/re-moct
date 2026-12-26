@@ -469,7 +469,7 @@ void UIManager::showTrackToast(const std::string& title, const std::string& arti
 
 UIManager::~UIManager() {
     if (media_) media_->clear();   // drop the OS now-playing surface on exit
-    flushBookProgress();       // persist resume position if quitting mid-book
+    if (engine_) engine_->services().flushBook();   // persist resume position if quitting mid-book
     running_ = false;
     lf_poll_active_.store(false);
     if (lf_poll_thread_.joinable()) lf_poll_thread_.join();
@@ -1483,7 +1483,7 @@ void UIManager::run() {
         }
     }
     const uint32_t run_started = port::tickMs();
-    last_playlist_current_for_sync_ = (int)playlist_.current();
+    if (engine_) engine_->services().rowMoved();    // the restored row is no start
     // Directory watch - poll every ~2s for changes
     constexpr int DIR_POLL_INTERVAL = 25;
     try { dir_mtime_ = fs::last_write_time(current_dir_); } catch (...) {}
@@ -1636,7 +1636,6 @@ void UIManager::run() {
             rip_status_.clear();
             redraw_needed_.store(true);
         }
-        updateBookProgress();
         updatePodcastProgress();   // podcasts: episode resume latch + progress persist
         // Async stream connect/fail confirmation toasts. Un-gated at slice 5:
         // this was #ifdef _WIN32 slice-1 scaffolding from when notify was a
@@ -1955,26 +1954,9 @@ void UIManager::run() {
                 redraw_needed_.store(true);
             }
         }
-        {
-            int cur = (int)playlist_.current();
-            if (cur != last_playlist_current_for_sync_) {
-                last_playlist_current_for_sync_ = cur;
-                // Toast for a new FILE track. Skip when the newly current entry is a
-                // radio stream: streams aren't reflected in audio_.currentTrack()
-                // (it still holds the last file), so toasting here re-announces the
-                // stale file - the double toast on file->radio. The radio path
-                // (beginStream -> "Negotiating/Streaming") owns stream toasts.
-                bool curIsStream = (cur >= 0 && (size_t)cur < playlist_.size()
-                                    && isStreamPath(playlist_.at((size_t)cur).path));
-                const auto& track = audio_.currentTrack();
-                if (!curIsStream && !track.path.empty()) {
-                    config_.recordPlay(track.path);
-                    invalidatePlayStats();   // the one thing that changes the source
-                    if (config_.toast_enabled)
-                        showTrackToast(track.title, track.artist, track.album);
-                }
-            }
-        }
+        // The play count is the engine's (PlaybackServices: countRow). What it
+        // counted arrives as a notice, with the rest of what the engine has to say.
+        drainEngineNotices();
 
         // Follow-the-playing-row (F3): snap the cursor on ANY now-playing change
         // (file, CD, stream), not just playlist_.current() changes - starting a
@@ -3333,47 +3315,8 @@ void UIManager::jumpChapter(int dir) {
     redraw_needed_.store(true);
 }
 
-void UIManager::flushBookProgress() {
-    if (book_progress_path_.empty()) return;
-    double pos = book_progress_pos_;
-    // Near the start -> treat as not-started; within 15s of the end -> finished,
-    // so a replay begins fresh. Otherwise store the resume point.
-    if (pos < 5.0 || (book_progress_dur_ > 0.0 && pos > book_progress_dur_ - 15.0))
-        config_.setBookPos(book_progress_path_, 0.0);
-    else
-        config_.setBookPos(book_progress_path_, pos);
-    config_.save();
-}
-
-void UIManager::updateBookProgress() {
-    const auto& tr = audio_.currentTrack();
-    bool playing = (audio_.state() != PlaybackState::Stopped);
-    // A .m4b PODCAST episode matches isAudiobook by extension, which would latch BOTH
-    // the book resume (here) and the podcast resume - a double seek. The podcast resume
-    // owns an episode, so exclude it here (ruling F).
-    bool isBook  = playing && !tr.path.empty() && PlaylistManager::isAudiobook(tr.path)
-                 && !isPlayingPodcast();
-    std::string active = isBook ? tr.path : std::string();
-
-    if (active != book_progress_path_) {           // transition: flush old, latch new
-        flushBookProgress();
-        book_progress_path_  = active;
-        book_progress_dur_   = isBook ? (double)tr.duration_sec : 0.0;
-        book_resume_pending_ = isBook;             // one-shot resume on the new book
-    }
-    if (isBook) {
-        if (book_resume_pending_) {
-            double saved = config_.bookPos(tr.path);
-            double pos   = audio_.positionSec();
-            if (saved <= 1.0)      book_resume_pending_ = false;            // nothing saved
-            else if (pos < 2.0)  { audio_.seekTo(saved); book_resume_pending_ = false; }
-            else if (pos > 3.0)    book_resume_pending_ = false;            // already moved on
-            // else 2..3s: wait a tick for the decoder to settle
-        }
-        book_progress_pos_ = audio_.positionSec();
-        if (tr.duration_sec > 0) book_progress_dur_ = (double)tr.duration_sec;
-    }
-}
+// (flushBookProgress and updateBookProgress moved to the engine's services with
+// their state: PlaybackServices::flushBook and followBook.)
 
 void UIManager::drawTitleBar() {
     werase(win_title_);
@@ -6603,6 +6546,28 @@ void UIManager::startDiscordArtLookup(const std::string& artist,
 // the track-end callback, which runs from audio_.pollEvents() earlier in the
 // same tick than the rule's step, so the clear is already visible when the rule
 // next looks.
+// What the engine's services have to tell the listener. The engine decides
+// that something happened; how it is shown is decided here.
+void UIManager::drainEngineNotices() {
+    if (!engine_) return;
+    for (const services::Notice& n : engine_->services().takeNotices()) {
+        switch (n.kind) {
+            case services::Notice::Kind::AssumedDiscNotScrobbled:
+                // A toast, not mb_status_: the ambiguity note already occupies that
+                // line with the CAUSE, and this is the consequence. Overwriting the
+                // explanation with its own result would lose the more useful half.
+                showTrackToast("Not scrobbling: this disc is assumed, not confirmed",
+                               "F5 to choose which disc", "");
+                break;
+            case services::Notice::Kind::TrackCounted:
+                invalidatePlayStats();   // the one thing that changes the source
+                if (config_.toast_enabled)
+                    showTrackToast(n.text, n.text2, n.text3);
+                break;
+        }
+    }
+}
+
 void UIManager::onTrackReplayed() {
     // The scrobble rule's own reset for this is the engine's (the rule lives
     // there: PlaybackServices::trackReplayed, and the play instance number in
@@ -6845,16 +6810,7 @@ void UIManager::updateScrobbler() {
 
     // Whether this is scrobbled, and when, is the engine's (ScrobbleRule.h): a
     // podcast never, an unmatched CD track never, an assumed disc never. What the
-    // engine has to say about it to the listener arrives as a notice.
-    for (const services::Notice& n : engine_->services().takeNotices()) {
-        if (n.kind == services::Notice::Kind::AssumedDiscNotScrobbled) {
-            // A toast, not mb_status_: the ambiguity note already occupies that
-            // line with the CAUSE, and this is the consequence. Overwriting the
-            // explanation with its own result would lose the more useful half.
-            showTrackToast("Not scrobbling: this disc is assumed, not confirmed",
-                           "F5 to choose which disc", "");
-        }
-    }
+    // engine has to say about it arrives as a notice (drainEngineNotices).
 }
 
 void UIManager::startLastfmPoll(const std::string& token) {
@@ -7877,10 +7833,7 @@ void UIManager::handleInput(int ch) {
                                 // Pre-latch the book-progress transition so
                                 // updateBookProgress does not arm its one-shot
                                 // resume over the chapter seek below.
-                                flushBookProgress();
-                                book_progress_path_  = chapters_for_path_;
-                                book_progress_dur_   = 0.0;
-                                book_resume_pending_ = false;
+                                if (engine_) engine_->services().bookChosen(chapters_for_path_);
                             }
                             config_.addRecentTrack(chapters_for_path_);
                         }
@@ -8230,7 +8183,7 @@ void UIManager::handleInput(int ch) {
             config_.save();
             if (config_.follow_playing) {   // snap to the playing row now, not next track change
                 if (auto row = nowPlayingRow()) pl_cursor_ = (int)*row;
-                last_playlist_current_for_sync_ = (int)playlist_.current();  // keep the sync marker coherent
+                if (engine_) engine_->services().rowMoved();  // keep the sync marker coherent
             }
             redraw_needed_.store(true);
             showTrackToast(config_.follow_playing ? "Follow playing: ON"
@@ -8851,7 +8804,7 @@ void UIManager::handleInput(int ch) {
         case 'o':
             // Cycle playlist sort mode
             playlist_.cycleSort();
-            last_playlist_current_for_sync_ = (int)playlist_.current();
+            if (engine_) engine_->services().rowMoved();
             pl_cursor_ = (int)playlist_.current();
             break;
         case 'O':
@@ -9258,7 +9211,7 @@ void UIManager::handleInput(int ch) {
                 playlist_.moveUp((std::size_t)pl_cursor_);
                 if (pl_cursor_ > 0) --pl_cursor_;   // scroll follows via the draw-time invariant
                 // Prevent cursor sync from snapping us away
-                last_playlist_current_for_sync_ = (int)playlist_.current();
+                if (engine_) engine_->services().rowMoved();
                 // Keep the follow-sync from stealing the cursor onto the playing
                 // track when the move shifts its row index - we are deliberately
                 // moving pl_cursor_ ourselves. Refreshing the marker means the
@@ -9272,7 +9225,7 @@ void UIManager::handleInput(int ch) {
             if (focus_ == Pane::Playlist && pl_cursor_ < (int)playlist_.size()) {
                 playlist_.moveDown((std::size_t)pl_cursor_);
                 if (pl_cursor_ + 1 < (int)playlist_.size()) ++pl_cursor_;   // scroll follows via the invariant
-                last_playlist_current_for_sync_ = (int)playlist_.current();
+                if (engine_) engine_->services().rowMoved();
                 // Same follow-sync marker refresh as K above.
                 if (auto npr = nowPlayingRow()) last_now_playing_row_ = (int)*npr;
             }
@@ -9292,7 +9245,7 @@ void UIManager::handleInput(int ch) {
                 // Deleting an entry above the playing track shifts current()'s
                 // index; resync the marker so the follow logic doesn't read it as
                 // a track change and snap the cursor to the playing row.
-                last_playlist_current_for_sync_ = (int)playlist_.current();
+                if (engine_) engine_->services().rowMoved();
                 // Same for the follow-sync marker (same family as the K/J fix):
                 // the deletion shifted the playing row's index, not the track.
                 if (auto npr = nowPlayingRow()) last_now_playing_row_ = (int)*npr;
@@ -10641,7 +10594,7 @@ void UIManager::activateDrive(const std::string& drive_entry) {
                 playlist_.addCDTrack(letter + ":" + title, title, t.duration_sec);
             }
             pl_cursor_ = 0; pl_scroll_ = 0;
-            last_playlist_current_for_sync_ = 0;
+            if (engine_) engine_->services().rowMovedTo(0);
             right_pane_ = RightPane::Playlist;
             return;
         }
@@ -10672,7 +10625,7 @@ void UIManager::activateDrive(const std::string& drive_entry) {
                 playlist_.addCDTrack(spec + ":" + title, title, t.duration_sec);
             }
             pl_cursor_ = 0; pl_scroll_ = 0;
-            last_playlist_current_for_sync_ = 0;
+            if (engine_) engine_->services().rowMovedTo(0);
             right_pane_ = RightPane::Playlist;
             return;
         }

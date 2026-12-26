@@ -318,7 +318,6 @@ private:
     // Playlist
     int pl_scroll_ = 0;
     int pl_cursor_ = 0;
-    int last_playlist_current_for_sync_ = 0;  // for move-up/down cursor fix
     // Queue-aware preload (XF C3), UI-thread-only mirrors for NextArm.h's
     // reconcile: the last path handed to preloadNext, and the failure latch.
     // Never read back from AudioManager - next_path_ is audio-thread-mutated.
@@ -632,6 +631,7 @@ private:
     // mark went there with the rule).
     void clearCdIdentity();
     void pushCdIdentity();
+    void drainEngineNotices();   // what the engine's services have to tell the listener
 
     // ── The release / medium picker (^R), two stages in one overlay ──────────
     // Stage 0 chooses between the releases a disc ID resolves to; stage 1
@@ -989,12 +989,7 @@ private:
     void jumpChapter(int dir);                     // -1 prev (position-aware), +1 next; ±5s fallback
     // Audiobook resume (Phase C): latch the active book's live position and
     // persist it on stop / track-switch / exit; seek back to it on (re)start.
-    std::string book_progress_path_;
-    double      book_progress_pos_   = 0.0;
-    double      book_progress_dur_   = 0.0;
-    bool        book_resume_pending_ = false;
-    void updateBookProgress();
-    void flushBookProgress();
+    // (The audiobook position and its one-time seek are the engine's: PlaybackServices.)
     std::string lastfm_pending_token_;   // (legacy; token now persisted in config)
     void lastfmBeginAuth();              // request token + open browser
 

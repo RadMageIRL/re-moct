@@ -19,6 +19,7 @@
 
 #include "AudioManager.h"
 #include "PlaybackServices.h"
+#include "PlaylistGate.h"
 #include "PlaylistManager.h"
 
 #include <cstddef>
@@ -26,48 +27,64 @@
 #include <string>
 #include <utility>
 
-class PlaylistEdit {
+class PlaylistEdit final : public PlaylistGate {
 public:
     PlaylistEdit(PlaylistManager& playlist, PlaybackServices& services, AudioManager& audio)
         : pl_(playlist), services_(services), audio_(audio) {}
 
-    // ── Rows: adding ─────────────────────────────────────────────────────────
-    // Each gives the row of what was added (an existing row when the path is
-    // already there). Adding selects nothing and starts nothing.
-    std::size_t addTrack(const std::string& path)                               { ++edits_; return pl_.addTrack(path); }
+    // What each of these does for a client is said in PlaylistGate.h.
+    std::size_t addTrack(const std::string& path) override                      { ++edits_; return pl_.addTrack(path); }
     std::size_t addIndexedTrack(const std::string& path, const std::string& artist,
-                                const std::string& title, int duration_sec)     { ++edits_; return pl_.addIndexedTrack(path, artist, title, duration_sec); }
-    std::size_t addStream(const std::string& url, const std::string& title)     { ++edits_; return pl_.addStream(url, title); }
+                                const std::string& title, int duration_sec) override { ++edits_; return pl_.addIndexedTrack(path, artist, title, duration_sec); }
+    std::size_t addStream(const std::string& url, const std::string& title) override { ++edits_; return pl_.addStream(url, title); }
     std::size_t addCDTrack(const std::string& fake_path, const std::string& title,
-                           int duration_sec)                                    { ++edits_; return pl_.addCDTrack(fake_path, title, duration_sec); }
-    std::size_t addCueAlbum(const std::string& container, int* added = nullptr) { ++edits_; return pl_.addCueAlbum(container, added); }
-    void        addDirectoryAsync(const std::string& dir_path)                  { ++edits_; pl_.addDirectoryAsync(dir_path); }
+                           int duration_sec) override                           { ++edits_; return pl_.addCDTrack(fake_path, title, duration_sec); }
+    std::size_t addCueAlbum(const std::string& container, int* added = nullptr) override { ++edits_; return pl_.addCueAlbum(container, added); }
+    void        addDirectoryAsync(const std::string& dir_path) override         { ++edits_; pl_.addDirectoryAsync(dir_path); }
     void        addDirectory(const std::string& dir_path)                       { ++edits_; pl_.addDirectory(dir_path); }
-    int         loadPlaylist(const std::string& path)                           { ++edits_; return pl_.loadPlaylist(path); }
+    int         loadPlaylist(const std::string& path, int* missing = nullptr) override {
+        ++edits_;
+        const int n = pl_.loadPlaylist(path);
+        if (missing) *missing = pl_.lastLoadMissing();
+        return n;
+    }
 
-    // ── Rows: removing, moving, renaming ─────────────────────────────────────
-    void removeAt(std::size_t index) { ++edits_; pl_.removeAt(index); services_.rowMoved(); }
-    void clear()                     { ++edits_; pl_.clear(); }
-    // Rows of a kind (the tracks of a CD that left its drive). The current row
-    // may shift; as before, that is not said to the play-count trigger.
-    template <class Pred> void removeIf(Pred pred) { ++edits_; pl_.removeIf(std::move(pred)); }
-    void moveUp(std::size_t index)   { ++edits_; pl_.moveUp(index);   services_.rowMoved(); }
-    void moveDown(std::size_t index) { ++edits_; pl_.moveDown(index); services_.rowMoved(); }
-    void cycleSort()                 { ++edits_; pl_.cycleSort();     services_.rowMoved(); }
-    void setDisplayTitle(std::size_t index, const std::string& title) { ++edits_; pl_.setDisplayTitle(index, title); }
+    // Whoever moves the current row for a reason that is no start says so to the
+    // play-count trigger; that is done here and not left to the callers.
+    void removeAt(std::size_t index) override { ++edits_; pl_.removeAt(index); services_.rowMoved(); }
+    void clear() override                     { ++edits_; pl_.clear(); }
+    // As before, that the current row may shift is not said to the trigger.
+    void removeRows(const std::vector<std::size_t>& rows) override {
+        ++edits_;
+        std::size_t i = 0, k = 0;
+        pl_.removeIf([&](const PlaylistEntry&) {
+            const bool hit = k < rows.size() && rows[k] == i;
+            if (hit) ++k;
+            ++i;
+            return hit;
+        });
+    }
+    void moveUp(std::size_t index) override   { ++edits_; pl_.moveUp(index);   services_.rowMoved(); }
+    void moveDown(std::size_t index) override { ++edits_; pl_.moveDown(index); services_.rowMoved(); }
+    void cycleSort() override                 { ++edits_; pl_.cycleSort();     services_.rowMoved(); }
+    void setDisplayTitle(std::size_t index, const std::string& title) override { ++edits_; pl_.setDisplayTitle(index, title); }
 
-    // ── The play queue ───────────────────────────────────────────────────────
     // Queued: whatever was armed behind the playing track is dropped, so that a
     // crossfade can not pass the queue by and play the wrong track.
-    void queueAdd(const PlaylistEntry& e) { ++edits_; pl_.queueAdd(e); audio_.clearNext(); }
-    void queueRemoveAt(int index)         { ++edits_; pl_.queueRemoveAt(index); }
-    void queueClear()                     { ++edits_; pl_.queueClear(); }
-    template <class Pred> void queueRemoveIf(Pred pred) { ++edits_; pl_.queueRemoveIf(std::move(pred)); }
+    void queueAdd(const PlaylistEntry& e) override { ++edits_; pl_.queueAdd(e); audio_.clearNext(); }
+    void queueRemoveAt(int index) override         { ++edits_; pl_.queueRemoveAt(index); }
+    void queueClear() override                     { ++edits_; pl_.queueClear(); }
+    void queueRemoveRows(const std::vector<std::size_t>& rows) override {
+        ++edits_;
+        for (std::size_t k = rows.size(); k-- > 0; ) pl_.queueRemoveAt(static_cast<int>(rows[k]));
+    }
 
     // How many changes were asked for so far. For tests, and for a client that
     // wants to know whether anything moved since it last looked.
     std::uint64_t edits() const { return edits_; }
 
+protected:
+    const PlaylistManager& playlist() const override { return pl_; }
 private:
     PlaylistManager&  pl_;
     PlaybackServices& services_;

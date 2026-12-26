@@ -40,6 +40,7 @@
 // only: OS media control, the recorder's title feed, resume positions, the
 // sleep timer, play counts. Moving those here, one at a time, goes on.
 
+#include "AudioManager.h"
 #include "EngineProtocol.h"
 #include "PlaybackServices.h"
 #include "PlaylistEdit.h"
@@ -53,7 +54,6 @@
 #include <string>
 #include <thread>
 
-class AudioManager;
 class PlaylistManager;
 
 class Engine {
@@ -110,6 +110,12 @@ public:
     PlaybackServices&       services()       { return services_; }
     const PlaybackServices& services() const { return services_; }
 
+    // The output devices the system has now, by name. Cmd::SetDevice chooses by
+    // the row of the last list that was given. The caller holds the lock.
+    std::vector<std::string> devices();
+    // Record the station that plays. The caller holds the lock.
+    engineproto::Reply beginRecording(const RecOptions& opt, const std::string& station, const std::string& out_dir);
+
     // Every change to the playlist and to the queue (PlaylistEdit.h). A client
     // has a const reference to the playlist and this, and nothing else.
     PlaylistEdit& edit() { return edit_; }
@@ -155,6 +161,7 @@ private:
     std::recursive_mutex mtx_;
     PlaybackServices services_;
     PlaylistEdit     edit_;
+    std::vector<AudioManager::DeviceInfo> devices_;    // the last list given
     std::chrono::steady_clock::time_point last_services_at_ {};
 
     // UI-thread mirrors no more: the engine owns what is armed (see NextArm.h

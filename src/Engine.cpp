@@ -428,6 +428,21 @@ void Engine::queueNamed(const std::string& text, engineproto::Reply& r) {
     audio_.clearNext();        // whatever was armed is no longer what plays next
 }
 
+std::vector<std::string> Engine::devices() {
+    devices_ = audio_.enumerateDevices();
+    std::vector<std::string> names;
+    for (const auto& d : devices_) names.push_back(d.name);
+    return names;
+}
+
+engineproto::Reply Engine::beginRecording(const RecOptions& opt, const std::string& station, const std::string& out_dir) {
+    engineproto::Reply r;
+    if (!audio_.streamMode()) { r.result = engineproto::Result::Refused; r.message = "no station is playing"; r.started = false; return r; }
+    if (audio_.beginRecording(opt, station, out_dir)) audio_.streamRecorder().onTitle(audio_.streamNowPlaying());   // seed the first label
+    else { r.result = engineproto::Result::Refused; r.message = audio_.streamRecorder().lastError(); r.started = false; }
+    return r;
+}
+
 engineproto::Reply Engine::execute(const engineproto::Command& c) {
     using namespace engineproto;
     Reply r;
@@ -536,6 +551,39 @@ engineproto::Reply Engine::execute(const engineproto::Command& c) {
         case Cmd::SetSleep:   services_.setSleep(c.index); break;
         case Cmd::ToggleMute: audio_.toggleMute(); break;
         case Cmd::GetStatus:  break;
+
+        // The settings of the player: what the interface used to set on the audio
+        // manager by itself, moved here one for one.
+        case Cmd::SetBalance:    audio_.setBalance((float)c.number); break;
+        case Cmd::SpeedBy:       audio_.adjustSpeed((float)c.number); break;
+        case Cmd::SetReplayGain: audio_.setReplayGain(c.flag); break;
+        case Cmd::EqGain:        audio_.setEqGain(c.index, (float)c.number); break;
+        case Cmd::EqEnable:      audio_.setEqEnabled(c.flag); break;
+        case Cmd::EqReset:       audio_.resetEq(); break;
+        case Cmd::SetDevice:
+            if (c.index < 0) { audio_.setDevice(nullptr); break; }
+            // By its row in the list that was given last. A device that came or
+            // went since then moves the rows; the name catches that.
+            if ((std::size_t)c.index >= devices_.size() || (!c.text.empty() && devices_[(std::size_t)c.index].name != c.text)) {
+                r.result = Result::Refused; r.message = "that device is not in the list any more"; break;
+            }
+            audio_.setDevice(&devices_[(std::size_t)c.index].id);
+            audio_.setSelectedDeviceIndex(c.index);
+            break;
+        case Cmd::PreferDigital: audio_.setPreferDigital(c.flag); break;
+        case Cmd::ProbeMinted:   audio_.setProbeMinted(c.flag); break;
+        case Cmd::RepinMode:     audio_.setRepinMode(c.index); break;
+        case Cmd::DeepLog:       audio_.setDeepLog(c.flag); break;
+        case Cmd::RecordStop:    audio_.endRecording(); break;
+        case Cmd::CdOpen:
+            if (!audio_.openCD(c.text)) { r.result = Result::Refused; r.message = "no audio disc in that drive"; }
+            break;
+        case Cmd::CdClose:       audio_.closeCD(); if (c.flag) audio_.clearTrackEnd(); break;
+        case Cmd::CdQuietReader: audio_.cdSource().stopReader(); break;
+        case Cmd::EpisodeMark:   services_.markEpisode(c.text, c.text2); break;
+        case Cmd::EpisodeChosen: services_.episodeChosen(); break;
+        case Cmd::BookChosen:    services_.bookChosen(c.text); break;
+        case Cmd::RowMoved:      if (c.index < 0) services_.rowMoved(); else services_.rowMovedTo(c.index); break;
     }
     if (r.result != Result::Ok) r.started = false;
     return r;

@@ -56,6 +56,26 @@ enum class Cmd : int {
     PlaylistAdd,    // text: as for Play. Added to the end of the playlist; nothing is started
     PlaylistRemove, // index: a row of the playlist, from 0
     PlaylistClear,  // every row goes; what plays goes on until its end
+    // Settings of the player (step F2b)
+    SetBalance,    // number: -1 (left) to 1 (right)
+    SpeedBy,       // number: signed; the speed itself stays within 0.5 and 2
+    SetReplayGain, // flag
+    EqGain,        // index: band 0 to 9. number: decibels, -12 to 12
+    EqEnable,      // flag
+    EqReset,       // every band to 0
+    SetDevice,     // index: a row of the last list of devices (-1: the system's default). text: its name, which must still be there
+    PreferDigital, // flag. The iHeart web rendition at the next connect
+    ProbeMinted,   // flag. Diagnostic
+    RepinMode,     // index: 0 to 4
+    DeepLog,       // flag. Diagnostic
+    RecordStop,
+    CdOpen,        // text: the drive ("F", "sr0"). Refused when there is no audio disc
+    CdClose,       // flag: a track end that is waiting is forgotten too
+    CdQuietReader, // a rip is about to read the drive: playback from it ends, nothing is closed
+    EpisodeMark,   // text: the file that was just started. text2: the episode's id
+    EpisodeChosen, // a place in the episode was chosen by hand: no jump to a remembered one
+    BookChosen,    // text: the book. The same for an audiobook
+    RowMoved,      // the current row's number changed and nothing was started. index: the row (-1: where it is now)
 };
 
 struct Command {
@@ -65,6 +85,7 @@ struct Command {
     int           index  = -1;
     bool          flag   = false;
     std::uint64_t id     = 0;        // chosen by the sender, returned in the reply
+    std::string   text2;             // only where the command says so (last, so that the short forms stay as they are)
 };
 
 enum class Result : int {
@@ -184,6 +205,40 @@ inline bool validate(const Command& c, std::string& why) {
         case Cmd::SetSleep:
             if (c.index < 0 || c.index > 1440) { why = "the sleep timer is 0 to 1440 minutes"; return false; }
             return true;
+        case Cmd::SetBalance:
+            if (!std::isfinite(c.number) || std::fabs(c.number) > 1.0) { why = "the balance is -1 to 1"; return false; }
+            return true;
+        case Cmd::SpeedBy:
+            if (!std::isfinite(c.number) || std::fabs(c.number) > 2.0) { why = "the speed step is out of range"; return false; }
+            return true;
+        case Cmd::EqGain:
+            if (c.index < 0 || c.index > 9) { why = "the equaliser has bands 0 to 9"; return false; }
+            if (!std::isfinite(c.number) || std::fabs(c.number) > 12.0) { why = "a band is -12 to 12 dB"; return false; }
+            return true;
+        case Cmd::SetDevice:
+            if (c.index < -1 || c.index > 1000) { why = "no such device"; return false; }
+            return c.text.empty() || detail::textOk(c.text, why);
+        case Cmd::RepinMode:
+            if (c.index < 0 || c.index > 4) { why = "the mode is 0 to 4"; return false; }
+            return true;
+        case Cmd::CdOpen:
+            if (!detail::textOk(c.text, why)) return false;
+            if (c.text.size() > 64) { why = "that is no drive"; return false; }
+            for (const char ch : c.text)
+                if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))) { why = "that is no drive"; return false; }
+            return true;
+        // A file that already plays, and an id out of a feed: they are compared and
+        // kept, never opened, so only their length is a rule.
+        case Cmd::BookChosen:
+        case Cmd::EpisodeMark:
+            if (c.text.empty()) { why = "no file was named"; return false; }
+            if (c.text.size() > kMaxTextBytes || c.text2.size() > kMaxTextBytes) { why = "the name is too long"; return false; }
+            return true;
+        case Cmd::RowMoved:
+            if (c.index < -1 || c.index > 1000000) { why = "no such row"; return false; }
+            return true;
+        case Cmd::SetReplayGain: case Cmd::EqEnable: case Cmd::EqReset: case Cmd::PreferDigital: case Cmd::ProbeMinted:
+        case Cmd::DeepLog: case Cmd::RecordStop: case Cmd::CdClose: case Cmd::CdQuietReader: case Cmd::EpisodeChosen:
         case Cmd::Pause: case Cmd::Resume: case Cmd::Toggle: case Cmd::Stop:
         case Cmd::Next: case Cmd::Previous: case Cmd::SetShuffle: case Cmd::ToggleMute: case Cmd::PlaylistClear:
         case Cmd::QueueClear: case Cmd::GetStatus:

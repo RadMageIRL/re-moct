@@ -90,6 +90,7 @@ void PlaybackServices::rowMoved() { counted_row_ = (int)playlist_.current(); }
 void PlaybackServices::notice(services::Notice n) {
     if (notices_.size() >= 64) notices_.erase(notices_.begin());    // nobody is listening: keep the newest
     notices_.push_back(std::move(n));
+    ++notice_count_;
 }
 
 // The play count. These are the lines that stood at the end of the UI loop,
@@ -252,6 +253,10 @@ int PlaybackServices::sleepRemaining() const {
 
 // A station and its recording. These stood in the UI loop between the toasts.
 void PlaybackServices::watchStation() {
+    // How a connect in the background came out. Taken here once and told to every
+    // client, where the one interface used to take it for itself.
+    if (audio_.takeStreamConnected()) notice({ services::Notice::Kind::StationConnected, audio_.streamUrl(), "", "" });
+    if (audio_.takeStreamFailed())    notice({ services::Notice::Kind::StationFailed, audio_.streamLastError(), "", "" });
     // A stream that was playing and has now died for good. The producer
     // exhausts its reconnect budget and returns; nothing else moved, so the
     // program sat in stream mode showing [BUFFERING] forever. stop() rather than
@@ -312,8 +317,11 @@ void PlaybackServices::tick(long now) {
     }
 }
 
-std::vector<services::Notice> PlaybackServices::takeNotices() {
+std::vector<services::Notice> PlaybackServices::noticesSince(std::uint64_t& seen) const {
     std::vector<services::Notice> out;
-    out.swap(notices_);
+    const std::uint64_t first = notice_count_ - notices_.size();       // the number before the oldest that is kept
+    for (std::uint64_t n = seen < first ? first : seen; n < notice_count_; ++n)
+        out.push_back(notices_[static_cast<std::size_t>(n - first)]);
+    seen = notice_count_;
     return out;
 }

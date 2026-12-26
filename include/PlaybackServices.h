@@ -78,6 +78,8 @@ struct Notice {
         AssumedDiscNotScrobbled,    // the CD's medium was assumed: this track is not scrobbled
         TrackCounted,               // a play was counted for a file: title, artist, album
         SleepTimerFired,            // the sleep timer ran out and playback was stopped
+        StationConnected,           // a station that was asked for plays now. text: its address
+        StationFailed,              // it could not be reached. text: why
         StationLost,                // a station that was playing died for good; playback was stopped. text: why
         RecordingStopped,           // a recording ended by itself (disk full, a format that can not be copied). text: why
         PlaylistLoaded,             // rows that a loader read in the background were installed
@@ -157,8 +159,14 @@ public:
     // Unset: decided and logged, sent nowhere.
     std::function<void(const scrobble::Decision&)> send;
 
-    // Notices since the last call, oldest first.
-    std::vector<services::Notice> takeNotices();
+    // Notices, oldest first. Each has a number; a client keeps the number of the
+    // last one it was given in `seen` and gets what came after it. So every
+    // client sees each notice once and none takes it from another. The newest 64
+    // are kept.
+    std::vector<services::Notice> noticesSince(std::uint64_t& seen) const;
+    std::uint64_t noticeCount() const { return notice_count_; }     // the number of the newest
+    // The same for the one place that asks for all of them (the tests).
+    std::vector<services::Notice> takeNotices() { return noticesSince(taken_); }
 
     // For tests.
     const scrobble::Rule& rule() const { return rule_; }
@@ -192,6 +200,7 @@ private:
     bool        book_resume_pending_ = false;
 
     scrobble::Rule                rule_;
-    std::vector<services::Notice> notices_;
+    std::vector<services::Notice> notices_;        // the newest 64; the last has the number notice_count_
+    std::uint64_t                 notice_count_ = 0, taken_ = 0;
     unsigned long                 steps_ = 0;
 };

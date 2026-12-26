@@ -82,6 +82,35 @@ int main() {
     CHECK(ok({ Cmd::PlaylistAdd, "/m/album" }) && bad({ Cmd::PlaylistAdd, "" }) == "nothing to play was named");
     CHECK(ok({ Cmd::PlaylistRemove, "", 0, 0 }) && bad({ Cmd::PlaylistRemove, "", 0, -1 }) == "no such row");
     CHECK(ok({ Cmd::PlaylistClear }));
+
+    // The settings of the player (step F2b). Their numbers stand from now on too.
+    CHECK(static_cast<int>(Cmd::SetBalance) == 26 && static_cast<int>(Cmd::SpeedBy) == 27 && static_cast<int>(Cmd::SetReplayGain) == 28);
+    CHECK(static_cast<int>(Cmd::EqGain) == 29 && static_cast<int>(Cmd::EqEnable) == 30 && static_cast<int>(Cmd::EqReset) == 31);
+    CHECK(static_cast<int>(Cmd::SetDevice) == 32 && static_cast<int>(Cmd::PreferDigital) == 33 && static_cast<int>(Cmd::ProbeMinted) == 34);
+    CHECK(static_cast<int>(Cmd::RepinMode) == 35 && static_cast<int>(Cmd::DeepLog) == 36 && static_cast<int>(Cmd::RecordStop) == 37);
+    CHECK(static_cast<int>(Cmd::CdOpen) == 38 && static_cast<int>(Cmd::CdClose) == 39 && static_cast<int>(Cmd::CdQuietReader) == 40);
+    CHECK(static_cast<int>(Cmd::EpisodeMark) == 41 && static_cast<int>(Cmd::EpisodeChosen) == 42 && static_cast<int>(Cmd::BookChosen) == 43);
+    CHECK(static_cast<int>(Cmd::RowMoved) == 44);
+    for (const Cmd c : { Cmd::SetReplayGain, Cmd::EqEnable, Cmd::EqReset, Cmd::PreferDigital, Cmd::ProbeMinted, Cmd::DeepLog,
+                         Cmd::RecordStop, Cmd::CdClose, Cmd::CdQuietReader, Cmd::EpisodeChosen }) CHECK(ok({ c }));
+    CHECK(ok({ Cmd::SetBalance, "", -1.0 }) && ok({ Cmd::SetBalance, "", 1.0 }) && ok({ Cmd::SetBalance, "", 0.0 }));
+    CHECK(!bad({ Cmd::SetBalance, "", 1.01 }).empty() && !bad({ Cmd::SetBalance, "", -1.01 }).empty() && !bad({ Cmd::SetBalance, "", std::nan("") }).empty());
+    CHECK(ok({ Cmd::SpeedBy, "", 0.02 }) && ok({ Cmd::SpeedBy, "", -2.0 }) && !bad({ Cmd::SpeedBy, "", 2.1 }).empty() && !bad({ Cmd::SpeedBy, "", std::nan("") }).empty());
+    CHECK(ok({ Cmd::EqGain, "", 12.0, 0 }) && ok({ Cmd::EqGain, "", -12.0, 9 }));
+    CHECK(!bad({ Cmd::EqGain, "", 0.0, 10 }).empty() && !bad({ Cmd::EqGain, "", 0.0, -1 }).empty() && !bad({ Cmd::EqGain, "", 12.5, 0 }).empty() && !bad({ Cmd::EqGain, "", -12.5, 0 }).empty());
+    CHECK(ok({ Cmd::SetDevice, "", 0.0, -1 }) && ok({ Cmd::SetDevice, "Speakers", 0.0, 0 }) && ok({ Cmd::SetDevice, "", 0.0, 3 }));
+    CHECK(!bad({ Cmd::SetDevice, "", 0.0, -2 }).empty() && !bad({ Cmd::SetDevice, "", 0.0, 1001 }).empty() && !bad({ Cmd::SetDevice, "a\nb", 0.0, 0 }).empty());
+    CHECK(ok({ Cmd::RepinMode, "", 0.0, 0 }) && ok({ Cmd::RepinMode, "", 0.0, 4 }) && !bad({ Cmd::RepinMode, "", 0.0, 5 }).empty() && !bad({ Cmd::RepinMode, "", 0.0, -1 }).empty());
+    CHECK(ok({ Cmd::CdOpen, "F" }) && ok({ Cmd::CdOpen, "sr0" }));
+    CHECK(!bad({ Cmd::CdOpen, "" }).empty() && !bad({ Cmd::CdOpen, "../sda" }).empty() && !bad({ Cmd::CdOpen, "F:" }).empty() && !bad({ Cmd::CdOpen, std::string(65, 'a') }).empty());
+    CHECK(ok({ Cmd::BookChosen, "/m/b.m4b" }) && !bad({ Cmd::BookChosen, "" }).empty() && !bad({ Cmd::BookChosen, std::string(4097, 'a') }).empty());
+    {
+        Command e; e.cmd = Cmd::EpisodeMark; e.text = "/m/ep.mp3"; e.text2 = "id 1";
+        CHECK(ok(e)); e.text2.clear(); CHECK(ok(e));               // a feed may give no id
+        e.text2 = std::string(4097, 'i'); CHECK(!bad(e).empty());
+        e.text2 = "id"; e.text.clear(); CHECK(!bad(e).empty());
+    }
+    CHECK(ok({ Cmd::RowMoved }) && ok({ Cmd::RowMoved, "", 0.0, 0 }) && !bad({ Cmd::RowMoved, "", 0.0, -2 }).empty() && !bad({ Cmd::RowMoved, "", 0.0, 1000001 }).empty());
     CHECK(ok({ Cmd::Play, "/m/a.flac", 0, -1, true }));
     CHECK(ok({ Cmd::SetSleep, "", 0, 0 }) && ok({ Cmd::SetSleep, "", 0, 15 }) && ok({ Cmd::SetSleep, "", 0, 1440 }));
     CHECK(bad({ Cmd::SetSleep, "", 0, -1 }) == "the sleep timer is 0 to 1440 minutes");
@@ -98,7 +127,7 @@ int main() {
     // A command number that is none.
     Command junk; junk.cmd = static_cast<Cmd>(9999);
     CHECK(bad(junk) == "unknown command");
-    junk.cmd = static_cast<Cmd>(26);
+    junk.cmd = static_cast<Cmd>(45);
     CHECK(bad(junk) == "unknown command");
     junk.cmd = static_cast<Cmd>(0);
     CHECK(bad(junk) == "unknown command");

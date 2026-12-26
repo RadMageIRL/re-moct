@@ -11,6 +11,7 @@
 #include <chrono>
 
 #include "miniaudio.h"
+#include "PlaybackState.h"
 #include "TrackInfo.h"        // hoisted from this header (slice B) - same struct, zero call-site changes
 #include "LocalFileSource.h"  // the file path as a source object (slice B)
 #include <memory>
@@ -25,7 +26,6 @@
 #include "PluginHost.h"        // core::loadPlugin / LoadedPlugin / PluginLoad (slice c)
 #include "StreamRecorder.h"    // stream-record R1: the host-side capture engine
 
-enum class PlaybackState { Stopped, Playing, Paused };
 
 class AudioManager {
 public:

@@ -20,6 +20,7 @@
 #  include <objbase.h>     // CoInitializeEx, PropVariant*
 #endif
 
+#include "LocalPlayer.h"
 #include "UIManager.h"
 #include "AudioManager.h"
 #include "PlaylistManager.h"
@@ -430,6 +431,12 @@ int main(int argc, char* argv[]) {
         for (int b = 0; b < AudioManager::EQ_BANDS; ++b)
             audio.setEqGain(b, config.eq_gains[b]);
 
+        // The saved station settings: the web rendition, the diagnostic identity,
+        // and how a station that wanders off is brought back.
+        audio.setPreferDigital(config.prefer_digital_stream);
+        audio.setProbeMinted(config.iheart_probe_minted);
+        audio.setRepinMode(config.repin_mode);
+
         // Restore saved playlist
         for (const auto& path : config.playlist_paths)
             playlist.addTrack(path);
@@ -549,10 +556,9 @@ int main(int argc, char* argv[]) {
             }
         } else {
             // ── Start UI ──────────────────────────────────────────────────────
-            UIManager ui(playlist, audio, config,
-                         config.last_dir.empty() ? "" : config.last_dir);
+            LocalPlayer player(engine, audio, playlist);     // the engine above, as the interface sees it
+            UIManager ui(player, config, config.last_dir.empty() ? "" : config.last_dir);
             g_ui    = &ui;
-            ui.attachEngine(&engine);
             if (listener) server.start(std::move(listener), core::localEndpointPath(endpoint));
             ui.quit_requested = [&server] { return server.shutdownRequested(); };   // remoct-x shutdown ends this player too
             // Whatever ends this scope, the clock stops and forgets the UI before the

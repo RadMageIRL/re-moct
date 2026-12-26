@@ -120,6 +120,25 @@ inline constexpr CmdName kCmdNames[] = {
     { engineproto::Cmd::PlaylistAdd,    "add" },
     { engineproto::Cmd::PlaylistRemove, "remove" },
     { engineproto::Cmd::PlaylistClear,  "clear" },
+    { engineproto::Cmd::SetBalance, "balance" },
+    { engineproto::Cmd::SpeedBy, "speed_by" },
+    { engineproto::Cmd::SetReplayGain, "replaygain" },
+    { engineproto::Cmd::EqGain, "eq_gain" },
+    { engineproto::Cmd::EqEnable, "eq_enable" },
+    { engineproto::Cmd::EqReset, "eq_reset" },
+    { engineproto::Cmd::SetDevice, "device" },
+    { engineproto::Cmd::PreferDigital, "prefer_digital" },
+    { engineproto::Cmd::ProbeMinted, "probe_minted" },
+    { engineproto::Cmd::RepinMode, "repin_mode" },
+    { engineproto::Cmd::DeepLog, "deep_log" },
+    { engineproto::Cmd::RecordStop, "record_stop" },
+    { engineproto::Cmd::CdOpen, "cd_open" },
+    { engineproto::Cmd::CdClose, "cd_close" },
+    { engineproto::Cmd::CdQuietReader, "cd_quiet_reader" },
+    { engineproto::Cmd::EpisodeMark, "episode_mark" },
+    { engineproto::Cmd::EpisodeChosen, "episode_chosen" },
+    { engineproto::Cmd::BookChosen, "book_chosen" },
+    { engineproto::Cmd::RowMoved, "row_moved" },
 };
 inline const char* nameOf(engineproto::Cmd c) {
     for (const CmdName& n : kCmdNames) if (n.cmd == c) return n.name;
@@ -190,6 +209,7 @@ inline std::string bye(const std::string& why) {
 inline std::string encode(const engineproto::Command& c) {
     detail::json j{ {"t", "cmd"}, {"id", c.id}, {"cmd", nameOf(c.cmd)} };
     if (!c.text.empty()) j["text"]   = c.text;
+    if (!c.text2.empty()) j["text2"] = c.text2;
     if (c.number != 0.0) j["number"] = c.number;
     if (c.index != -1)   j["index"]  = c.index;
     if (c.flag)          j["flag"]   = true;
@@ -290,6 +310,10 @@ inline bool decodeCommand(const std::string& text, engineproto::Command& out, st
     if (const auto it = j.find("text"); it != j.end()) {
         if (!it->is_string()) { why = "text is not text"; return false; }
         c.text = it->get<std::string>();
+    }
+    if (const auto it = j.find("text2"); it != j.end()) {
+        if (!it->is_string()) { why = "text2 is not text"; return false; }
+        c.text2 = it->get<std::string>();
     }
     if (const auto it = j.find("number"); it != j.end()) {
         if (!it->is_number()) { why = "number is not a number"; return false; }

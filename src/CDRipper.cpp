@@ -2975,7 +2975,7 @@ void CDRipper::worker(std::string          drive_letter,
 }
 
 // ─── Public API ──────────────────────────────────────────────────────────────
-bool CDRipper::start(AudioManager&               audio,
+bool CDRipper::start(const CdInfo&               cd,
                      const std::vector<CDTrack>&  tracks,
                      const std::string&           out_dir,
                      const MBRelease&             rel,
@@ -2990,12 +2990,12 @@ bool CDRipper::start(AudioManager&               audio,
     cancel_.store(false);
     state_.store(RipState::Idle);
     if (thread_.joinable()) thread_.join();
-    audio.cdSource().stopReader();
-    std::string        dl            = audio.cdSource().driveLetter();
-    int                drv_offset    = audio.cdSource().driveOffset();
-    std::string        drv_model     = audio.cdSource().driveModel();
-    uint32_t              full_leadout  = audio.cdSource().fullLeadoutFrame();
-    std::vector<uint32_t> data_trk_frames = audio.cdSource().dataTrackFrames();
+    // (The caller has ended playback from the drive: Cmd::CdQuietReader.)
+    std::string        dl            = cd.driveLetter();
+    int                drv_offset    = cd.driveOffset();
+    std::string        drv_model     = cd.driveModel();
+    uint32_t              full_leadout  = cd.fullLeadoutFrame();
+    std::vector<uint32_t> data_trk_frames = cd.dataTrackFrames();
     auto dev = openDrive(dl);   // may be null — worker reports the error (as baseline)
     // CD-S1: build the extraction plan HERE, so the worker never sees a bare
     // index again. Empty selection == the whole disc, and planAll reproduces

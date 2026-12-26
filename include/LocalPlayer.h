@@ -1,0 +1,127 @@
+#pragma once
+
+// LocalPlayer.h - the engine in this process, as an interface sees it
+// (PlayerPort.h). Experimental (detachable engine, step F2a).
+//
+// A thin adapter: every reader reads the audio manager directly, so an
+// interface in the engine's own process sees what it always saw, at the moment
+// it looks; every command goes through Engine::execute.
+
+#include "AudioManager.h"
+#include "Engine.h"
+#include "PlayerPort.h"
+
+class LocalPlayer final : public PlayerPort {
+public:
+    LocalPlayer(Engine& engine, AudioManager& audio, PlaylistManager& playlist)
+        : engine_(engine), audio_(audio), playlist_(playlist) {}
+
+    // The facts of the drive, from the CD source. Also for the state record.
+    static CdInfo       cdInfo(const AudioManager& a);
+    static RecorderInfo recorderInfo(AudioManager& a);
+
+    bool remote() const override { return false; }
+    void lock() override   { engine_.lock(); }
+    void unlock() override { engine_.unlock(); }
+    void pump() override   { engine_.tick(); }
+    bool onEngineThread() const override { return Engine::onClockThread(); }
+
+    engineproto::Reply execute(const engineproto::Command& c) override { return engine_.execute(c); }
+    engineproto::Reply beginRecording(const RecOptions& o, const std::string& station, const std::string& dir) override { return engine_.beginRecording(o, station, dir); }
+    void recorderArt(const std::string& np, const std::vector<std::uint8_t>& b) override { audio_.streamRecorder().onArt(np, b); }
+    void setDiscTitles(std::map<int, nowplaying::DiscTrack> t, bool assumed) override { engine_.services().setDiscTitles(std::move(t), assumed); }
+    void clearDiscTitles() override { engine_.services().clearDiscTitles(); }
+    void endOfPlayer() override { engine_.services().flushBook(); engine_.services().flushEpisode(); }
+    void setHooks(std::function<void()> replayed, std::function<bool(const std::string&)> cd_reopen) override {
+        engine_.on_track_replayed = std::move(replayed);
+        engine_.cd_reopen = std::move(cd_reopen);
+    }
+    void clearHooks() override { engine_.on_track_replayed = nullptr; engine_.cd_reopen = nullptr; }
+
+    const PlaylistManager& playlist() const override { return playlist_; }
+    PlaylistGate& edit() override                    { return engine_.edit(); }
+    bool savePlaylist(const std::string& p) override { return playlist_.savePlaylist(p); }
+    int  loadingCount() const override               { return playlist_.pendingCount(); }
+    bool isLoading() const override                  { return playlist_.isLoading(); }
+
+    std::vector<services::Notice> takeNotices() override { return engine_.services().noticesSince(seen_); }
+
+    PlaybackState    state() const override         { return audio_.state(); }
+    const TrackInfo& currentTrack() const override  { return audio_.currentTrack(); }
+    double positionSec() const override   { return audio_.positionSec(); }
+    double durationSec() const override   { return audio_.durationSec(); }
+    int    bitrateKbps() const override   { return audio_.bitrateKbps(); }
+    int    currentBpm() const override    { return audio_.currentBpm(); }
+    bool   isCrossfading() const override { return audio_.isCrossfading(); }
+    float  volume() const override        { return audio_.volume(); }
+    bool   muted() const override         { return audio_.muted(); }
+    float  balance() const override       { return audio_.balance(); }
+    float  speed() const override         { return audio_.speed(); }
+    bool   replayGain() const override    { return audio_.replayGain(); }
+    bool   eqEnabled() const override     { return audio_.eqEnabled(); }
+    float  getEqGain(int b) const override { return audio_.getEqGain(b); }
+    std::uint32_t endpointMixRate() const override { return audio_.endpointMixRate(); }
+    bool   bitPerfectActive() const override    { return audio_.bitPerfectActive(); }
+    bool   bitPerfectRequested() const override { return audio_.bitPerfectRequested(); }
+    bool   dspActive() const override           { return audio_.dspActive(); }
+    std::vector<std::string> devices() override { return engine_.devices(); }
+    int    selectedDeviceIndex() const override { return audio_.selectedDeviceIndex(); }
+    int    copySamples(float* dst, int n) override { return audio_.copySamples(dst, n); }
+
+    bool        streamMode() const override        { return audio_.streamMode(); }
+    bool        streamConnecting() const override  { return audio_.streamConnecting(); }
+    bool        streamBuffering() const override   { return audio_.streamBuffering(); }
+    std::string streamUrl() const override         { return audio_.streamUrl(); }
+    std::string streamNowPlaying() const override  { return audio_.streamNowPlaying(); }
+    std::string streamArtUrl() const override      { return audio_.streamArtUrl(); }
+    int         streamPositionSec() const override { return audio_.streamPositionSec(); }
+    RemoctStreamInfo streamInfo() const override   { return audio_.streamInfo(); }
+    std::int32_t     streamEncodedCaps() const override { return audio_.streamEncodedCaps(); }
+    bool        recordingDrainSupported() const override { return audio_.recordingDrainSupported(); }
+    bool        recordingCopySupported() const override  { return audio_.recordingCopySupported(); }
+    RecorderInfo recorder() const override         { return recorderInfo(audio_); }
+
+    bool   cdMode() const override         { return audio_.cdMode(); }
+    int    cdPositionSec() const override  { return audio_.cdPositionSec(); }
+    int    cdDurationSec() const override  { return audio_.cdDurationSec(); }
+    int    cdCurrentTrack() const override { return audio_.cdCurrentTrack(); }
+    CdInfo cdSource() const override       { return cdInfo(audio_); }
+
+    nowplaying::Record nowPlaying() const override { return engine_.services().nowPlaying(); }
+    int  sleepMinutes() const override     { return engine_.services().sleepMinutes(); }
+    int  sleepRemaining() const override   { return engine_.services().sleepRemaining(); }
+    bool playingEpisode() const override   { return engine_.services().playingEpisode(); }
+    std::string episodeId() const override   { return engine_.services().episodeId(); }
+    std::string episodePath() const override { return engine_.services().episodePath(); }
+
+private:
+    Engine&          engine_;
+    AudioManager&    audio_;
+    PlaylistManager& playlist_;
+    std::uint64_t    seen_ = 0;        // the last notice this interface was given
+};
+
+static_assert(kEqBands == AudioManager::EQ_BANDS && kVizSamples == AudioManager::VIZ_BUF_SIZE,
+              "PlayerPort.h names the audio manager's sizes");
+
+inline CdInfo LocalPlayer::cdInfo(const AudioManager& a) {
+    const CDSource& s = a.cdSource();
+    CdInfo i;
+    i.track_list = s.tracks();          i.drive_letter = s.driveLetter();
+    i.drive_model = s.driveModel();     i.drive_offset = s.driveOffset();
+    i.offset_known = s.driveOffsetKnown();
+    i.full_leadout = s.fullLeadoutFrame(); i.data_frames = s.dataTrackFrames();
+    i.is_paused = s.paused();           i.media_removed = s.mediaRemoved();
+    i.open_fail = s.lastOpenFail();
+    return i;
+}
+
+inline RecorderInfo LocalPlayer::recorderInfo(AudioManager& a) {
+    const StreamRecorder& r = a.streamRecorder();
+    RecorderInfo i;
+    i.on = r.recording();           i.elapsed = r.elapsedSec();   i.cut_index = r.cutIndex();
+    i.ads = r.adsSkipped();         i.bytes = r.bytesWritten();   i.dropped = r.droppedFrames();
+    i.finished = static_cast<int>(r.cuts().size());
+    i.error = r.lastError();
+    return i;
+}

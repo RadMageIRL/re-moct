@@ -29,12 +29,10 @@
 #include "CdTrackSelect.h"  // CD-S3: marked synthetic rows -> TOC indices (the one mapping)
 #include "HtoaSpan.h"       // hidden track one audio: TOC-only detection + span
 #include "EncoderQuality.h"
-#include "AudioManager.h"
 #include "PlaylistManager.h"
 #include "Mp4Chapters.h"
 #include "PodcastChapters.h"   // feed-published chapter documents (the sidecar's parser)
 #include "Config.h"
-#include "Engine.h"         // the engine's lock and tick (experimental-detachengine)
 #include "CueResolve.h"     // cue sheets: the album a .cue row opens, and what a virtual track path means
 #include "LrcData.h"
 #include "Toast.h"
@@ -293,12 +291,12 @@ static int parseMp3VbrQ(const std::string& s) {
     return 0;
 }
 
-UIManager::UIManager(const PlaylistManager& playlist, AudioManager& audio,
-                     DigiConfig& config, const std::string& initial_dir,
+UIManager::UIManager(PlayerPort& player, DigiConfig& config,
+                     const std::string& initial_dir,
                      core::INotify* notify, core::IMediaControl* media)
     : notify_(notify ? notify : &core::notifier()),
       media_(media),   // default resolved AFTER initscr (SMTC needs a live HWND)
-      playlist_(playlist), audio_(audio), config_(config)
+      playlist_(player.playlist()), audio_(player), config_(config)
 {
     // ── THE ONE ENUMERATION of the virtual-section flags (slice 17) ─────────
     //
@@ -420,9 +418,8 @@ UIManager::UIManager(const PlaylistManager& playlist, AudioManager& audio,
         current_dir_ = fs::current_path().string();
 
     refreshDir();
-    audio_.setPreferDigital(config_.prefer_digital_stream);   // apply saved stream-mode pref
-    audio_.setProbeMinted(config_.iheart_probe_minted);       // apply saved identity A/B arm (probe)
-    audio_.setRepinMode(config_.repin_mode);                  // apply saved iHeart re-pin mode (F6)
+    // (The three saved station settings are given to the player by the program,
+    // with the volume and the equaliser: an engine with no interface needs them too.)
 
     // OS media control (osmedia-seam): resolve the production default HERE, at the
     // END of the ctor - after initscr() so the SMTC impl has the live wingui HWND
@@ -432,6 +429,13 @@ UIManager::UIManager(const PlaylistManager& playlist, AudioManager& audio,
     // and the loop pumps+drains.
     if (!media_) media_ = &core::mediaControl();
     wireMediaControl();
+
+    // What an engine in this process asks its interface: that a track is about
+    // to be replayed (Discord's clock), and whether the disc in a drive is there.
+    // Called under the engine's lock, on whichever thread ticks; neither draws.
+    // The program clears them before this interface goes (main.cpp).
+    audio_.setHooks([this]() { onTrackReplayed(); },
+                    [this](const std::string& drive) { return reopenCDForAction(drive); });
 
     // Slice 13: say ONCE that play counts were merged, and where the backup is.
     // A migration the user did not ask for should say so and get out of the way -
@@ -469,7 +473,7 @@ void UIManager::showTrackToast(const std::string& title, const std::string& arti
 
 UIManager::~UIManager() {
     if (media_) media_->clear();   // drop the OS now-playing surface on exit
-    if (engine_) engine_->services().flushBook();   // persist resume position if quitting mid-book
+    audio_.endOfPlayer();   // persist resume position if quitting mid-book
     running_ = false;
     lf_poll_active_.store(false);
     if (lf_poll_thread_.joinable()) lf_poll_thread_.join();
@@ -486,7 +490,6 @@ UIManager::~UIManager() {
     if (podcast_dl_thread_.joinable()) podcast_dl_thread_.join();
     if (podcast_art_thread_.joinable()) podcast_art_thread_.join();      // art fetch is bounded by bytesByUrl's timeout
     if (podcast_chap_thread_.joinable()) podcast_chap_thread_.join();    // chapters fetch is bounded by its 15s timeout
-    if (engine_) engine_->services().flushEpisode();   // persist the resume position if quitting mid-episode
     if (mb_search_win_) { delwin(mb_search_win_); mb_search_win_ = nullptr; }
     if (mb_pick_win_)   { delwin(mb_pick_win_);   mb_pick_win_   = nullptr; }
 #ifdef PDCURSES
@@ -511,8 +514,7 @@ UIManager::~UIManager() {
 void UIManager::onWinguiLiveResize() {
     // As onWinguiPaintTick: UI work from inside the wait for a key takes the
     // engine's lock (it is recursive, so a call from inside a draw is fine too).
-    std::optional<Engine::Guard> engine_held;
-    if (engine_) engine_held.emplace(*engine_);
+    PlayerPort::Guard engine_held(audio_);
     // Fires from wingui's WM_SIZE handler during the modal resize-drag, on the UI
     // thread while getch() is blocked in the drag loop. Rebuild + repaint so the
     // window shows live content instead of blanking until the drag is released.
@@ -1179,9 +1181,8 @@ core::MediaStatus UIManager::mediaStatus() const {
 void UIManager::wireMediaControl() {
     MediaRouter::Sinks s;
     // Through the engine's commands (step B2c). The conditions these four had
-    // are the commands' own (Engine::execute). engine_ is attached after this
-    // function runs, so it is looked up when the key arrives, not captured now.
-    auto cmd = [this](engineproto::Cmd c) { if (engine_) engine_->execute({ c }); };
+    // are the commands' own (Engine::execute).
+    auto cmd = [this](engineproto::Cmd c) { audio_.command(c); };
     s.play        = [cmd]{ cmd(engineproto::Cmd::Resume); };
     s.pause       = [cmd]{ cmd(engineproto::Cmd::Pause); };
     s.togglePause = [cmd]{ cmd(engineproto::Cmd::Toggle); };
@@ -1236,42 +1237,38 @@ void UIManager::publishMedia(const std::string& artist, const std::string& track
 // it (Cmd::PlayRow). Gives the row's path when it was started; the callers went
 // on to the recent list and the like only then.
 std::optional<std::string> UIManager::playRow(std::size_t row) {
-    if (!engine_ || row > 1000000) return std::nullopt;
+    if (row > 1000000) return std::nullopt;
     engineproto::Command k;
     k.cmd = engineproto::Cmd::PlayRow; k.index = (int)row;
-    if (engine_->execute(k).result != engineproto::Result::Ok) return std::nullopt;
+    if (audio_.execute(k).result != engineproto::Result::Ok) return std::nullopt;
     return playlist_.currentPath();
 }
 
 // Any other command of the UI, with its reply.
 engineproto::Reply UIManager::send(const engineproto::Command& k) {
-    if (!engine_) { engineproto::Reply r; r.result = engineproto::Result::Refused; r.started = false; return r; }
-    return engine_->execute(k);
+    return audio_.execute(k);
 }
 
 // The playlist and the queue are the engine's. This side reads them through a
 // const reference and changes them through the engine's gate, here.
-PlaylistEdit& UIManager::edit() { return engine_->edit(); }
+PlaylistGate& UIManager::edit() { return audio_.edit(); }
 
 // A transport key of the UI: said as a command, executed by the engine. The UI
 // holds the engine's lock here, so the command runs at once and what the next
 // line reads is already the new state.
 void UIManager::transport(engineproto::Cmd c, double number, int index, bool flag) {
-    if (!engine_) return;
     engineproto::Command k;
     k.cmd = c; k.number = number; k.index = index; k.flag = flag;
-    engine_->execute(k);
+    audio_.execute(k);
 }
 
 void UIManager::manualNext() {
-    if (!engine_) return;
-    const engineproto::Reply r = engine_->execute({ engineproto::Cmd::Next });
+    const engineproto::Reply r = audio_.execute({ engineproto::Cmd::Next });
     if (r.row_changed && config_.follow_playing) pl_cursor_ = (int)playlist_.current();
 }
 
 void UIManager::manualPrevious() {
-    if (!engine_) return;
-    const engineproto::Reply r = engine_->execute({ engineproto::Cmd::Previous });
+    const engineproto::Reply r = audio_.execute({ engineproto::Cmd::Previous });
     if (r.row_changed && config_.follow_playing) pl_cursor_ = (int)playlist_.current();   // gated like manual next
 }
 
@@ -1317,9 +1314,8 @@ void UIManager::ejectDrive(const std::string& drive_entry) {
         // closed (the media-removal unlock runs in the device destructor), rows
         // purged, letter + MB metadata cleared - the same cleanup as the
         // reader-thread eject path.
-        audio_.stop();          // CD branch closes the handle + tears down the device
-        audio_.closeCD();       // idempotent after stop(); covers the stopped case
-        audio_.clearTrackEnd();
+        transport(engineproto::Cmd::Stop);   // CD branch closes the handle + tears down the device
+        audio_.closeCD(true);   // idempotent after the stop; covers the stopped case. A waiting track end is forgotten
         purgeCDRows(spec);
         cd_drive_letter_.clear();
         mb_lookup_.cancel();
@@ -1456,23 +1452,10 @@ bool UIManager::reopenCDForAction(const std::string& drive) {
     return false;
 }
 
-// The engine asks the UI three things it can not know by itself: whether a
-// podcast episode just ended (it must not run on into the music), that a track
-// is about to be replayed (the scrobbler has to be told), and whether a
-// podcast is playing (then nothing is armed behind it). Called under the
-// engine's lock, on whichever thread ticks; none of them draws.
-void UIManager::attachEngine(Engine* e) {
-    engine_ = e;
-    if (!e) return;
-    e->on_track_replayed    = [this]() { onTrackReplayed(); };
-    e->cd_reopen            = [this](const std::string& drive) { return reopenCDForAction(drive); };
-}
-
 void UIManager::run() {
     // The UI holds the engine's lock for all of its loop. It is given up only
     // for the wait for a key, below, which is when the engine's clock works.
-    std::optional<Engine::Guard> engine_held;
-    if (engine_) engine_held.emplace(*engine_);
+    PlayerPort::Guard engine_held(audio_);
     // REMOCT_X_STALL=<after>,<for> (seconds): a test hook of the experimental
     // build. The UI thread stands still for <for> seconds, <after> seconds into
     // the run, with the lock given up, as a terminal that takes no output would
@@ -1485,7 +1468,7 @@ void UIManager::run() {
         }
     }
     const uint32_t run_started = port::tickMs();
-    if (engine_) engine_->services().rowMoved();    // the restored row is no start
+    audio_.rowMoved();    // the restored row is no start
     // Directory watch - poll every ~2s for changes
     constexpr int DIR_POLL_INTERVAL = 25;
     try { dir_mtime_ = fs::last_write_time(current_dir_); } catch (...) {}
@@ -1499,7 +1482,7 @@ void UIManager::run() {
         // engine's (Engine::tick). The UI still calls it here, in the place the two
         // calls stood, so a frame sees the same state as before; the engine's own
         // clock calls it too, in between, while this loop waits for a key.
-        if (engine_) engine_->tick(); else audio_.pollEvents();
+        audio_.pump();
         // OS media control (osmedia-seam): service the transport (Linux MPRIS bus;
         // Windows no-op) then drain queued transport commands on THIS (UI) thread,
         // beside the seek flush. Commands from an OS callback are applied here, not
@@ -1559,7 +1542,7 @@ void UIManager::run() {
         // safe; the fetch is one the scrobbler/art paths already make. The
         // panel refreshes its live state at ~2 Hz (80 ms ticks x 6).
         if (audio_.streamMode()) {
-            const bool recording = audio_.streamRecorder().recording();
+            const bool recording = audio_.recorder().recording();
             // Drive the SAME radio-art machinery the Info pane uses (single-
             // in-flight guard, negative cache, provider order: station cover
             // then an iTunes/Deezer song-entity lookup) whenever radio art is
@@ -1583,7 +1566,7 @@ void UIManager::run() {
                     if (!key.empty() && radio_bytes_key_ == key && radio_bytes_resolved_ &&
                         !radio_bytes_.empty() && np != rec_art_pushed_key_) {
                         rec_art_pushed_key_ = np;
-                        audio_.streamRecorder().onArt(np, radio_bytes_);
+                        audio_.recorderArt(np, radio_bytes_);
                     }
                 }
             }
@@ -1592,7 +1575,7 @@ void UIManager::run() {
         }
         // [REC] pulse driver: a redraw every ~0.64s while recording so the
         // badge breathes (one atomic read per tick when idle).
-        if (audio_.streamRecorder().recording() && (++rec_pulse_tick_ % 8) == 0) {
+        if (audio_.recorder().recording() && (++rec_pulse_tick_ % 8) == 0) {
             ++rec_pulse_;
             redraw_needed_.store(true);
         }
@@ -1649,15 +1632,7 @@ void UIManager::run() {
         // deliberately skips streams (curIsStream), so these own stream toasts -
         // no double toast. (Dos-found closing slice 5: "Streaming"/"FAILED"
         // toasts were dead on Linux - same class as 4f0b240 / 91caf7a.)
-        if (audio_.takeStreamConnected()) {
-            // Label from the URL actually streaming, not playlist_.current(): a
-            // station launched from the override queue has no playlist row, so
-            // current() is stale (the prior file) and would mislabel the toast.
-            std::string t = stationLabel(audio_.streamUrl());
-            showTrackToast("Streaming", t, "");
-        }
-        if (audio_.takeStreamFailed())
-            radioProblem("Radio stream connect FAILED", audio_.streamLastError());
+        // Both outcomes are told by the engine as notices (drainEngineNotices).
 
         // (A station that died for good is stopped by the engine, and a recording
         // that ended by itself is closed by it: PlaybackServices::watchStation.
@@ -1745,8 +1720,7 @@ void UIManager::run() {
         // When CD is playing, use the reader thread's media_removed_ flag
         if (audio_.cdMode() && audio_.cdSource().mediaRemoved()) {
             purgeCDRows(cd_drive_letter_);
-            audio_.closeCD();
-            audio_.clearTrackEnd();
+            audio_.closeCD(true);        // and a waiting track end is forgotten
             cd_drive_letter_.clear();
             cd_fail_count_ = 0;
             cd_poll_ticks_ = 0;
@@ -1950,8 +1924,7 @@ void UIManager::run() {
             stall_after_ms = -1;
             Log::write("engine", "UI thread stalls now (REMOCT_X_STALL)");
             {
-                std::optional<Engine::Release> away;
-                if (engine_) away.emplace(*engine_);
+                PlayerPort::Release away(audio_);
                 std::this_thread::sleep_for(std::chrono::milliseconds(stall_for_ms));
             }
             Log::write("engine", "UI thread is back");
@@ -1961,8 +1934,7 @@ void UIManager::run() {
         int ch;
         {
             // The engine's own clock works while the UI waits for a key.
-            std::optional<Engine::Release> waiting;
-            if (engine_) waiting.emplace(*engine_);
+            PlayerPort::Release waiting(audio_);
             ch = getch();
         }
 
@@ -2038,7 +2010,7 @@ void UIManager::run() {
 void UIManager::tickFrame() {
     // Nothing draws on the engine's clock thread. If that ever happens it is a
     // fault in the separation, and it is better seen in the log than on screen.
-    if (Engine::onClockThread()) { Log::write("engine", "FAULT: a frame was asked for on the engine clock"); return; }
+    if (audio_.onEngineThread()) { Log::write("engine", "FAULT: a frame was asked for on the engine clock"); return; }
     // Force redraw when marquee is scrolling so title updates every tick
     {
         const auto& track = audio_.currentTrack();
@@ -2139,8 +2111,7 @@ void UIManager::tickFrame() {
 void UIManager::onWinguiPaintTick() {
     // Called from inside the wait for a key (the window's modal loop), where the
     // UI does not hold the engine's lock: this is UI work, so it takes it.
-    std::optional<Engine::Guard> engine_held;
-    if (engine_) engine_held.emplace(*engine_);
+    PlayerPort::Guard engine_held(audio_);
     static bool in_paint_tick = false;
     if (in_paint_tick) return;
     in_paint_tick = true;
@@ -2197,7 +2168,7 @@ void UIManager::drawOverlay() {
 // Visualizer DSP – FFT magnitude integrated into log-spaced frequency bins
 // ─────────────────────────────────────────────────────────────────────────────
 void UIManager::computeVizBins() {
-    static constexpr int N = AudioManager::VIZ_BUF_SIZE;
+    static constexpr int N = kVizSamples;
     static float samples[N];
 
     // ── viz-normalize tunables (dial on hardware, no rebuild-per-guess) ──────
@@ -2672,7 +2643,7 @@ void UIManager::drawRecPanel() {
     if (!config_.awesome_mode)
         mvwaddstr(w, 0, (BOX_W - (int)strlen(title)) / 2, title);
 
-    auto& rec = audio_.streamRecorder();
+    RecorderInfo rec = audio_.recorder();
 
     // Station display name (the "RADIO: " prefix is a pane affordance, not a name)
     std::string st = stationLabel(audio_.streamUrl());
@@ -3001,16 +2972,15 @@ DiscPick UIManager::applyReleaseTitles(const MBRelease& rel) {
 // the engine's services need and only this side has. Handed over whole whenever
 // they change.
 void UIManager::pushCdIdentity() {
-    if (!engine_) return;
     std::map<int, nowplaying::DiscTrack> titles;
     for (const auto& [tnum, id] : cd_identity_) titles[tnum] = { id.title, id.artist, id.album };
-    engine_->services().setDiscTitles(std::move(titles), cd_identity_assumed_);
+    audio_.setDiscTitles(std::move(titles), cd_identity_assumed_);
 }
 
 void UIManager::clearCdIdentity() {
     cd_identity_.clear();
     cd_identity_assumed_ = false;
-    if (engine_) engine_->services().clearDiscTitles();
+    audio_.clearDiscTitles();
 }
 
 // ─── The picker's medium stage ───────────────────────────────────────────────
@@ -3370,7 +3340,7 @@ void UIManager::drawTitleBar() {
     // atomic) - no stored UI flag exists, so a stale badge is impossible:
     // every engine teardown path (stop/station switch/file/CD/quit) already
     // clears recording() via the R1 hooks.
-    if (audio_.streamRecorder().recording()) modes += " [REC]";
+    if (audio_.recorder().recording()) modes += " [REC]";
     if (!playlist_.queueEmpty())
         modes += " [Q:" + std::to_string(playlist_.queueSize()) + "]";
     if (config_.toast_enabled) modes += " [TOAST]";
@@ -3396,8 +3366,8 @@ void UIManager::drawTitleBar() {
         const std::string lbl = releaseLabel(mb_release_, resolvedPick(mb_release_, ntr));
         if (!lbl.empty()) modes += " [" + lbl + "]";
     }
-    if (engine_ && engine_->services().sleepMinutes() > 0) {
-        int remaining = engine_->services().sleepRemaining();
+    if (audio_.sleepMinutes() > 0) {
+        int remaining = audio_.sleepRemaining();
         char sstr[24];
         std::snprintf(sstr, sizeof(sstr), " [SLEEP %dm]", remaining);
         modes += sstr;
@@ -3485,7 +3455,7 @@ void UIManager::drawTitleBar() {
     // ASCII (repeat/shuffle tags), so byte offset == columns for the prefix;
     // dispWidth handles any UTF-8 (MB album) that follows. ASCII overpaint,
     // both curses builds, both themes (CP_STATUS_ERR is the red pair).
-    if (audio_.streamRecorder().recording()) {
+    if (audio_.recorder().recording()) {
         size_t p = right.find(" [REC]");
         if (p != std::string::npos) {
             int col = screen_cols_ - dispWidth(right) + (int)p + 1;
@@ -3992,8 +3962,8 @@ void UIManager::drawPlaylist() {
         hdr += std::to_string(std::max(pos, 1)) + "/" + std::to_string(pl_tracks) + "]";
     }
     if (htoa_row) hdr += "  +1 HTOA";
-    if (playlist_.isLoading()) {
-        hdr += "  [loading " + std::to_string(playlist_.pendingCount()) + "...]";
+    if (audio_.isLoading()) {
+        hdr += "  [loading " + std::to_string(audio_.loadingCount()) + "...]";
     } else if (!total_str.empty()) {
         hdr += "  " + total_str;
     }
@@ -5068,7 +5038,7 @@ void UIManager::drawEq() {
     if (bar_area_rows < 4) return;
 
     int scale_w  = 5;  // space for "+12 |" on left edge
-    int band_w   = std::max(3, (cols - 2 - scale_w) / AudioManager::EQ_BANDS);
+    int band_w   = std::max(3, (cols - 2 - scale_w) / kEqBands);
     float max_db = 12.0f;
     int   half   = bar_area_rows / 2;
 
@@ -5085,7 +5055,7 @@ void UIManager::drawEq() {
         mvwaddch(w, 1 + half, x, '-');
     wattroff(w, COLOR_PAIR(CP_DIM));
 
-    for (int b = 0; b < AudioManager::EQ_BANDS; ++b) {
+    for (int b = 0; b < kEqBands; ++b) {
         float db  = audio_.getEqGain(b);
         int   col = scale_w + b * band_w;
         bool  sel = (b == eq_cursor_);
@@ -5184,7 +5154,7 @@ void UIManager::drawDevices() {
 
             const bool ico = config_.nerd_icons;
             std::string mark = (is_current && !ico) ? "> " : "  ";
-            std::string body = " " + mark + scrollToWidth(device_list_[(size_t)di].name, cols - 4, text_scroll_offset_);
+            std::string body = " " + mark + scrollToWidth(device_list_[(size_t)di], cols - 4, text_scroll_offset_);
             std::wstring wline = utf8_to_wide(padToWidth(body, cols));
             mvwaddnwstr(w, i + 1, 0, wline.c_str(), (int)wline.size());
             if (ico && is_current) {   // active-device glyph on the reserved mark cell
@@ -6522,8 +6492,7 @@ void UIManager::radioProblem(const char* what, const std::string& why) {
 // What the engine's services have to tell the listener. The engine decides
 // that something happened; how it is shown is decided here.
 void UIManager::drainEngineNotices() {
-    if (!engine_) return;
-    for (const services::Notice& n : engine_->services().takeNotices()) {
+    for (const services::Notice& n : audio_.takeNotices()) {
         switch (n.kind) {
             case services::Notice::Kind::AssumedDiscNotScrobbled:
                 // A toast, not mb_status_: the ambiguity note already occupies that
@@ -6535,6 +6504,15 @@ void UIManager::drainEngineNotices() {
             case services::Notice::Kind::SleepTimerFired:
             case services::Notice::Kind::PlaylistLoaded:
                 redraw_needed_.store(true);
+                break;
+            case services::Notice::Kind::StationConnected:
+                // Label from the address that is streaming, not playlist_.current(): a
+                // station launched from the override queue has no playlist row, so
+                // current() is stale (the prior file) and would mislabel the toast.
+                showTrackToast("Streaming", stationLabel(n.text), "");
+                break;
+            case services::Notice::Kind::StationFailed:
+                radioProblem("Radio stream connect FAILED", n.text);
                 break;
             case services::Notice::Kind::StationLost:
                 // A recording that was played to its end is not a loss.
@@ -6629,12 +6607,11 @@ void UIManager::updateScrobbler() {
         && !config_.discord_presence
         )
         return;   // nothing to drive (no scrobbler, no Discord) -> no-op
-    if (!engine_) return;
 
     // WHAT IS PLAYING is the engine's record now (NowPlaying.h): the engine
     // makes it once and its scrobble rule reads the same one. What follows is
     // the presentation of that record: the OS media card and Discord.
-    const nowplaying::Record rec = engine_->services().nowPlaying();
+    const nowplaying::Record rec = audio_.nowPlaying();
     if (rec.kind == nowplaying::Kind::Nothing) {
         // Stopped. (The scrobble identity is reset by the rule itself.)
         if (discord_active_) { discord_.clearActivity(); discord_active_ = false; }
@@ -7014,7 +6991,7 @@ void UIManager::handleInput(int ch) {
     // N/Esc first (close always works; recording continues), then the
     // recording-view keys, then settings keys, then start.
     if (ui_overlay_ == UIOverlay::RecPanel) {
-        auto& rec = audio_.streamRecorder();
+        RecorderInfo rec = audio_.recorder();
         if (ch == 'n' || ch == 'N' || ch == 27) {
             ui_overlay_ = UIOverlay::None;      // close; [REC] badge carries state
             redraw_needed_.store(true);
@@ -7026,8 +7003,8 @@ void UIManager::handleInput(int ch) {
                                                 // + clears the drain signal
                 // Session-end summary: the ads-skipped count rides the toast -
                 // the Discard trust surface survives past the live panel.
-                std::string sum = std::to_string(rec.cuts().size() -
-                                                 (size_t)rec.adsSkipped()) + " cut(s) saved";
+                rec = audio_.recorder();        // the last cut is closed now and counts
+                std::string sum = std::to_string(rec.finishedCuts() - rec.adsSkipped()) + " cut(s) saved";
                 if (int sk = rec.adsSkipped(); sk > 0)
                     sum += ", " + std::to_string(sk) + " ad(s) skipped";
                 showTrackToast("Recording stopped", sum, "");
@@ -7136,11 +7113,10 @@ void UIManager::handleInput(int ch) {
             if (st.rfind("RADIO: ", 0) == 0) st = st.substr(7);
             // abi-cluster: start through the wrapper so the keep-draining
             // signal travels with the recorder lifecycle.
-            if (audio_.beginRecording(opt, st, rec_dir_.empty() ? CDRipper::recordingsDir()
-                                                                : rec_dir_))
-                rec.onTitle(audio_.streamNowPlaying());   // seed the first label
-            else
-                showTrackToast("Recording failed", rec.lastError(), "");
+            const engineproto::Reply began = audio_.beginRecording(
+                opt, st, rec_dir_.empty() ? CDRipper::recordingsDir() : rec_dir_);   // (it also gives the first cut its label)
+            if (began.result != engineproto::Result::Ok)
+                showTrackToast("Recording failed", began.message, "");
             redraw_needed_.store(true);         // panel flips to recording view
             return;
         }
@@ -7360,7 +7336,8 @@ void UIManager::handleInput(int ch) {
         // worker embeds and writes THESE bytes instead of re-fetching a front
         // cover and quietly overriding the choice. Empty = it fetches as before.
         cd_ripper_.setArtOverride(rip_art_bytes_);
-        cd_ripper_.start(audio_, tracks, out_dir, rel, chosen, std::move(opt),
+        if (!cd_ripper_.isActive()) transport(engineproto::Cmd::CdQuietReader);   // the ripper reads the drive now
+        cd_ripper_.start(audio_.cdSource(), tracks, out_dir, rel, chosen, std::move(opt),
             [this](const RipProgress& p) {
                 rip_status_ = p.status_msg;
                 rip_msg_ticks_ = 0;
@@ -7599,7 +7576,7 @@ void UIManager::handleInput(int ch) {
             case KEY_LEFT:  case 'h':
                 if (eq_cursor_ > 0) { --eq_cursor_; } return;
             case KEY_RIGHT: case 'l':
-                if (eq_cursor_ < AudioManager::EQ_BANDS-1) { ++eq_cursor_; } return;
+                if (eq_cursor_ < kEqBands-1) { ++eq_cursor_; } return;
             case KEY_UP:    case 'k':
                 audio_.setEqGain(eq_cursor_, audio_.getEqGain(eq_cursor_) + 1.0f);
                 if (!audio_.eqEnabled()) audio_.setEqEnabled(true);
@@ -7682,15 +7659,14 @@ void UIManager::handleInput(int ch) {
                 if (device_cursor_ > 0) --device_cursor_;
                 return;
             case 'd':
-                audio_.setDevice(nullptr);
+                audio_.setDevice(-1);
                 right_pane_ = RightPane::Playlist;
                 return;
             case '\n': case KEY_ENTER: case '\r':
                 if (!device_list_.empty()) {
                     device_cursor_ = std::clamp(device_cursor_, 0,
                                      (int)device_list_.size()-1);
-                    audio_.setDevice(&device_list_[(size_t)device_cursor_].id);
-                    audio_.setSelectedDeviceIndex(device_cursor_);
+                    audio_.setDevice(device_cursor_, device_list_[(size_t)device_cursor_]);
                     right_pane_ = RightPane::Playlist;
                 }
                 return;
@@ -7806,7 +7782,7 @@ void UIManager::handleInput(int ch) {
                                             chapters_ep_art_is_feed_,
                                             chapters_ep_art_disk_,
                                             chapters_ep_chapters_url_);
-                            if (engine_) engine_->services().episodeChosen();   // the choice wins
+                            audio_.episodeChosen();   // the choice wins
                         } else {
                             // Plain file or book: full playlist bookkeeping.
                             // addTrack dedups, so a playlist-origin row reuses its
@@ -7825,7 +7801,7 @@ void UIManager::handleInput(int ch) {
                                 // Pre-latch the book-progress transition so
                                 // updateBookProgress does not arm its one-shot
                                 // resume over the chapter seek below.
-                                if (engine_) engine_->services().bookChosen(chapters_for_path_);
+                                audio_.bookChosen(chapters_for_path_);
                             }
                             config_.addRecentTrack(chapters_for_path_);
                         }
@@ -8175,7 +8151,7 @@ void UIManager::handleInput(int ch) {
             config_.save();
             if (config_.follow_playing) {   // snap to the playing row now, not next track change
                 if (auto row = nowPlayingRow()) pl_cursor_ = (int)*row;
-                if (engine_) engine_->services().rowMoved();  // keep the sync marker coherent
+                audio_.rowMoved();  // keep the sync marker coherent
             }
             redraw_needed_.store(true);
             showTrackToast(config_.follow_playing ? "Follow playing: ON"
@@ -8421,7 +8397,7 @@ void UIManager::handleInput(int ch) {
             break;
         case 5:  // Ctrl+E - stream recording: the [Rec] panel (stream-record R2)
             if (ui_overlay_ != UIOverlay::None) break;  // already showing a modal
-            if (audio_.streamMode() || audio_.streamRecorder().recording()) {
+            if (audio_.streamMode() || audio_.recorder().recording()) {
                 // Idle -> settings view; recording -> live-state view (the
                 // draw fn branches on the recorder's own state).
                 ui_overlay_ = UIOverlay::RecPanel;
@@ -8648,7 +8624,7 @@ void UIManager::handleInput(int ch) {
             // Cycle through sleep presets: 0→15→30→45→60→90→0
             static const int presets[] = {15,30,45,60,90,0};
             static const int npresets  = 6;
-            int cur = engine_ ? engine_->services().sleepMinutes() : 0;
+            int cur = audio_.sleepMinutes();
             int next = 0;
             for (int i = 0; i < npresets; ++i) {
                 if (presets[i] > cur) { next = presets[i]; break; }
@@ -8668,9 +8644,7 @@ void UIManager::handleInput(int ch) {
             if (right_pane_ == RightPane::Devices) {
                 right_pane_ = RightPane::Playlist;
             } else {
-                device_list_.clear();
-                for (auto& d : audio_.enumerateDevices())
-                    device_list_.push_back({d.name, d.id});
+                device_list_ = audio_.devices();
                 device_cursor_ = std::max(0, audio_.selectedDeviceIndex());
                 right_pane_ = RightPane::Devices;
             }
@@ -9442,9 +9416,10 @@ void UIManager::gotoClose(bool commit) {
 
                 if (is_playlist && fs::exists(target)) {
                     std::size_t before = playlist_.size();
-                    edit().loadPlaylist(target);
+                    int miss = 0;
+                edit().loadPlaylist(target, &miss);
                     std::size_t after  = playlist_.size();
-                    if (int miss = playlist_.lastLoadMissing(); miss > 0)
+                    if (miss > 0)
                         showTrackToast("Playlist loaded", std::to_string(miss) + " file(s) not found", "");
                     if (after > before) {
                         // Jump to the first genuinely-new entry (trust the size
@@ -9490,14 +9465,15 @@ void UIManager::gotoClose(bool commit) {
                 for (char& c : ext) c = (char)std::tolower((unsigned char)c);
                 if (ext != ".m3u" && ext != ".m3u8" && ext != ".pls" && ext != ".xspf")
                     target += ".m3u";
-                playlist_.savePlaylist(target);
+                audio_.savePlaylist(target);
                 break;
             }
             case InputMode::LoadM3U: {
                 std::size_t before = playlist_.size();
-                edit().loadPlaylist(target);
+                int miss = 0;
+                edit().loadPlaylist(target, &miss);
                 std::size_t after  = playlist_.size();
-                if (int miss = playlist_.lastLoadMissing(); miss > 0)
+                if (miss > 0)
                     showTrackToast("Playlist loaded", std::to_string(miss) + " file(s) not found", "");
                 if (after > before) {
                     // Jump to the first genuinely-new entry. Dedup may have
@@ -10290,8 +10266,9 @@ void UIManager::activateSelection() {
             std::string ext = full.extension().string();
             std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
             if (ext == ".m3u" || ext == ".m3u8" || ext == ".pls" || ext == ".xspf") {
-                edit().loadPlaylist(full.string());
-                if (int miss = playlist_.lastLoadMissing(); miss > 0)
+                int miss = 0;
+                edit().loadPlaylist(full.string(), &miss);
+                if (miss > 0)
                     showTrackToast("Playlist loaded", std::to_string(miss) + " file(s) not found", "");
                 pl_cursor_ = 0; pl_scroll_ = 0;
             }
@@ -10577,7 +10554,7 @@ void UIManager::activateDrive(const std::string& drive_entry) {
                 edit().addCDTrack(letter + ":" + title, title, t.duration_sec);
             }
             pl_cursor_ = 0; pl_scroll_ = 0;
-            if (engine_) engine_->services().rowMovedTo(0);
+            audio_.rowMoved(0);
             right_pane_ = RightPane::Playlist;
             return;
         }
@@ -10608,7 +10585,7 @@ void UIManager::activateDrive(const std::string& drive_entry) {
                 edit().addCDTrack(spec + ":" + title, title, t.duration_sec);
             }
             pl_cursor_ = 0; pl_scroll_ = 0;
-            if (engine_) engine_->services().rowMovedTo(0);
+            audio_.rowMoved(0);
             right_pane_ = RightPane::Playlist;
             return;
         }
@@ -11586,7 +11563,7 @@ const std::unordered_set<std::string>& UIManager::sparkleWinners() {
     // exactly when the playlist is largest - the one case this cache exists to avoid.
     // Re-arm rather than cache the empty answer, or the final drain would leave this
     // holding "nothing sparkles" until the next mutation.
-    if (playlist_.isLoading()) { sparkle_dirty_ = true; return sparkle_winners_; }
+    if (audio_.isLoading()) { sparkle_dirty_ = true; return sparkle_winners_; }
 
     const auto& ps = playStats();   // hoisted: the accessor is cheap but not free
     std::int64_t best = 0;
@@ -12405,16 +12382,10 @@ void UIManager::refreshPodcastArt(const std::string& url, bool is_feed,
 // definition, no drift. Deliberately NOT path-based: an episode played as an ordinary
 // browser file is a file (Dos ruling D), and it never sets playingEpisodePath().
 bool UIManager::isPlayingPodcast() const {
-    return engine_ && engine_->services().playingEpisode();
+    return audio_.playingEpisode();
 }
-const std::string& UIManager::playingEpisodeId() const {
-    static const std::string none;
-    return engine_ ? engine_->services().episodeId() : none;
-}
-const std::string& UIManager::playingEpisodePath() const {
-    static const std::string none;
-    return engine_ ? engine_->services().episodePath() : none;
-}
+std::string UIManager::playingEpisodeId() const { return audio_.episodeId(); }
+std::string UIManager::playingEpisodePath() const { return audio_.episodePath(); }
 
 // Play a cached episode file: standalone (NOT added to the playlist, so it never
 // mixes into the music queue or scrobbles). Resume is applied by the per-tick
@@ -12426,7 +12397,7 @@ void UIManager::playEpisodeFile(const std::string& local_path, const std::string
     send({ engineproto::Cmd::PlayPath, local_path });
     // What an episode is (it does not scrobble, nothing is armed behind it, it
     // stops at its end, its place is remembered) is the engine's from here.
-    if (engine_) engine_->services().markEpisode(local_path, id);
+    audio_.markEpisode(local_path, id);
     // slice 5: the art shown in the Info pane while this episode plays.
     podcast_playing_art_url_     = art_url;
     podcast_playing_art_is_feed_ = art_is_feed;

@@ -3,7 +3,7 @@
 #include "CDSource.h"
 #include "MBLookup.h"
 #include "StringUtils.h"
-#include "AudioManager.h"
+#include "PlayerPort.h"      // CdInfo: the drive and the disc, as plain facts
 #include "RipFormats.h"   // RipFormat/RipOptions — the format-selection surface
 #include "core/ICdIo.h"   // device transport seam (slice 8) — no windows.h here
 
@@ -151,7 +151,7 @@ public:
     //   {2,6,8}        true/false a subset, with or without the hidden track
     //
     // Nothing marked never sets rip_htoa, so the pair is unambiguous.
-    bool start(AudioManager&               audio,
+    bool start(const CdInfo&               cd,
                const std::vector<CDTrack>& tracks,
                const std::string&          out_dir,
                const MBRelease&            rel,

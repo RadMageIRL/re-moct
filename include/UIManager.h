@@ -1,8 +1,6 @@
 #pragma once
 #include <functional>
 #include <memory>
-class Engine;                    // Engine.h
-class PlaylistEdit;
 namespace cue { struct Album; }   // CueResolve.h; the browser holds one by pointer
 #include "EngineProtocol.h"
 #include "TextInput.h"
@@ -32,9 +30,8 @@ namespace cue { struct Album; }   // CueResolve.h; the browser holds one by poin
 #include "LastFm.h"
 #include "ListenBrainz.h"
 #include "DiscordRP.h"
-#include "AudioManager.h"
+#include "PlayerPort.h"      // the player: all this interface knows of it
 #include "VizFFT.h"
-#include "miniaudio.h"
 #include "LrcData.h"
 #include "Mp4Chapters.h"
 #include "AwesomeThemes.h"
@@ -65,20 +62,18 @@ public:
     // tests inject a fake here (constructor injection - no setNotify global).
     // media == nullptr -> the production platform impl (core::mediaControl());
     // tests inject a fake here (constructor injection, the notify_ pattern).
-    UIManager(const PlaylistManager& playlist, AudioManager& audio,
-              DigiConfig& config,
+    UIManager(PlayerPort& player, DigiConfig& config,
               const std::string& initial_dir = "",
               core::INotify* notify = nullptr,
               core::IMediaControl* media = nullptr);
     ~UIManager();
-    // The playback engine this UI drives and is driven beside (Engine.h). Set
-    // once, before run(). The UI holds the engine's lock for all of its loop
-    // except the wait for a key.
-    void attachEngine(Engine* e);
+    // The player this interface shows and drives: an engine in this process or in
+    // another one (PlayerPort.h). The interface holds its lock for all of its
+    // loop except the wait for a key.
     // Asked once per pass of the loop: has somebody outside told the program to end?
     std::function<bool()> quit_requested;
     void transport(engineproto::Cmd c, double number = 0.0, int index = -1, bool flag = false);
-    PlaylistEdit& edit();        // every change to the playlist and the queue: the engine's gate
+    PlaylistGate& edit();        // every change to the playlist and the queue: the engine's gate
     std::optional<std::string> playRow(std::size_t row);
     engineproto::Reply send(const engineproto::Command& k);
 
@@ -325,7 +320,6 @@ private:
     // Queue-aware preload (XF C3), UI-thread-only mirrors for NextArm.h's
     // reconcile: the last path handed to preloadNext, and the failure latch.
     // Never read back from AudioManager - next_path_ is audio-thread-mutated.
-    Engine* engine_ = nullptr;     // owns arming and auto-advance since step B2a
     // Last nowPlayingRow() seen by the run-loop follow-sync (-1 = none). The
     // F3 cursor snap triggers on a CHANGE in this, not in playlist_.current():
     // starting a stream never moves current(), so song->radio / CD->radio were
@@ -371,8 +365,8 @@ private:
     // everything above ~sr/8 (~5.5 kHz) - the top ~10 bars were noise-derived.
     // Members, not locals: tables/scratch precomputed once, magnitude() is
     // allocation-free (per-frame hot path). Proven by tests/viz_fft_test.cpp.
-    VizFFT<AudioManager::VIZ_BUF_SIZE> viz_fft_;
-    std::array<float, AudioManager::VIZ_BUF_SIZE / 2> viz_fft_mag_ {};
+    VizFFT<kVizSamples> viz_fft_;
+    std::array<float, kVizSamples / 2> viz_fft_mag_ {};
     // Coupled per-band peak normalization (viz-normalize A+B). MEMBERS with slow
     // decay persisting across calls - the bug this replaced was a loop-scope
     // `static float peak_mag` acting as one global AGC shared by all 64 bands,
@@ -407,7 +401,7 @@ private:
     std::vector<std::string> gotoGetMatches(const std::string& partial) const;
 
     const PlaylistManager& playlist_;   // read only: every change goes through the engine (PlaylistEdit.h)
-    AudioManager&    audio_;
+    PlayerPort&      audio_;     // the player. (The name is the old one, on purpose: what reads "audio_.volume()" reads as it did.)
     DigiConfig&      config_;
 
     // Lyrics
@@ -419,8 +413,7 @@ private:
     int chapter_cursor_  = 0;
 
     // Device picker state
-    struct DeviceEntry { std::string name; ma_device_id id; };
-    std::vector<DeviceEntry> device_list_;
+    std::vector<std::string> device_list_;   // the names, as the player gave them
     int device_cursor_ = 0;
 
     // EQ state
@@ -1269,8 +1262,8 @@ private:
     // The podcast episode currently playing (resume latch + played-on-finish).
     // (Which episode plays, its place and its one-time seek are the engine's:
     // PlaybackServices. These two read them.)
-    const std::string& playingEpisodeId() const;
-    const std::string& playingEpisodePath() const;
+    std::string playingEpisodeId() const;
+    std::string playingEpisodePath() const;
 
     void startEpisodePlay(int episode_index);  // download-if-needed, then play
     void playEpisodeFile(const std::string& local_path, const std::string& id,

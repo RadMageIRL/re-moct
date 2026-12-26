@@ -369,6 +369,28 @@ int main() {
         CHECK(now().path == C && now().playlist_index == 2);                 // the refused one moved nothing
         r = send({ Cmd::PlayRow, "", 0, 0 });
         CHECK(settle([&](const engineproto::Status& s) { return s.path == A && s.playlist_index == 0; }));
+        // A file by itself: it plays, and neither a row nor the selection changes.
+        {
+            const int rows_before = now().playlist_length, index_before = now().playlist_index;
+            r = send({ Cmd::PlayPath, B });
+            CHECK(r.result == Result::Ok && r.started && !r.row_changed);
+            CHECK(settle([&](const engineproto::Status& s) { return s.state == "playing" && s.path == B; }));
+            CHECK(now().playlist_length == rows_before && now().playlist_index == index_before);
+            r = send({ Cmd::PlayPath, "eng_nosuch.wav" });
+            CHECK(r.result == Result::Ok && !r.started);                    // said to the caller, not thrown away
+            r = send({ Cmd::PlayStream, "http://127.0.0.1:9/none", 0, 77 });
+            CHECK(r.result == Result::Refused && r.message == "no such row" && !r.started);
+            CHECK(send({ Cmd::PlayRow, "", 0, 0 }).started);
+            CHECK(settle([&](const engineproto::Status& s) { return s.path == A && s.playlist_index == 0; }));
+        }
+        // The side panes' next and previous: the queue is left alone.
+        CHECK(send({ Cmd::QueueAdd, C }).result == Result::Ok && now().queue_length == 1);
+        r = send({ Cmd::Next, "", 0, -1, true });
+        CHECK(r.result == Result::Ok);
+        CHECK(settle([&](const engineproto::Status& s) { return s.path == B && s.playlist_index == 1 && s.queue_length == 1; }));
+        r = send({ Cmd::Previous, "", 0, -1, true });
+        CHECK(settle([&](const engineproto::Status& s) { return s.path == A && s.playlist_index == 0 && s.queue_length == 1; }));
+        CHECK(send({ Cmd::QueueClear }).result == Result::Ok && now().queue_length == 0);
         // The queue goes first and moves no row.
         CHECK(send({ Cmd::QueueAdd, C }).result == Result::Ok && now().queue_length == 1);
         CHECK(send({ Cmd::QueueAdd, "eng_nosuch.wav" }).result == Result::Refused && now().queue_length == 1);

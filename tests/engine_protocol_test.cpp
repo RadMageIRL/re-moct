@@ -68,6 +68,15 @@ int main() {
     CHECK(ok({ Cmd::PlayRow, "", 0, 0 }) && ok({ Cmd::PlayRow, "", 0, 41 }));
     CHECK(bad({ Cmd::PlayRow, "", 0, -1 }) == "no such row");
     CHECK(bad({ Cmd::PlayRow, "", 0, 2000000 }) == "no such row");
+    CHECK(static_cast<int>(Cmd::PlayPath) == 19 && static_cast<int>(Cmd::PlayStream) == 20);
+    CHECK(ok({ Cmd::PlayPath, "/pod/episode.mp3" }));
+    CHECK(bad({ Cmd::PlayPath, "" }) == "nothing to play was named");
+    CHECK(bad({ Cmd::PlayPath, "a\nb" }) == "the name holds a control character");
+    CHECK(ok({ Cmd::PlayStream, "http://example.invalid/live" }) && ok({ Cmd::PlayStream, "http://example.invalid/live", 0, 7 }));
+    CHECK(bad({ Cmd::PlayStream, "" }) == "nothing to play was named");
+    CHECK(bad({ Cmd::PlayStream, "http://example.invalid/live", 0, -2 }) == "no such row");
+    CHECK(bad({ Cmd::PlayStream, "http://example.invalid/live", 0, 2000000 }) == "no such row");
+    CHECK(ok({ Cmd::Next, "", 0, -1, true }) && ok({ Cmd::Previous, "", 0, -1, true }));
 
     // Indices.
     CHECK(ok({ Cmd::SetRepeat, "", 0, 0 }) && ok({ Cmd::SetRepeat, "", 0, 1 }) && ok({ Cmd::SetRepeat, "", 0, 2 }));
@@ -80,7 +89,7 @@ int main() {
     // A command number that is none.
     Command junk; junk.cmd = static_cast<Cmd>(9999);
     CHECK(bad(junk) == "unknown command");
-    junk.cmd = static_cast<Cmd>(19);
+    junk.cmd = static_cast<Cmd>(21);
     CHECK(bad(junk) == "unknown command");
     junk.cmd = static_cast<Cmd>(0);
     CHECK(bad(junk) == "unknown command");

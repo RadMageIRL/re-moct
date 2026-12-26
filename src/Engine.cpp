@@ -430,7 +430,11 @@ engineproto::Reply Engine::execute(const engineproto::Command& c) {
         case Cmd::Stop:   audio_.stop(); break;
         case Cmd::Next:
             // The UI's manual next, moved: the queue goes first and has no row.
-            if (!playlist_.queueEmpty()) {
+            if (c.flag) {
+                // The side panes' next: no queue, no drive, the row as it is.
+                if (auto p = playlist_.next(); p.has_value()) audio_.play(p.value());
+                else                                          audio_.stop();
+            } else if (!playlist_.queueEmpty()) {
                 if (auto qe = playlist_.queuePop(); qe.has_value()) {
                     audio_.clearNext();
                     startRow(qe->path, r);
@@ -443,7 +447,9 @@ engineproto::Reply Engine::execute(const engineproto::Command& c) {
             }
             break;
         case Cmd::Previous:
-            if (auto p = playlist_.previous(); p.has_value()) {
+            if (c.flag) {
+                if (auto p = playlist_.previous(); p.has_value()) audio_.play(p.value());
+            } else if (auto p = playlist_.previous(); p.has_value()) {
                 r.row_changed = true;
                 startRow(p.value(), r);
             }
@@ -476,9 +482,19 @@ engineproto::Reply Engine::execute(const engineproto::Command& c) {
                 audio_.playCDTrack(track_num);
                 break;
             }
-            audio_.play(p);
+            r.started = audio_.play(p);
             break;
         }
+        case Cmd::PlayPath:
+            // A file by itself (a downloaded episode): no row, nothing selected.
+            r.started = audio_.play(c.text);
+            break;
+        case Cmd::PlayStream:
+            // A station. Connecting happens on a worker; this returns at once.
+            if (c.index >= 0 && !playlist_.selectAt((std::size_t)c.index)) { r.result = Result::Refused; r.message = "no such row"; break; }
+            if (c.index >= 0) r.row_changed = true;
+            audio_.beginStream(c.text);
+            break;
         case Cmd::QueueAdd:   queueNamed(c.text, r); break;
         case Cmd::QueueRemove:
             if (c.index >= playlist_.queueSize()) { r.result = Result::Refused; r.message = "no such entry"; }
@@ -487,5 +503,6 @@ engineproto::Reply Engine::execute(const engineproto::Command& c) {
         case Cmd::QueueClear: playlist_.queueClear(); audio_.clearNext(); break;
         case Cmd::GetStatus:  break;
     }
+    if (r.result != Result::Ok) r.started = false;
     return r;
 }

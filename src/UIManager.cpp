@@ -1243,6 +1243,12 @@ std::optional<std::string> UIManager::playRow(std::size_t row) {
     return playlist_.currentPath();
 }
 
+// Any other command of the UI, with its reply.
+engineproto::Reply UIManager::send(const engineproto::Command& k) {
+    if (!engine_) { engineproto::Reply r; r.result = engineproto::Result::Refused; r.started = false; return r; }
+    return engine_->execute(k);
+}
+
 // A transport key of the UI: said as a command, executed by the engine. The UI
 // holds the engine's lock here, so the command runs at once and what the next
 // line reads is already the new state.
@@ -8073,8 +8079,10 @@ void UIManager::handleInput(int ch) {
                             // existing row; a [Books]/browser file joins the
                             // playlist exactly as its Enter handler would.
                             std::size_t idx = playlist_.addTrack(chapters_for_path_);
-                            if (idx != std::string::npos) playlist_.selectAt(idx);
-                            if (!audio_.play(chapters_for_path_)) {
+                            const engineproto::Reply started = (idx != std::string::npos && idx <= 1000000)
+                                ? send({ engineproto::Cmd::PlayRow, "", 0.0, (int)idx })
+                                : send({ engineproto::Cmd::PlayPath, chapters_for_path_ });
+                            if (!started.started) {
                                 showTrackToast("Cannot play file", "", "");
                                 return;
                             }
@@ -8312,14 +8320,10 @@ void UIManager::handleInput(int ch) {
                 return;
             }
             case 'n': case 'N':
-                if (auto p = playlist_.next(); p.has_value()) {
-                    audio_.play(p.value());
-                } else audio_.stop();
+                transport(engineproto::Cmd::Next, 0.0, -1, true);       // this pane's own next: see the command
                 return;
             case 'p': case 'P':
-                if (auto p = playlist_.previous(); p.has_value()) {
-                    audio_.play(p.value());
-                }
+                transport(engineproto::Cmd::Previous, 0.0, -1, true);
                 return;
             default: return;
         }
@@ -8334,14 +8338,10 @@ void UIManager::handleInput(int ch) {
             case '-': case '_': transport(engineproto::Cmd::VolumeBy, -5.0); break;
             case '=': case '+': transport(engineproto::Cmd::VolumeBy, +5.0); break;
             case 'n': case 'N':
-                if (auto p = playlist_.next(); p.has_value()) {
-                    audio_.play(p.value());
-                } else audio_.stop();
+                transport(engineproto::Cmd::Next, 0.0, -1, true);       // this pane's own next: see the command
                 break;
             case 'p': case 'P':
-                if (auto p = playlist_.previous(); p.has_value()) {
-                    audio_.play(p.value());
-                }
+                transport(engineproto::Cmd::Previous, 0.0, -1, true);
                 break;
             case '[': requestSeek(-5.0); break;
             case ']': requestSeek(+5.0); break;
@@ -8388,7 +8388,7 @@ void UIManager::handleInput(int ch) {
             status_msg_yellow_ = true;
             redraw_needed_.store(true);
             if (audio_.streamMode())                 // reconnect now so it takes effect
-                audio_.beginStream(audio_.streamUrl());
+                send({ engineproto::Cmd::PlayStream, audio_.streamUrl() });
             break;
         case 16:  // Ctrl+P - PROBE: toggle iHeart digital-handshake identity arm
                   // (anon vs minted anonymous profileId). Hidden A/B control; only has
@@ -8401,7 +8401,7 @@ void UIManager::handleInput(int ch) {
                                ? "Probe: minted profileId arm (deep log only)"
                                : "Probe: anon handshake arm", "", "");
             if (audio_.streamMode())                 // reconnect now so the arm takes effect
-                audio_.beginStream(audio_.streamUrl());
+                send({ engineproto::Cmd::PlayStream, audio_.streamUrl() });
             break;
         case 20:  // Ctrl+T - toggle Classic / Awesome theme
             config_.awesome_mode = !config_.awesome_mode;
@@ -9848,8 +9848,7 @@ void UIManager::gotoClose(bool commit) {
                     std::size_t idx = playlist_.addStream(url, label);
                     pl_cursor_  = (int)idx;   // scroll placed by the draw-time invariant
                     right_pane_ = RightPane::Playlist;
-                    playlist_.selectAt(idx);
-                    audio_.beginStream(url);   // non-blocking; connects on a worker thread
+                    send({ engineproto::Cmd::PlayStream, url, 0.0, (int)idx });   // selects the row; connects on a worker thread
                     showTrackToast("Negotiating Radio Stream...", label, "");
                 }
                 break;
@@ -10337,10 +10336,9 @@ void UIManager::activateSelection() {
             // URL, so re-selecting a station just jumps to its existing row.
             std::size_t idx = playlist_.addStream(url, label);
             pl_cursor_ = (int)idx;   // reported bug fix: scroll placed by the draw-time invariant
-            playlist_.selectAt(idx);
             right_pane_ = RightPane::Playlist;
             in_radio_search_ = false;
-            audio_.beginStream(url);   // non-blocking; connects on a worker thread
+            send({ engineproto::Cmd::PlayStream, url, 0.0, (int)idx });   // selects the row; connects on a worker thread
             showTrackToast("Negotiating Radio Stream...", label, "");
             return;
         }
@@ -12697,7 +12695,7 @@ void UIManager::playEpisodeFile(const std::string& local_path, const std::string
                                 const std::string& art_url, bool art_is_feed,
                                 const std::string& art_disk,
                                 const std::string& chapters_url) {
-    audio_.play(local_path);
+    send({ engineproto::Cmd::PlayPath, local_path });
     podcast_playing_id_     = id;
     podcast_playing_path_   = local_path;
     podcast_playing_pos_    = 0.0;

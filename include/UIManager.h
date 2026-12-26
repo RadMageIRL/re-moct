@@ -75,6 +75,7 @@ public:
     void attachEngine(Engine* e);
     void transport(engineproto::Cmd c, double number = 0.0, int index = -1, bool flag = false);
     std::optional<std::string> playRow(std::size_t row);
+    engineproto::Reply send(const engineproto::Command& k);
 
     void run();
     void requestRedraw() { redraw_needed_.store(true); }

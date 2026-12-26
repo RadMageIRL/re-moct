@@ -59,10 +59,11 @@ media control, the recorder's title feed, resume positions, the sleep timer, pla
 
 ## Step 3, as far as it goes: commands, status and events in one process
 
-`include/EngineProtocol.h` is plain data and one validator: eighteen commands (play, pause,
+`include/EngineProtocol.h` is plain data and one validator: twenty commands (play, pause,
 resume, toggle, stop, next, previous, seek to, seek by, volume, shuffle, repeat, queue add,
-queue remove, queue clear, status; then volume by a step and play a row, which were added
-later and took the next free numbers), a reply, and a status record. `validate()` is the one
+queue remove, queue clear, status; then volume by a step, play a row, play a file by itself
+and play a station, which were added later and took the next free numbers), a reply, and a
+status record. `validate()` is the one
 gate; every command passes it before the engine acts, also when the sender is in the same
 process. The protocol number is 1. A field or a command may be added; nothing is renamed.
 
@@ -86,21 +87,25 @@ process. The protocol number is 1. A field or a command may be added; nothing is
 | `r`, `z` | repeat, shuffle |
 | `n`, `p` | next, previous |
 | `Enter` on a playlist row, a file, a cue track, a recent track, a favourite, a book, a library track; and the start after a playlist or folder was added while stopped | play a row (the UI adds the row, the engine selects and starts it) |
+| `Enter` on a station, a station from the search, a station address typed in; `Ctrl+K` and the probe key, which connect again | play a station (its row is selected first when it has one) |
+| a downloaded podcast episode | play a file by itself: no row is added, none is selected |
+| a chapter chosen in another file than the playing one | play a row, or the file by itself when it can have no row; the reply says whether the file could be opened |
+| `n` and `p` in the tag editor and in the visualizer pane | next and previous with a flag: the queue is skipped and the row is handed to the file player as it is. That is what these two panes always did, and it is kept, not approved |
 | OS media keys (MPRIS, Windows media transport) | resume, pause, toggle, stop, next, previous |
 
 The logic of each of these moved into `Engine::execute` or was already one call.
 
+**No place in the UI starts playback by itself any more.** `UIManager.cpp` holds no call of
+`AudioManager::play`, `beginStream` or `playCDTrack`.
+
 **What it does not send through it yet:**
 
-- The four places that start a station (`beginStream`), the start of a downloaded podcast
-  episode, and the chapter list's start of another file. Each has preparation of its own.
-- Next and previous in the tag editor and the visualizer pane (four places). They skip the
-  queue, unlike `n` and `p` elsewhere; that is how the released program behaves, and it was
-  left alone here.
-- The 18 stops the UI makes for reasons of its own (quit, eject, a deleted file, a failed
-  stream), and the two seeks that restore a resume position.
+- The 16 stops the UI makes for reasons of its own (quit, eject, a deleted file, a failed
+  stream, the sleep timer), and the two seeks that restore a resume position.
 - Everything that changes the playlist or the queue. The UI adds rows, removes them, sorts
   and queues by itself, and reads the playlist by row every frame.
+- Everything that is not transport: the equaliser, the output device, crossfade, the
+  recorder, the visualiser's data.
 
 `play` (by name) and `queue add` exist as commands and are tested without a UI
 (`tests/engine_clock_test.cpp`, block 5); the UI does not use them, because its own adds

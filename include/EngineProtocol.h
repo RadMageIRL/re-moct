@@ -36,8 +36,8 @@ enum class Cmd : int {
     Resume,
     Toggle,
     Stop,
-    Next,
-    Previous,
+    Next,          // flag: as the two side panes do it (the queue is skipped, the row goes to the file player as it is)
+    Previous,      // flag: the same
     SeekTo,        // number: seconds from the start of the track
     SeekBy,        // number: seconds, signed
     SetVolume,     // number: 0 to 200 (percent; above 100 is the program's boost)
@@ -49,6 +49,8 @@ enum class Cmd : int {
     GetStatus,
     VolumeBy,      // number: percent points, signed (added after the first sixteen; their numbers stand)
     PlayRow,       // index: a row of the playlist, from 0. Selected and started
+    PlayPath,      // text: a file. Played by itself: no row is added and none is selected
+    PlayStream,    // text: the address of a station. index: its row, selected first (-1: no row)
 };
 
 struct Command {
@@ -71,6 +73,7 @@ struct Reply {
     Result        result = Result::Ok;
     std::string   message;           // empty when Ok
     bool          row_changed = false;   // Next/Previous/Play: the playlist's current row moved
+    bool          started = true;        // PlayRow/PlayPath: false when the file could not be opened
 };
 
 struct Status {
@@ -144,7 +147,12 @@ inline bool validate(const Command& c, std::string& why) {
     switch (c.cmd) {
         case Cmd::Play:
         case Cmd::QueueAdd:
+        case Cmd::PlayPath:
             return detail::textOk(c.text, why);
+        case Cmd::PlayStream:
+            if (!detail::textOk(c.text, why)) return false;
+            if (c.index < -1 || c.index > 1000000) { why = "no such row"; return false; }
+            return true;
         case Cmd::SeekTo:
             if (!std::isfinite(c.number) || c.number < 0.0 || c.number > kMaxSeekSeconds) { why = "the position is out of range"; return false; }
             return true;

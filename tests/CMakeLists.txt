@@ -631,6 +631,14 @@ target_link_libraries(cd_pipeline_test PRIVATE ${CDIO_LIBS})
 add_test(NAME cd_pipeline_test COMMAND cd_pipeline_test)
 set_tests_properties(cd_pipeline_test PROPERTIES TIMEOUT 120)
 
+# stand_in_test: the thread that does the playback part of the UI loop while a write
+# to the terminal does not come back (include/StandIn.h). Header only; both jobs.
+add_executable(stand_in_test stand_in_test.cpp)
+target_include_directories(stand_in_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(stand_in_test PRIVATE $<$<PLATFORM_ID:Linux>:pthread>)
+add_test(NAME stand_in_test COMMAND stand_in_test)
+set_tests_properties(stand_in_test PROPERTIES TIMEOUT 60)
+
 if(WIN32)
     # xfade_handoff_test: the REAL AudioManager on generated WAVs through a real
     # (muted) device - the swap-adjacent file path Slice B restructures: gapless

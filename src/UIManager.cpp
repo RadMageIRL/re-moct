@@ -587,7 +587,7 @@ void UIManager::servicePendingMove() {
     if (right_pane_ == RightPane::Visualizer || vizStripShown())
         computeVizBins();
     drawAnimatedPanes();   // stages; the single flush is ours
-    doupdate();
+    show();
 }
 
 #ifdef PDCURSES
@@ -712,12 +712,12 @@ void UIManager::resizeWindows() {
         for (int c = 0; c < screen_cols_; ++c)
             mvaddch(r, c, ' ');
     wnoutrefresh(stdscr);
-    doupdate();
+    show();
 #endif
 
     if (screen_rows_ < 9 || screen_cols_ < 40) {
         wnoutrefresh(stdscr);
-        doupdate();
+        show();
         redraw_needed_.store(true);
         return;
     }
@@ -725,7 +725,7 @@ void UIManager::resizeWindows() {
     createWindows();
     redraw_needed_.store(false);
     drawAll();
-    doupdate();  // extra flush to guarantee frame hits the terminal
+    show();  // extra flush to guarantee frame hits the terminal
 }
 
 #ifdef REMOCT_PROBE
@@ -1461,11 +1461,120 @@ bool UIManager::reopenCDForAction(const std::string& drive) {
     return false;
 }
 
+// The parts of the loop that go on while the screen waits. Each is called from the
+// loop at the place where it always stood; playbackHeldUp() is the other caller.
+void UIManager::pumpMedia() {
+    if (config_.os_media_control) {
+        media_->pump();
+        // Transport applies regardless of any open modal - a media key should
+        // work whatever the TUI is showing - EXCEPT during an active CD rip,
+        // where the ripper owns the drive and a background track-switch
+        // (manualNext -> closeCD/playCDTrack) would corrupt it. Drop queued
+        // commands for that window only (osmedia-seam, the modal confirm).
+        if (cd_ripper_.isActive()) media_router_.clear();
+        else                       media_router_.drain();
+    }
+}
+
+void UIManager::flushDueSeek() {
+    if (seek_.pending() &&
+        std::chrono::steady_clock::now() - last_seek_apply_ >= std::chrono::milliseconds(100))
+        flushPendingSeek();
+}
+
+void UIManager::publishMediaPosition() {
+    if (config_.os_media_control) {
+        core::MediaStatus st = mediaStatus();
+        if (st == core::MediaStatus::Stopped) {
+            if (media_last_valid_) {
+                media_->clear();
+                media_last_valid_ = false;
+                media_last_artist_.clear(); media_last_track_.clear(); media_last_art_.clear();
+            }
+        } else {
+            double pos = audio_.streamMode() ? (double)audio_.streamPositionSec()
+                                             : audio_.positionSec();
+            double dur = audio_.streamMode() ? 0.0 : audio_.durationSec();
+            // CD override, mirroring drawProgress: durationSec() reads the
+            // file-decoder duration, which is 0 in CD mode - without this
+            // the OS card showed duration 0 for a playing CD. (Streams
+            // stay 0 above: live, no meaningful duration.)
+            if (audio_.cdMode()) {
+                pos = (double)audio_.cdPositionSec();
+                dur = (double)audio_.cdDurationSec();
+            }
+            media_->updatePosition(pos, dur, st);
+        }
+    }
+}
+
+void UIManager::checkSleepTimer() {
+    if (sleep_minutes_ > 0) {
+        auto elapsed = std::chrono::duration_cast<std::chrono::minutes>(
+            std::chrono::steady_clock::now() - sleep_start_).count();
+        if (elapsed >= sleep_minutes_) {
+            audio_.stop();
+            sleep_minutes_ = 0;
+            redraw_needed_.store(true);
+        }
+    }
+}
+
+void UIManager::noteTrackChange() {
+    int cur = (int)playlist_.current();
+    if (cur != last_playlist_current_for_sync_) {
+        last_playlist_current_for_sync_ = cur;
+        // Toast for a new FILE track. Skip when the newly current entry is a
+        // radio stream: streams aren't reflected in audio_.currentTrack()
+        // (it still holds the last file), so toasting here re-announces the
+        // stale file - the double toast on file->radio. The radio path
+        // (beginStream -> "Negotiating/Streaming") owns stream toasts.
+        bool curIsStream = (cur >= 0 && (size_t)cur < playlist_.size()
+                            && isStreamPath(playlist_.at((size_t)cur).path));
+        const auto& track = audio_.currentTrack();
+        if (!curIsStream && !track.path.empty()) {
+            config_.recordPlay(track.path);
+            invalidatePlayStats();   // the one thing that changes the source
+            if (config_.toast_enabled)
+                showTrackToast(track.title, track.artist, track.album);
+        }
+    }
+}
+
+// Run by the stand-in (StandIn.h), and only while the UI thread is held up in a
+// write to the terminal or in getch(): what plays next, what is counted, the media
+// keys, the sleep timer. In the loop's order. Nothing here may draw, and no caller
+// of show() may hold a lock: the UI thread cannot give it back until the write ends.
+void UIManager::playbackHeldUp() {
+    audio_.pollEvents();
+    reconcileNextArm();
+    pumpMedia();
+    flushDueSeek();
+    updateScrobbler();
+    publishMediaPosition();
+    updateBookProgress();
+    updatePodcastProgress();
+    checkSleepTimer();
+    noteTrackChange();
+}
+
+// Every write to the terminal, and the read of a key, which can write as well.
+void UIManager::show()          { StandIn::Away a(stand_in_.get()); doupdate(); }
+void UIManager::show(WINDOW* w) { StandIn::Away a(stand_in_.get()); wrefresh(w); }
+int  UIManager::readKey()       { StandIn::Away a(stand_in_.get()); return getch(); }
+
 void UIManager::run() {
     last_playlist_current_for_sync_ = (int)playlist_.current();
     // Directory watch - poll every ~2s for changes
     constexpr int DIR_POLL_INTERVAL = 25;
     try { dir_mtime_ = fs::last_write_time(current_dir_); } catch (...) {}
+
+#ifndef _WIN32
+    // Longer than getch()'s own 80 ms by far, so in ordinary use it never runs.
+    // Not on Windows: the program paints its own window there and is not held up.
+    stand_in_ = std::make_unique<StandIn>([this] { playbackHeldUp(); },
+                                          StandIn::ms(400), StandIn::ms(80));
+#endif
 
     while (running_) {
         servicePendingMove();     // WM_MOVING repaint; never touches geometry
@@ -1483,21 +1592,10 @@ void UIManager::run() {
         // beside the seek flush. Commands from an OS callback are applied here, not
         // inline in the callback - the marshal. pump()/drain() are cheap no-ops when
         // media is disabled or idle.
-        if (config_.os_media_control) {
-            media_->pump();
-            // Transport applies regardless of any open modal - a media key should
-            // work whatever the TUI is showing - EXCEPT during an active CD rip,
-            // where the ripper owns the drive and a background track-switch
-            // (manualNext -> closeCD/playCDTrack) would corrupt it. Drop queued
-            // commands for that window only (osmedia-seam, the modal confirm).
-            if (cd_ripper_.isActive()) media_router_.clear();
-            else                       media_router_.drain();
-        }
+        pumpMedia();
         // Flush a coalesced seek once the user stops hammering [/] (the cooldown
         // makes single taps instant and turns held repeats into a few seeks, not many).
-        if (seek_.pending() &&
-            std::chrono::steady_clock::now() - last_seek_apply_ >= std::chrono::milliseconds(100))
-            flushPendingSeek();
+        flushDueSeek();
         updateScrobbler();   // publishes now-playing to the OS on change (publishMedia)
         pollPodcastFetch();  // podcasts: install a finished feed fetch off the worker thread
         pollLibraryScan();   // library: install a finished scan off the worker thread
@@ -1508,29 +1606,7 @@ void UIManager::run() {
         // its own signal emission) + clear on the transition to stopped so the OS
         // surface does not keep a dead track. Metadata itself is pushed on change
         // by publishMedia from updateScrobbler.
-        if (config_.os_media_control) {
-            core::MediaStatus st = mediaStatus();
-            if (st == core::MediaStatus::Stopped) {
-                if (media_last_valid_) {
-                    media_->clear();
-                    media_last_valid_ = false;
-                    media_last_artist_.clear(); media_last_track_.clear(); media_last_art_.clear();
-                }
-            } else {
-                double pos = audio_.streamMode() ? (double)audio_.streamPositionSec()
-                                                 : audio_.positionSec();
-                double dur = audio_.streamMode() ? 0.0 : audio_.durationSec();
-                // CD override, mirroring drawProgress: durationSec() reads the
-                // file-decoder duration, which is 0 in CD mode - without this
-                // the OS card showed duration 0 for a playing CD. (Streams
-                // stay 0 above: live, no meaningful duration.)
-                if (audio_.cdMode()) {
-                    pos = (double)audio_.cdPositionSec();
-                    dur = (double)audio_.cdDurationSec();
-                }
-                media_->updatePosition(pos, dur, st);
-            }
-        }
+        publishMediaPosition();
         // Stream-record R2: hand the polled now-playing to the recorder -
         // onTitle dedups internally (a repeat can never cut twice) and
         // no-ops when idle/split-off, so the unconditional per-tick call is
@@ -1740,15 +1816,7 @@ void UIManager::run() {
             redraw_needed_.store(true);
 
         // Sleep timer check
-        if (sleep_minutes_ > 0) {
-            auto elapsed = std::chrono::duration_cast<std::chrono::minutes>(
-                std::chrono::steady_clock::now() - sleep_start_).count();
-            if (elapsed >= sleep_minutes_) {
-                audio_.stop();
-                sleep_minutes_ = 0;
-                redraw_needed_.store(true);
-            }
-        }
+        checkSleepTimer();
 
         // Slice 3: the old stopped-state media poll here was removed. Slice 1
         // proved it never checked real media - stop() closes the handle, so it
@@ -1935,26 +2003,7 @@ void UIManager::run() {
                 redraw_needed_.store(true);
             }
         }
-        {
-            int cur = (int)playlist_.current();
-            if (cur != last_playlist_current_for_sync_) {
-                last_playlist_current_for_sync_ = cur;
-                // Toast for a new FILE track. Skip when the newly current entry is a
-                // radio stream: streams aren't reflected in audio_.currentTrack()
-                // (it still holds the last file), so toasting here re-announces the
-                // stale file - the double toast on file->radio. The radio path
-                // (beginStream -> "Negotiating/Streaming") owns stream toasts.
-                bool curIsStream = (cur >= 0 && (size_t)cur < playlist_.size()
-                                    && isStreamPath(playlist_.at((size_t)cur).path));
-                const auto& track = audio_.currentTrack();
-                if (!curIsStream && !track.path.empty()) {
-                    config_.recordPlay(track.path);
-                    invalidatePlayStats();   // the one thing that changes the source
-                    if (config_.toast_enabled)
-                        showTrackToast(track.title, track.artist, track.album);
-                }
-            }
-        }
+        noteTrackChange();
 
         // Follow-the-playing-row (F3): snap the cursor on ANY now-playing change
         // (file, CD, stream), not just playlist_.current() changes - starting a
@@ -1980,7 +2029,7 @@ void UIManager::run() {
         }
 
         // ── 2. GRAB INPUT after geometry is confirmed valid ──
-        int ch = getch();
+        int ch = readKey();
 
         // KEY_RESIZE or Ctrl+L: force layout recalculation and redraw
         if (ch == KEY_RESIZE || ch == 12) {
@@ -2044,6 +2093,7 @@ void UIManager::run() {
 
         tickFrame();
     }
+    stand_in_.reset();
 }
 
 // wingui-move-repaint: one frame of the main loop's post-input body - advance the
@@ -2106,7 +2156,7 @@ void UIManager::tickFrame() {
             if (y + 1 < screen_rows_) mvaddnstr(y + 1, x2, m2, screen_cols_);
         }
         wnoutrefresh(stdscr);
-        doupdate();
+        show();
         redraw_needed_.store(false);
     } else
     if (redraw_needed_.load()) {
@@ -2139,7 +2189,7 @@ void UIManager::tickFrame() {
             drawOverlay();
         } else {
         drawAnimatedPanes();
-        doupdate();
+        show();
         }
     }
 }
@@ -2394,7 +2444,7 @@ void UIManager::drawAll() {
         wnoutrefresh(win_viz_);
     wnoutrefresh(win_progress_);
     wnoutrefresh(win_cmdline_);
-    doupdate();
+    show();
 }
 
 void UIManager::drawRipConfirm() {   // slice 6: common (ncurses + portable CDSource)
@@ -2652,7 +2702,7 @@ void UIManager::drawRipConfirm() {   // slice 6: common (ncurses + portable CDSo
     mvwhline(w, mode_y + 6, 1, ACS_HLINE, BOX_W - 2);
     mvwprintw(w, mode_y + 7, 3, "Out  %s", disp_dir.c_str());
 
-    wrefresh(w);
+    show(w);
     delwin(w);
 }
 
@@ -2833,7 +2883,7 @@ void UIManager::drawRecPanel() {
         mvwaddstr(w, BOX_H - 2, 3, "[X] Stop          [N/Esc] Close (keeps recording)");
     }
 
-    wrefresh(w);
+    show(w);
     delwin(w);
 }
 
@@ -12938,7 +12988,7 @@ void UIManager::drawPodcastPlayConflict() {
     mvwaddstr(w, 5, 3, "[W] Wait - queue this to play next");
     mvwaddstr(w, 6, 3, "[P] Play now - interrupt the download (it restarts later)");
     mvwaddstr(w, 7, 3, "[Esc] Cancel");
-    wrefresh(w);
+    show(w);
     delwin(w);
 }
 
@@ -12971,7 +13021,7 @@ void UIManager::drawLibraryRootConfirm() {
     }
     mvwaddstr(w, 7, 3, lib_root_removing_ ? "[Y] Remove it    [Esc] Cancel"
                                           : "[Y] Add it       [Esc] Cancel");
-    wrefresh(w);
+    show(w);
     delwin(w);
 }
 
@@ -12998,7 +13048,7 @@ void UIManager::drawPodcastIndexCreds() {
     mvwaddstr(w, 6, 3, "[S] Open that page in your browser");
     mvwaddstr(w, 7, 3, "[E] Enter key and secret now");
     mvwaddstr(w, 8, 3, "[Esc] Cancel");
-    wrefresh(w);
+    show(w);
     delwin(w);
 }
 
@@ -13056,7 +13106,7 @@ void UIManager::drawConvertScope() {
         : "[5] Playlist file: " +
           foldForDisplay(std::filesystem::path(convert_pl_file_).filename().string()));
     mvwaddstr(w, 10, 3, "[1-5] pick   [Esc] cancel");
-    wrefresh(w); delwin(w);
+    show(w); delwin(w);
 }
 
 // Shift+S on a playlist file: pick a container to reformat it into, with the dst
@@ -13095,7 +13145,7 @@ void UIManager::drawPlaylistFormat() {
     mvwaddnstr(w, 8, 3, ("To: " + foldForDisplay(dst.string())).c_str(), BOX_W - 5);
     mvwaddnstr(w, 9, 3, "[S] Save as... (pane -> name + path)", BOX_W - 5);
     mvwaddstr(w, BOX_H - 2, 3, "[1-3/Up/Down] format   [Enter] write   [Esc] cancel");
-    wrefresh(w); delwin(w);
+    show(w); delwin(w);
 }
 
 // convert-core: pick the output format + quality (single-select + the shared
@@ -13170,7 +13220,7 @@ void UIManager::drawConvertConfirm() {
         }
     }
     mvwaddstr(w, BOX_H - 2, 3, "[Enter] convert   [Esc] cancel");
-    wrefresh(w); delwin(w);
+    show(w); delwin(w);
 }
 
 // ─── The release / medium picker (^R) ────────────────────────────────────────
@@ -13466,7 +13516,7 @@ void UIManager::drawArtPick() {
     }
     mvwhline(w, BOX_H - 2, 1, ACS_HLINE, BOX_W - 2);
     mvwaddstr(w, BOX_H - 1, 2, "Up/Down:choose   Enter:use this art   Esc:keep the current");
-    wrefresh(w);
+    show(w);
 }
 
 void UIManager::handleArtPickInput(int ch) {
@@ -13672,7 +13722,7 @@ void UIManager::drawMBPick() {
     mvwhline(w, BOX_H - 2, 1, ACS_HLINE, BOX_W - 2);
     mvwaddstr(w, BOX_H - 1, 2,
               "Up/Down:choose   Enter:use it   Esc:cancel (nothing applied)");
-    wrefresh(w);
+    show(w);
 }
 
 // Input for both stages. Escape CANCELS rather than falling back to candidate 1:
@@ -13892,7 +13942,7 @@ void UIManager::drawMBSearch() {
     mvwhline(w, BOX_H - 2, 1, ACS_HLINE, BOX_W - 2);
     mvwaddstr(w, BOX_H - 1, 2, "Tab:field  Enter:search/select  Up/Down:list  Esc:close");
 
-    wrefresh(w);
+    show(w);
     // Don't delwin - window is cached in mb_search_win_ and reused each frame
 }
 

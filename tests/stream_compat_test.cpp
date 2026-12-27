@@ -23,9 +23,10 @@ struct Heard {
     double pitch(double from, double to, int c = 0) const { const size_t a = (size_t)(from * 44100), b = std::min((size_t)(to * 44100), v.size() / 2); return b > a ? fx::pitch(v.data() + a * 2 + c, b - a, 2, 44100) : 0; }
     double level(double from, double to, int c = 0) const { double s = 0; size_t n = 0; for (size_t i = (size_t)(from * 44100); i < (size_t)(to * 44100) && i * 2 < v.size(); ++i, ++n) s += (double)v[i * 2 + (size_t)c] * v[i * 2 + (size_t)c]; return n ? std::sqrt(s / (double)n) : 0; }
 };
+// The first sound may take longer than a pause: see stream_formats_test.cpp.
 static Heard listen(StreamSource& s, double most = 1e9, int idle_ms = 2500) {
     Heard h; float x[512]; uint32_t last = port::tickMs(), t0 = last; double ahead = 0; bool was = false;
-    while (h.secs() < most && port::tickMs() - last < (uint32_t)idle_ms) {
+    while (h.secs() < most && port::tickMs() - last < (uint32_t)(h.v.empty() ? std::max(idle_ms, 15000) : idle_ms)) {
         if (!s.isPrebuffered()) { if (was) ++h.gaps; was = false; s.readFrames(x, 0); port::sleepMs(2); t0 = port::tickMs(); ahead = 0; continue; }
         was = true; s.readFrames(x, 256); if (!s.isPrebuffered()) { ++h.gaps; was = false; }
         h.v.insert(h.v.end(), x, x + 512); last = port::tickMs(); ahead += 256 / 44.1 / 3; while (ahead > port::tickMs() - t0) port::sleepMs(1);

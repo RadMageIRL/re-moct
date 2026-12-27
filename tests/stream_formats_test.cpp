@@ -25,9 +25,11 @@ struct Heard {
     double level(double from, double to, int c = 0) const { double s = 0; size_t n = 0; for (size_t i = (size_t)(from * 44100); i < (size_t)(to * 44100) && i * 2 < v.size(); ++i, ++n) s += (double)v[i * 2 + (size_t)c] * v[i * 2 + (size_t)c]; return n ? std::sqrt(s / (double)n) : 0; }
     double quiet() const { size_t run = 0, most = 0; for (size_t i = 8820; i < v.size() / 2; ++i) { run = std::fabs(v[i * 2]) < 0.002f && std::fabs(v[i * 2 + 1]) < 0.002f ? run + 1 : 0; most = std::max(most, run); } return (double)most / 44100; }   // the longest silence behind the start, which belongs to the encoder
 };
+// Ends when nothing has played for idle_ms. The first sound may take longer: on a slow or
+// busy computer the start alone needs more than a second.
 static Heard listen(StreamSource& s, double most = 1e9, int idle_ms = 1500) {
     Heard h; float x[512]; uint32_t last = port::tickMs(), t0 = last; double ahead = 0; bool was = false;
-    while (h.secs() < most && port::tickMs() - last < (uint32_t)idle_ms) {
+    while (h.secs() < most && port::tickMs() - last < (uint32_t)(h.v.empty() ? std::max(idle_ms, 15000) : idle_ms)) {
         const auto i = s.streamInfo(); if (i.codec && (h.infos.empty() || h.infos.back().codec != i.codec || h.infos.back().rate != i.rate || h.infos.back().channels != i.channels)) h.infos.push_back(i);
         const std::string t = s.nowPlaying(); if (h.titles.empty() ? !t.empty() : h.titles.back() != t) h.titles.push_back(t);
         if (!s.isPrebuffered()) { if (was) ++h.gaps; was = false; s.readFrames(x, 0); port::sleepMs(2); t0 = port::tickMs(); ahead = 0; continue; }

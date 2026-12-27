@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include <thread>
+#include <mutex>
 #include <atomic>
 #include <functional>
 #include "RipSelection.h"   // CD-S1: ripsel::Item, the disc/selection split
@@ -77,6 +78,10 @@ struct ReadAccount {
     bool     clamp_at_disc_start = false;  // in: allow the LBA 0 clamp
     uint32_t filled  = 0;                  // out: sectors substituted with silence
     uint32_t clamped = 0;                  // out: sectors of correction dropped at LBA 0
+    // out: CRC32 of the samples as they were written, in every mode, once the track is
+    // complete. What [B] compares: its AccurateRip checksums are switched off, both zero.
+    bool     complete = false;
+    uint32_t pcm_crc  = 0;
 };
 
 // ─── ReplayGain result ────────────────────────────────────────────────────────
@@ -171,6 +176,36 @@ public:
     // re-fetching a front cover and silently overriding the choice.
     void setArtOverride(const std::vector<uint8_t>& bytes) { art_override_ = bytes; }
 
+    // The same for a disc that is not open for playback: what plays goes on during the
+    // rip. The other start() fills this from the audio manager's CD source.
+    struct Disc {
+        std::string           drive;
+        std::string           model;
+        int                   read_offset   = 0;
+        uint32_t              leadout_frame = 0;
+        std::vector<uint32_t> data_frames;
+    };
+    bool start(const Disc&                 disc,
+               const std::vector<CDTrack>& tracks,
+               const std::string&          out_dir,
+               const MBRelease&            rel,
+               RipMode                     mode,
+               RipOptions                  opt,
+               ProgressCb                  cb,
+               const std::vector<int>&     selected_toc = {},
+               bool                        rip_htoa     = false,
+               int                         disc_override = 0);
+
+    // What the last rip has written, a track at a time. `clean`: read to its end, no
+    // sector given up on, and with [B] both passes the same. Whole only once isActive()
+    // is false.
+    struct Ripped {
+        int                    track = 0;      // 0 = the hidden one
+        bool                   clean = false;
+        std::vector<RipOutput> files;
+    };
+    std::vector<Ripped> ripped() const { std::lock_guard<std::mutex> lk(ripped_mx_); return ripped_; }
+
     void cancel();
     bool     isActive() const { return active_.load(); }
     RipState state()    const { return state_.load(); }
@@ -197,6 +232,12 @@ private:
     std::atomic<RipState> state_  { RipState::Idle };
     std::thread           thread_;
     std::vector<uint8_t>  art_override_;   // see setArtOverride
+    mutable std::mutex    ripped_mx_;
+    std::vector<Ripped>   ripped_;
+    void noteRipped(int track, bool clean, const std::vector<RipOutput>& files) {
+        std::lock_guard<std::mutex> lk(ripped_mx_);
+        ripped_.push_back({ track, clean, files });
+    }
 
     void worker(std::string          drive_letter,
                 std::vector<CDTrack> tracks,

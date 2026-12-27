@@ -279,6 +279,7 @@ void DigiConfig::load() {
     std::ifstream f(configPath());
     if (!f) return;
     playlist_paths.clear();
+    cd_notes.clear();
     bookmarks.clear();
     fav_tracks.clear();
     radio_stations.clear();
@@ -334,6 +335,7 @@ void DigiConfig::load() {
         // so a stray "library_root=" cannot become a root that resolves to nothing.
         else if (key == "library_root")     { if (!val.empty()) library_roots.push_back(val); }
         else if (key == "follow_playing")     follow_playing     = (val == "1");
+        else if (key == "cd_preserve_playlist") cd_preserve_playlist = (val != "0");
         else if (key == "show_filetype")      show_filetype      = (val == "1");
         else if (key == "rip_formats")        rip_formats        = val;
         else if (key == "opus_bitrate")       try { opus_bitrate = std::clamp(std::stoi(val), 6000, 510000); } catch (...) {}
@@ -398,6 +400,18 @@ void DigiConfig::load() {
             if (b >= 0 && b <= 9) try { eq_gains[b] = std::stof(val); } catch (...) {}
         }
         else if (key == "track")    playlist_paths.push_back(val);
+        else if (key == "cdtrack") {
+            // cdtrack=<path>\t<seconds>\t<assumed>\t<artist>\t<title>\t<album>
+            std::vector<std::string> part(1);
+            for (char c : val) { if (c == '\t' && part.size() < 6) part.emplace_back(); else part.back() += c; }
+            if (part.size() == 6 && cdid::isPath(part[0])) {
+                cdid::Note n;
+                try { n.duration_sec = std::max(0, std::stoi(part[1])); } catch (...) {}
+                n.assumed = part[2] != "0";
+                n.artist = part[3]; n.title = part[4]; n.album = part[5];
+                cd_notes[part[0]] = n;
+            }
+        }
         else if (key == "bookmark") bookmarks.push_back(val);
         else if (key == "fav") {
             if (!isCDTrackPath(val) && !val.empty())
@@ -580,6 +594,7 @@ void DigiConfig::save() const {
         for (const std::string& r : library_roots)
             if (!r.empty()) f << "library_root=" << r << "\n";
         f << "follow_playing="    << (follow_playing ? "1" : "0") << "\n";
+        f << "cd_preserve_playlist=" << (cd_preserve_playlist ? "1" : "0") << "\n";
         f << "show_filetype="     << (show_filetype ? "1" : "0") << "\n";
         f << "rip_formats="       << rip_formats << "\n";
         f << "flac_level="        << flac_level  << "\n";
@@ -625,6 +640,14 @@ void DigiConfig::save() const {
         for (int b = 0; b < 10; ++b)
             f << "eq_" << b << "=" << eq_gains[b] << "\n";
         for (const auto& p : playlist_paths)  f << "track="    << nl(p) << "\n";
+        for (const auto& p : playlist_paths) {
+            const auto it = cd_notes.find(p);
+            if (it == cd_notes.end()) continue;
+            auto word = [&](std::string w) { w = nl(w); for (char& c : w) if (c == '\t') c = ' '; return w; };
+            const cdid::Note& n = it->second;
+            f << "cdtrack=" << p << "\t" << n.duration_sec << "\t" << (n.assumed ? "1" : "0") << "\t"
+              << word(n.artist) << "\t" << word(n.title) << "\t" << word(n.album) << "\n";
+        }
         for (const auto& b : bookmarks)       f << "bookmark=" << nl(b) << "\n";
         for (const auto& fv : fav_tracks)
             if (!isCDTrackPath(fv))            f << "fav="     << nl(fv) << "\n";

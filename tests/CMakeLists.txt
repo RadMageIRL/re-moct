@@ -360,6 +360,18 @@ target_include_directories(config_stats_test PRIVATE
 target_link_libraries(config_stats_test PRIVATE ${SECRET_LIBS})
 add_test(NAME config_stats_test COMMAND config_stats_test)
 
+# cd_config_test: cd_preserve_playlist (on when the key is missing, also in a file of an
+# older version) and the CD tracks of the playlist, through a save and a load.
+add_executable(cd_config_test
+    cd_config_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/Config.cpp
+    ${SECRET_IMPL}
+)
+target_include_directories(cd_config_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib)
+target_link_libraries(cd_config_test PRIVATE ${SECRET_LIBS})
+add_test(NAME cd_config_test COMMAND cd_config_test)
+
 add_executable(podcast_state_test
     podcast_state_test.cpp
     ${CMAKE_SOURCE_DIR}/src/Config.cpp
@@ -737,6 +749,108 @@ if(WIN32)
     add_test(NAME cd_advance_test COMMAND cd_advance_test)
     set_tests_properties(cd_advance_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 endif()
+
+# cd_deck_test: the CD beside the playlist (CdDeck) through the REAL AudioManager, with
+# imitations of two drives and three discs. Always the silent backend, in every build.
+add_executable(cd_deck_test
+    cd_deck_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/CdDeck.cpp
+    ${CMAKE_SOURCE_DIR}/src/MBLookup.cpp
+    ${CMAKE_SOURCE_DIR}/src/PlaylistManager.cpp
+    ${CMAKE_SOURCE_DIR}/src/AudioManager.cpp
+    ${CMAKE_SOURCE_DIR}/src/StreamRecorder.cpp
+    ${CMAKE_SOURCE_DIR}/src/MuxWriter.cpp
+    ${CMAKE_SOURCE_DIR}/src/Mp3Encoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/OpusRipEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/M4aEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/LocalFileSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/PluginSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/PluginHostServices.cpp
+    ${CMAKE_SOURCE_DIR}/src/PluginHost.cpp
+    ${PLUGINLOADER_IMPL}
+    ${CMAKE_SOURCE_DIR}/src/CDSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/AacDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/OpusDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/WavPackDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/VorbisDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/CustomBackends.cpp
+    ${CMAKE_SOURCE_DIR}/src/Mp4Chapters.cpp
+    ${CMAKE_SOURCE_DIR}/src/Log.cpp
+    ${HTTP_IMPL}
+)
+target_include_directories(cd_deck_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib
+    ${FDKAAC_INCLUDE} ${OPUS_INCLUDE} ${OPUS_INCLUDE}/opus ${WAVPACK_INCLUDE}
+    ${LAME_INCLUDE} ${EBUR128_INCLUDE} ${TAGLIB_INCLUDE_DIRS})
+target_compile_definitions(cd_deck_test PRIVATE UNICODE _UNICODE
+    MA_ENABLE_ONLY_SPECIFIC_BACKENDS MA_ENABLE_NULL)
+target_link_libraries(cd_deck_test PRIVATE
+    ${TAGLIB_LIBRARIES} ${FDKAAC_LIB} ${OPUSENC_LIB} ${OPUSFILE_LIB} ${OPUS_LIB}
+    ${VORBISFILE_LIB} ${VORBIS_LIB} ${OGG_LIB} ${LAME_LIB} ${EBUR128_LIB} ${WAVPACK_LIB}
+    ${PLUGINLOADER_LIBS} ${HTTP_LIBS})
+if(WIN32)
+    target_link_libraries(cd_deck_test PRIVATE winmm ole32)
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(cd_deck_test PRIVATE Threads::Threads m)
+endif()
+add_test(NAME cd_deck_test COMMAND cd_deck_test)
+set_tests_properties(cd_deck_test PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+
+# cd_rip_result_test: the REAL CDRipper with an imitation drive: the written samples
+# against the disc, and which tracks it calls clean. core::http() is defined in the test.
+add_executable(cd_rip_result_test
+    cd_rip_result_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/CDRipper.cpp
+    ${CMAKE_SOURCE_DIR}/src/CoverArt.cpp
+    ${CMAKE_SOURCE_DIR}/src/ar_crc.cpp
+    ${CMAKE_SOURCE_DIR}/src/EncoderFactory.cpp
+    ${CMAKE_SOURCE_DIR}/src/FlacEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/WavEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/WavPackEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/MBLookup.cpp
+    ${CMAKE_SOURCE_DIR}/src/AudioManager.cpp
+    ${CMAKE_SOURCE_DIR}/src/StreamRecorder.cpp
+    ${CMAKE_SOURCE_DIR}/src/MuxWriter.cpp
+    ${CMAKE_SOURCE_DIR}/src/Mp3Encoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/OpusRipEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/M4aEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/LocalFileSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/PluginSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/PluginHostServices.cpp
+    ${CMAKE_SOURCE_DIR}/src/PluginHost.cpp
+    ${PLUGINLOADER_IMPL}
+    ${CMAKE_SOURCE_DIR}/src/CDSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/AacDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/OpusDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/WavPackDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/VorbisDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/CustomBackends.cpp
+    ${CMAKE_SOURCE_DIR}/src/Mp4Chapters.cpp
+    ${CMAKE_SOURCE_DIR}/src/Log.cpp
+    ${CDIO_IMPL}
+)
+target_include_directories(cd_rip_result_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib
+    ${FDKAAC_INCLUDE} ${OPUS_INCLUDE} ${OPUS_INCLUDE}/opus ${WAVPACK_INCLUDE}
+    ${LAME_INCLUDE} ${FLAC_INCLUDE} ${EBUR128_INCLUDE} ${TAGLIB_INCLUDE_DIRS})
+target_compile_definitions(cd_rip_result_test PRIVATE UNICODE _UNICODE
+    MA_ENABLE_ONLY_SPECIFIC_BACKENDS MA_ENABLE_NULL)
+target_link_libraries(cd_rip_result_test PRIVATE
+    ${TAGLIB_LIBRARIES} ${FDKAAC_LIB} ${OPUSENC_LIB} ${OPUSFILE_LIB} ${OPUS_LIB}
+    ${VORBISFILE_LIB} ${VORBIS_LIB} ${LAME_LIB} ${FLAC_LIB} ${OGG_LIB} ${EBUR128_LIB} ${WAVPACK_LIB}
+    ${PLUGINLOADER_LIBS} ${HTTP_LIBS})
+if(WIN32)
+    target_link_libraries(cd_rip_result_test PRIVATE winmm ole32)
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(cd_rip_result_test PRIVATE Threads::Threads m)
+endif()
+if(WIN32 AND REMOCT_STATIC_PROBE)
+    target_compile_definitions(cd_rip_result_test PRIVATE FLAC__NO_DLL)
+endif()
+add_test(NAME cd_rip_result_test COMMAND cd_rip_result_test)
+set_tests_properties(cd_rip_result_test PROPERTIES TIMEOUT 180)
 
 # ── Phase 4 slice (a) - the plugin C-ABI: freeze the contract against a
 # disposable plugin ──────────────────────────────────────────────────────────

@@ -21,7 +21,7 @@ struct Entry {
 inline constexpr Entry kEntries[] = {
     { nullptr, "Playback" },
     { "Enter",        "Play the selected row, or open the folder or cue sheet", "Enter" },
-    { "Space",        "Pause / resume", "Space" },
+    { "Space",        "Pause / resume; after a CD: go on with what it interrupted", "Space" },
     { "s",            "Stop", "s" },
     { "n / p",        "Next / previous track", "n N p P" },
     { "[ / ]",        "Seek 5 seconds back / forward", "[ ]" },
@@ -62,6 +62,7 @@ inline constexpr Entry kEntries[] = {
     { "*",            "Star / unstar the track, for [FAVs]", "*" },
     { "Del",          "Remove the row from [FAVs], [Radio], [Podcasts] or [Books]", "Del" },
     { "F12",          "In [Drives]: look for new drives", "F12" },
+    { "a",            "In [Drives], on a CD drive: add the whole CD to the playlist", "a A" },
     { "Shift+E",      "In [Drives]: eject the CD drive", "E" },
 
     { nullptr, "Playlist" },
@@ -107,15 +108,28 @@ inline constexpr Entry kEntries[] = {
     { ", / .",        "Previous / next chapter", ", ." },
 
     { nullptr, "Audio CD" },
+    { "(about)",      "Enter on a CD drive in [Drives] shows the CD in the place of the playlist. "
+                      "The playlist stays as it is, and the music goes on" },
+    { "F4",           "Switch between the CD and the playlist", "F4" },
+    { "Enter",        "In the CD view: play the CD from this track. Space goes back afterwards to "
+                      "what it interrupted", "Enter" },
+    { "a",            "In the CD view: add this track, the selected ones or the whole CD to the "
+                      "playlist, or replace the playlist with the CD", "a A" },
+    { "F9",           "Loading a CD leaves the playlist alone / replaces it, as before 1.7.0 "
+                      "(cd_preserve_playlist in remoct.conf)", "F9" },
+    { "[no disc]",    "In the playlist: the CD of this track is in no drive. It is passed over "
+                      "until the disc is back" },
     { "Ctrl+R",       "Get titles from MusicBrainz", "^R" },
     { "Ctrl+F",       "Find the release by artist and album name", "^F" },
     { "F5",           "Choose the release or disc again", "F5" },
-    { "u",            "On a CD track: select it for the rip", "u" },
+    { "u",            "In the CD view: select the track, for the rip or for a", "u" },
     { "Shift+U",      "Clear the selection", "U" },
     { "Ctrl+Y",       "Rip the CD", "^Y" },
     { "  in the rip", "1-6 formats, Up/Down row, Left/Right quality, m CBR/VBR, p cover art, "
                       "F5 release" },
     { "  start with", "a AccurateRip, c CUETools, y no check, b read twice and compare" },
+    { "  after it",   "If tracks of this CD are in the playlist: put the ripped files in their "
+                      "place (Space choose, a all, Enter replace, Esc leave as it is)" },
 
     { nullptr, "Tags and lyrics" },
     { "i",            "Track info for the selected row", "i I" },

@@ -70,6 +70,16 @@ track and for a radio station, and images from earlier versions. The public feat
 
 **CD playback & ripping** (Ctrl+Y)
 - Red Book CD playback + MusicBrainz disc lookup (Ctrl+R)
+- **Loading a CD leaves the playlist alone.** The CD appears in the place of the playlist,
+  `F4` switches between the two, and what is playing goes on. `Enter` plays the CD; at its
+  end, or after an eject, `Space` goes back to the track or the stream it interrupted (a
+  podcast episode keeps its place in `[Podcasts]`)
+- **CD tracks can stay in the playlist**, beside files and radio stations: `a` in the CD view
+  adds this track, the selected ones or the whole CD, `a` on a drive in `[Drives]` the whole
+  CD. They are kept by the identity of their disc. While that disc is in no drive its tracks
+  are marked `[no disc]` and passed over, a different CD is never played in their place, and
+  they play again when the disc is back, in whichever drive. After a rip RE-MOCT offers to
+  put the new files in the place of these entries, and only the tracks you choose
 - Eject from the TUI (Shift+E) and drive-list refresh for hot-plugged drives (F12)
 - **Rips are byte-exact.** A RE-MOCT rip of a disc is byte-for-byte identical to the same
   disc ripped by dBpoweramp - verified across four albums, fifty-four tracks, zero
@@ -86,7 +96,7 @@ track and for a radio station, and images from earlier versions. The public feat
   audio (AccurateRip and CUETools both begin at track 1), so no verification tag is
   written, and the log, `disc.json` and status line report any sector that could not be
   read rather than handing over an incomplete file as though it were whole
-- **Rip only the tracks you want**: with a CD open, mark tracks in the playlist with `u`
+- **Rip only the tracks you want**: with a CD open, mark tracks in the CD view with `u`
   (`U` clears). Mark nothing and the whole disc is ripped exactly as before. Artifacts that
   describe the disc as a whole rather than the tracks you took - the cue sheet, album
   volume level, whole-disc CUETools verification - are left out of a partial rip, and the
@@ -244,6 +254,7 @@ wingui build linked statically, and BUILD.md gives its exact configure line.
 | `Ctrl+O` | Batch ReplayGain (normalize folder) | `Alt+Enter` | Fullscreen (Windows wingui) |
 | `Ctrl+N` | Nerd Font title icons toggle | `F6` | iHeart re-pin mode: off / ad-escape / hybrid / timed / live-edge |
 | `\|` / `g` / `%` | Library: collection search / genres / play-stat views | `@` | Add a folder to the library |
+| `F4` | Switch between the CD and the playlist | `F9` | Loading a CD: keep / replace the playlist |
 | `~` | Reload `theme.conf` colours (live) | `i`, then `e` | Edit tags: `Enter` saves, `Esc` cancels |
 
 ## Configuration
@@ -278,6 +289,7 @@ eq_enabled=0
 bit_perfect=0
 nerd_icons=1
 follow_playing=1
+cd_preserve_playlist=1
 rip_formats=flac,mp3
 flac_level=5
 mp3=V2
@@ -294,6 +306,14 @@ seconds and `0` turns it off. `awesome_theme` is an index into the palette list 
 `F7`/`F8` cycles. `rip_formats` is a comma-separated list, and each format's quality
 lives in its own key (`flac_level`, `mp3`, `opus_bitrate`, and so on), with the `rec_`
 prefixed twins holding the same settings for stream recording.
+
+`cd_preserve_playlist` says what loading a CD does. `1`, the default, also for a
+configuration written by an older version, leaves the playlist, the queue and the playing
+music as they are and shows the CD in a view of its own. `0` is the behaviour before 1.7.0:
+the CD replaces the playlist. `F9` changes it while RE-MOCT runs, from the next CD on;
+adding tracks or a whole CD to the playlist with `a` works with both. CD tracks in the
+playlist are saved as `track=cdda:<disc ID>#<track number>`, and a `cdtrack=` line keeps
+their titles.
 
 `cue_hide_sources=1` makes a cue sheet stand for the audio files it covers: the browser
 hides them and a folder add takes the sheet's tracks instead (default `0`: folders are

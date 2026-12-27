@@ -32,6 +32,8 @@
 #endif
 #ifdef _WIN32
 #include "CDSource.h"
+#include "CdDeck.h"
+#include "MBLookup.h"
 #endif
 
 namespace fs = std::filesystem;
@@ -228,6 +230,7 @@ int main(int argc, char* argv[]) {
     try {
         AudioManager    audio;
         PlaylistManager playlist;
+        CdDeck          deck(audio, playlist, MBLookup::computeDiscId);
         DigiConfig      config;
 
         // Repeat-mode ownership (XF): the playlist is the authority; this
@@ -268,8 +271,12 @@ int main(int argc, char* argv[]) {
             audio.setEqGain(b, config.eq_gains[b]);
 
         // Restore saved playlist
-        for (const auto& path : config.playlist_paths)
-            playlist.addTrack(path);
+        for (const auto& path : config.playlist_paths) {
+            if (cdid::isPath(path)) {        // a CD track; its disc may be anywhere
+                const auto it = config.cd_notes.find(path);
+                deck.restore(path, it != config.cd_notes.end() ? it->second : cdid::Note{});
+            } else playlist.addTrack(path);
+        }
         // Re-label restored radio entries with their persisted friendly names.
         // addTrack derives a URL-based label ("RADIO: hls.m3u8"); the friendly
         // name lives in config's name map. This mirrors UIManager::stationLabel's
@@ -354,69 +361,22 @@ int main(int argc, char* argv[]) {
                 return;
             }
 
-            // Helper: route a path to CD or file playback
-            auto play_path = [&](const std::string& p) {
-#ifdef _WIN32
-                std::string drive; int track_num;
-                if (parseCDPath(p, drive, track_num)) {
-                    // Slice 3: auto-advance reopen (mid-playback) - fails silently by
-                    // design on an empty tray (openCD no-ops, playCDTrack returns false,
-                    // advance ends). An ejected disc here is already caught by the reader-
-                    // thread detector -> UIManager playing-eject purge; see the queue-pop
-                    // reopen below. reopenCDForAction (UIManager) isn't reachable from here.
-                    if (!audio.cdMode()) audio.openCD(drive);
-                    audio.playCDTrack(track_num);
-                    return;
-                }
-                if (audio.cdMode()) audio.closeCD();
-#endif
-                audio.play(p);
-                // No arming here (XF C3): the reconcile poll re-arms on the next
-                // UI tick against the resolver - queue head first, then peekNext,
-                // never under repeat-one. This retires the C2 repeat-one guard
-                // that lived here along with the arm itself.
-            };
-
-            // ── Queue priority ────────────────────────────────────────────
-            while (!playlist.queueEmpty()) {
-                auto entry = playlist.queuePop();
-                if (!entry.has_value()) break;
-                const std::string& qpath = entry->path;
-                audio.clearNext();
-#ifdef _WIN32
-                std::string drive; int track_num;
-                if (parseCDPath(qpath, drive, track_num)) {
-                    // Slice 3: this auto-advance queue-pop is a second reopen shape
-                    // (openCD on the !cdMode branch). It fails SILENTLY BY DESIGN on
-                    // an empty tray (continue, no row-purge/toast) - unlike the UI
-                    // paths' reopenCDForAction. That helper lives in UIManager and
-                    // isn't reachable here, and it isn't needed: this runs mid-
-                    // playback (a track just ended), so an ejected disc is already
-                    // caught by the reader-thread detector (CDSource media_removed_
-                    // -> UIManager's playing-eject purge). This path only skips the
-                    // dead queue entry and advances.
-                    if (audio.cdMode()) {
-                        if (track_num > (int)audio.cdTracks().size()) continue;
-                        audio.playCDTrack(track_num);
-                    } else {
-                        if (!audio.openCD(drive)) continue;
-                        if (track_num > (int)audio.cdTracks().size()) { audio.closeCD(); continue; }
-                        audio.playCDTrack(track_num);
-                    }
-                    return;
-                }
-                if (audio.cdMode()) audio.closeCD();
-#endif
-                play_path(qpath);
+            // ── The disc's own list plays ─────────────────────────────────
+            // It goes on in that list and stops at its end. The playlist and the
+            // queue wait (CdDeck.h).
+            if (deck.discPlays()) {
+                if (playlist.repeatMode() == RepeatMode::One && g_ui) g_ui->onTrackReplayed();
+                deck.discTrackEnded();
                 return;
             }
 
+            // ── Queue priority ────────────────────────────────────────────
+            // An entry whose disc is not there is dropped, and the next one tried.
+            if (deck.playQueue()) return;
+
             // ── Repeat-one: replay the current row ────────────────────────
-            // ABOVE the CD block on purpose (XF item 4): with next()'s old
-            // repeat-one early return removed so n/p can navigate, the CD
-            // block's next() would ADVANCE the disc under repeat-one. Handling
-            // repeat-one first keeps CD repeat-one looping - play_path routes
-            // CD rows through parseCDPath/playCDTrack itself.
+            // ABOVE the advance on purpose (XF item 4): next() navigates under
+            // repeat-one, so that n and p work.
             if (playlist.repeatMode() == RepeatMode::One) {
                 if (auto p = playlist.currentPath(); p.has_value()) {
                     // Tell the scrobbler a NEW PASS of the same track is starting.
@@ -427,32 +387,16 @@ int main(int argc, char* argv[]) {
                     // guard from suppressing it. Reachable by files and CD only -
                     // a stream never fires this callback.
                     if (g_ui) g_ui->onTrackReplayed();
-                    play_path(p.value());
+                    if (deck.startPath(p.value()) != CdDeck::Start::Started && isCDTrackPath(p.value()))
+                        audio.stop();      // its disc is gone
                 }
                 return;
             }
 
             // ── Normal playlist advance ───────────────────────────────────
-#ifdef _WIN32
-            if (audio.cdMode()) {
-                if (auto peek = playlist.peekNext(); peek.has_value()) {
-                    if (isCDTrackPath(peek.value())) {
-                        if (playlist.next().has_value()) {
-                            if (auto p = playlist.currentPath(); p.has_value()) {
-                                std::string drive; int track_num;
-                                if (parseCDPath(p.value(), drive, track_num))
-                                    audio.playCDTrack(track_num);
-                            }
-                        }
-                        return;
-                    }
-                } else { return; }
-            }
-#endif
-            if (playlist.next().has_value()) {
-                if (auto p = playlist.currentPath(); p.has_value())
-                    play_path(p.value());
-            } else {
+            // Files, stations and CD tracks alike, on both systems. A CD track whose
+            // disc is not there is passed over.
+            if (!deck.playlistNext()) {
                 // End of playlist (repeat off, shuffle order exhausted or last
                 // row done): STOP. Without this the callback returned having
                 // done nothing while the engine stayed in Playing at EOF -
@@ -484,7 +428,7 @@ int main(int argc, char* argv[]) {
         }
 
         // ── Start UI ──────────────────────────────────────────────────────
-        UIManager ui(playlist, audio, config,
+        UIManager ui(playlist, audio, deck, config,
                      config.last_dir.empty() ? "" : config.last_dir);
         g_ui    = &ui;
         g_audio = &audio;
@@ -511,9 +455,11 @@ int main(int argc, char* argv[]) {
             config.eq_gains[b]  = audio.getEqGain(b);
         config.playlist_current = playlist.current();
         config.playlist_paths.clear();
+        config.cd_notes.clear();
         for (const auto& e : playlist.entries()) {
-            if (isCDTrackPath(e.path)) continue;
+            if (isLoadedCDPath(e.path)) continue;      // a disc loaded the old way
             config.playlist_paths.push_back(e.path);
+            if (const cdid::Note* n = deck.note(e.path)) config.cd_notes[e.path] = *n;
         }
         // If we exited during CD playback the saved index would be CD-relative.
         // Reset to 0 so next launch starts from beginning of file playlist.

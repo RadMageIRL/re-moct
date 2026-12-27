@@ -33,6 +33,7 @@
 #include <thread>
 #include <vector>
 
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -58,6 +59,10 @@ static void spawnNotify(const std::string& title, const std::string& body) {
             // failure (notify-send not installed) _exit immediately - the parent
             // thread reaps it and the notification is silently dropped, exactly
             // the best-effort contract.
+            // Its words go nowhere: without a notification service it complains on
+            // the terminal, straight across the player's screen.
+            const int nul = ::open("/dev/null", O_RDWR);
+            if (nul >= 0) { ::dup2(nul, 1); ::dup2(nul, 2); }
             ::execvp(argv[0], argv.data());
             _exit(127);
         }

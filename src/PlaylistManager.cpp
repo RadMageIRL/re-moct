@@ -227,6 +227,18 @@ std::size_t PlaylistManager::addCDTrack(const std::string& fake_path,
     return entries_.size() - 1;
 }
 
+bool PlaylistManager::replacePath(const std::string& path, const std::string& file) {
+    if (!path_exists(file) || !isSupportedAudio(file) || indexOfPath(file) != std::string::npos) return false;
+    for (auto& e : entries_) {
+        if (e.path != path) continue;
+        e.path = file;
+        populateMetadata(e);
+        ++content_rev_;             // membership changed; see contentRevision()
+        return true;
+    }
+    return false;
+}
+
 std::size_t PlaylistManager::addCueAlbum(const std::string& container, int* added) {
     if (added) *added = 0;
     std::size_t first = std::string::npos;

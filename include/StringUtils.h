@@ -1,4 +1,5 @@
 #pragma once
+#include "CdIdentity.h"
 #include <string>
 #include <vector>
 #include <utility>
@@ -121,7 +122,10 @@ inline std::wstring utf8_to_wide(const std::string& s) {
 // that merely contains the substring - e.g. "D:\Music\Best CD Tracks\01.flac" -
 // never matches. Generalizing from the old index-1 colon (colon-delimited spec)
 // is behavior-identical for every Windows single-char drive.
-inline bool isCDTrackPath(const std::string& p) {
+//
+// This is a place in a DRIVE, a row of the disc that is loaded. A CD track that was
+// added to the playlist names its DISC instead (CdIdentity.h).
+inline bool isLoadedCDPath(const std::string& p) {
     auto colon = p.find(':');
     if (colon == std::string::npos || colon == 0) return false;  // need a non-empty spec
     size_t tag = colon + 1;
@@ -133,6 +137,9 @@ inline bool isCDTrackPath(const std::string& p) {
     return true;
 }
 
+// Either kind of CD track. For everything that asks "is this no file?".
+inline bool isCDTrackPath(const std::string& p) { return isLoadedCDPath(p) || cdid::isPath(p); }
+
 // Internet-radio playlist entry: stored verbatim as an http(s):// URL (see
 // PlaylistManager::addStream). Used to keep streams out of file-only machinery
 // (the crossfade preloader) and out of saved playlists.
@@ -141,13 +148,13 @@ inline bool isStreamPath(const std::string& p) {
 }
 
 // Returns the 1-based track number encoded in a synthetic CD path
-// ("<letter>:CD Track NN"), or -1 if `p` is not a CD-track path. Never throws -
-// isCDTrackPath() guarantees a digits-only suffix, and the try/catch guards the
+// ("<letter>:CD Track NN"), or -1 if `p` is not a row of a loaded disc. Never throws -
+// isLoadedCDPath() guarantees a digits-only suffix, and the try/catch guards the
 // pathological overflow case. Use this instead of a raw find("CD Track ")+stoi,
 // which throws std::invalid_argument on real paths that merely contain the
 // substring (and std::terminate when that happens on a worker thread).
 inline int cdTrackNumber(const std::string& p) {
-    if (!isCDTrackPath(p)) return -1;
+    if (!isLoadedCDPath(p)) return -1;
     auto pos = p.find("CD Track ");
     try { return std::stoi(p.substr(pos + 9)); }   // digits begin right after "CD Track "
     catch (...) { return -1; }
@@ -157,7 +164,7 @@ inline int cdTrackNumber(const std::string& p) {
 // path. Returns false if not a valid CD path. (Colon-delimited spec - identical
 // to the old single-char parse for every Windows drive letter.)
 inline bool parseCDPath(const std::string& p, std::string& drive, int& track_num) {
-    if (!isCDTrackPath(p)) return false;
+    if (!isLoadedCDPath(p)) return false;
     drive = p.substr(0, p.find(':'));
     auto pos = p.find("CD Track ");
     try { track_num = std::stoi(p.substr(pos + 9)); }

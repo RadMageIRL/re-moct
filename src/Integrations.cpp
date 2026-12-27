@@ -121,11 +121,9 @@ void Integrations::step(const Facts& f) {
     if (f.media_on) {
         makeCard();
         media_->pump();
-        // The keys work whatever an interface is showing, except while a CD is
-        // being ripped: the ripper owns the drive, and a change of track in the
-        // background would break it. What was pressed in that time is dropped.
-        if (f.rip_active) router_.clear();
-        else              router_.drain();
+        // The keys work whatever an interface is showing, and during a rip as well:
+        // the deck refuses the drive that is being ripped, and everything else may play.
+        router_.drain();
     }
     flushSeek(f);
     followStation(f);
@@ -194,7 +192,12 @@ void Integrations::followCard(const Facts& f) {
     if (st == core::MediaStatus::Stopped) { forget(); return; }
     // Its place on the slider, every pass: cheap, the card sends its own signals sparingly.
     media_->updatePosition(f.card_position, f.card_duration, st);
-    if (!f.rec.named) return;
+    if (!f.rec.named) {
+        // A station between two songs keeps the last one on the card. Another source that
+        // says nothing of itself (a station after a track) does not: that title is not its own.
+        if (f.stream != card_stream_ || f.row != card_row_) forget();
+        return;
+    }
 
     // The picture: an episode has its feed's, a station the one searched above, a
     // file the one in its tags (read once per file).
@@ -221,6 +224,7 @@ void Integrations::followCard(const Facts& f) {
     // The picture's size is part of what is compared: a cover that is found after
     // the title is published again, for the song that is still on.
     const std::string art_id = std::to_string(art->size()) + "|" + art_eff;
+    card_row_ = f.row; card_stream_ = f.stream;
     if (card_shown_ && f.rec.artist == card_artist_ && f.rec.title == card_title_ && art_id == card_art_) return;
     card_artist_ = f.rec.artist; card_title_ = f.rec.title; card_art_ = art_id; card_shown_ = true;
     core::MediaMeta m;

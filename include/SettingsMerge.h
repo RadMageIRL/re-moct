@@ -54,14 +54,14 @@ inline Doc parse(const std::string& text) {
 
 // Keys that may stand more than once.
 inline bool isList(const std::string& key) {
-    static const char* const lists[] = { "track", "bookmark", "fav", "station", "podcast", "pod_ep", "recent", "book", "stat", "library_root" };
+    static const char* const lists[] = { "track", "bookmark", "fav", "station", "podcast", "pod_ep", "recent", "book", "stat", "library_root", "cdtrack" };
     return std::any_of(std::begin(lists), std::end(lists), [&](const char* l) { return key == l; });
 }
 
 // What names an entry of a list: the address without its title, the file
 // without its position or its count. The whole line for the others.
 inline std::string entryId(const std::string& key, const std::string& line) {
-    if (key == "station" || key == "podcast" || key == "pod_ep") return line.substr(0, line.find('\t'));
+    if (key == "station" || key == "podcast" || key == "pod_ep" || key == "cdtrack") return line.substr(0, line.find('\t'));
     if (key == "book") return line.substr(0, line.rfind('|'));
     if (key == "stat") {
         const std::size_t a = line.rfind('|');
@@ -73,7 +73,7 @@ inline std::string entryId(const std::string& key, const std::string& line) {
 
 // What an engine owns: an interface that is attached to one never writes these.
 inline bool engineOwned(const std::string& key) {
-    if (key == "track" || key == "stat" || key == "playlist_current" || key == "volume" || key == "repeat_mode" || key == "shuffle"
+    if (key == "track" || key == "cdtrack" || key == "stat" || key == "playlist_current" || key == "volume" || key == "repeat_mode" || key == "shuffle"
         || key == "eq_enabled") return true;
     return key.size() == 4 && key.compare(0, 3, "eq_") == 0;       // eq_0 to eq_9
 }

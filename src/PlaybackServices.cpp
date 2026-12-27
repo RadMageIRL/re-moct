@@ -60,16 +60,8 @@ nowplaying::Facts PlaybackServices::facts() const {
             // on its screen were titled from, so the two can not drift apart.
             if (auto it = disc_titles_.find(tnum); it != disc_titles_.end()) f.disc_identity = &it->second;
             if (!f.disc_identity || f.disc_identity->title.empty()) {
-                // No match: what the playlist row of this track shows.
-                for (std::size_t k = 0; k < playlist_.size(); ++k) {
-                    const auto& e = playlist_.at(k);
-                    if (isCDTrackPath(e.path) && cdTrackNumber(e.path) == tnum) {
-                        f.disc_row_title = e.display_title.empty()
-                                             ? e.path.substr(e.path.find(':') + 1)  // "CD Track NN"
-                                             : e.display_title;
-                        break;
-                    }
-                }
+                // No match: what the row of this track shows.
+                if (disc_row) f.disc_row_title = disc_row(tnum);
             }
             f.disc_position = (int)audio_.cdPositionSec();
             f.disc_duration = (int)audio_.cdDurationSec();

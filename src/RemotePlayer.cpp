@@ -56,6 +56,8 @@ void RemotePlayer::takeIn(const std::string& text) {
         PlaylistManager::CopyFacts c;
         c.current = static_cast<std::size_t>(s_.row); c.shuffle = s_.shuffle; c.repeat = static_cast<RepeatMode>(s_.repeat); c.sort = s_.sort; c.content_rev = s_.content_rev;
         copy_.copyFacts(c);
+        c.current = static_cast<std::size_t>(s_.cd_row); c.sort = 0;
+        cd_copy_.copyFacts(c);
     } else if (kind == "answer") {
         playerwire::Answer a;
         if (!playerwire::decodeAnswer(text, a, why)) { lose("the engine sent something that is not understood (" + why + ")"); return; }
@@ -68,6 +70,12 @@ void RemotePlayer::takeIn(const std::string& text) {
         enginewire::List l;
         if (!enginewire::decodeList(text, l, why)) { lose("the engine sent something that is not understood (" + why + ")"); return; }
         lists_.push_back(std::move(l));
+    } else if (kind == "cd") {
+        CdSheet x; std::uint64_t id = 0;
+        if (!playerwire::decodeSheet(text, x, id, why)) { lose("the engine sent something that is not understood (" + why + ")"); return; }
+        if (id == sheet_id_) sheet_id_ = 0;
+        sheet_ = std::move(x);
+        cd_copy_.copyRows(0, sheet_.rows);
     } else if (kind == "bye") {
         std::string said; enginewire::decodeBye(text, said, why);
         lose(said.empty() ? "the engine has ended" : said);
@@ -150,7 +158,26 @@ bool RemotePlayer::fetch(const char* what, std::uint64_t rev, std::size_t from, 
     return true;
 }
 
+// The disc is one message, so it is whole or it is not there. When it changed again
+// under way, the state that comes next says so.
+void RemotePlayer::syncSheet() {
+    for (int tries = 0; tries < 4 && !gone_ && s_.cd_rev != sheet_.rev; ++tries) {
+        const std::uint64_t want = s_.cd_rev;
+        sheet_id_ = ++link_.next_id;
+        if (!link_.send(playerwire::askPlain("cd_sheet", sheet_id_))) { ended(); return; }
+        if (!waitFor([&] { return sheet_id_ == 0; }, kAnswerMs)) return;
+        if (sheet_.rev >= want) return;
+    }
+}
+
+bool RemotePlayer::cdMissing(const std::string& path) const {
+    std::string id; int n = 0;
+    auto in = [&](const std::vector<std::string>& v) { return std::find(v.begin(), v.end(), id) != v.end(); };
+    return cdid::parse(path, id, n) && !in(s_.cd_present) && (s_.cd_looked || in(s_.cd_gone));
+}
+
 void RemotePlayer::syncRows() {
+    syncSheet();
     // The list may change while its pieces are fetched; then the state is asked
     // for again and the fetch begins again. A list that changes all the time (a
     // folder being read) is taken up at the next pass.

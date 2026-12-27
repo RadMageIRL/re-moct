@@ -26,6 +26,8 @@
 #include "AudioManager.h"
 #include "PlaylistManager.h"
 #include "Engine.h"
+#include "MBLookup.h"
+#include "OpticalDrives.h"
 #include "ConfigStore.h"
 #include "ScrobbleSender.h"
 #include "EngineServer.h"       // experimental-detachengine: the engine, reachable by other processes of this user
@@ -503,9 +505,19 @@ int main(int argc, char* argv[]) {
         audio.setProbeMinted(config.iheart_probe_minted);
         audio.setRepinMode(config.repin_mode);
 
+        // The engine is made here, before the playlist is restored: tracks of a CD in it
+        // belong to the engine's deck (CdDeck.h). It does nothing yet.
+        ConfigStore store(config);               // the settings, as far as the services may see them
+        Engine engine(audio, playlist, MBLookup::computeDiscId);
+        engine.drives = opticaldrives::list;
+
         // Restore saved playlist
-        for (const auto& path : config.playlist_paths)
-            playlist.addTrack(path);
+        for (const auto& path : config.playlist_paths) {
+            if (cdid::isPath(path)) {        // a CD track; its disc may be anywhere
+                const auto it = config.cd_notes.find(path);
+                engine.deck().restore(path, it != config.cd_notes.end() ? it->second : cdid::Note{});
+            } else playlist.addTrack(path);
+        }
         // Re-label restored radio entries with their persisted friendly names.
         // addTrack derives a URL-based label ("RADIO: hls.m3u8"); the friendly
         // name lives in config's name map. This mirrors UIManager::stationLabel's
@@ -526,8 +538,6 @@ int main(int argc, char* argv[]) {
         // engine's now (Engine.cpp; the policy was two lambdas here and is moved
         // there unchanged). The two calls it makes into the UI are hooks, set once
         // the UI exists.
-        ConfigStore store(config);               // the settings, as far as the services may see them
-        Engine engine(audio, playlist);
         engine.installAdvancePolicy();
         // The scrobble rule is the engine's. It reads the two accounts through
         // the store and sends through this sender; a client has neither.
@@ -584,9 +594,11 @@ int main(int argc, char* argv[]) {
                 config.eq_gains[b]  = audio.getEqGain(b);
             config.playlist_current = playlist.current();
             config.playlist_paths.clear();
+            config.cd_notes.clear();
             for (const auto& e : playlist.entries()) {
-                if (isCDTrackPath(e.path)) continue;
+                if (isLoadedCDPath(e.path)) continue;      // a disc loaded the old way
                 config.playlist_paths.push_back(e.path);
+                if (const cdid::Note* n = engine.deck().note(e.path)) config.cd_notes[e.path] = *n;
             }
             // If we exited during CD playback the saved index would be CD-relative.
             // Reset to 0 so next launch starts from beginning of file playlist.
@@ -616,7 +628,7 @@ int main(int argc, char* argv[]) {
             // a mode changed and half a minute has passed: an engine that is killed
             // loses at most that.
             auto signature = [&] {
-                return std::to_string(playlist.contentRevision()) + "/" + std::to_string(playlist.current()) + "/"
+                return std::to_string(playlist.contentRevision()) + "/" + std::to_string(playlist.rowsRevision()) + "/" + std::to_string(playlist.current()) + "/"
                      + std::to_string(playlist.size()) + "/" + std::to_string((int)playlist.repeatMode()) + "/"
                      + std::to_string(playlist.shuffle()) + "/" + std::to_string((int)(audio.volume() * 100.0f + 0.5f));
             };

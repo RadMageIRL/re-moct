@@ -40,6 +40,9 @@ public:
     virtual void moveDown(std::size_t index) = 0;
     virtual void cycleSort() = 0;
     virtual void setDisplayTitle(std::size_t index, const std::string& title) = 0;
+    // The first row that has this path gets this file in its place (a CD track that was
+    // ripped). False: no such row, or the file is none, or it is in the list already.
+    virtual bool replacePath(const std::string& path, const std::string& file) = 0;
 
     // ── The play queue ───────────────────────────────────────────────────────
     virtual void queueAdd(const PlaylistEntry& e) = 0;

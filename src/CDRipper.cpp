@@ -1400,7 +1400,8 @@ ARTrackResult CDRipper::ripTrack(core::ICdDevice&   dev,
         int16_t tail[SECTOR_SAMPLES * 2] = {};
         if (!is_last) {
             uint8_t extra_raw[SECTOR_BYTES]; int c2d = 0;
-            readSectorsWithRetry(dev, lba, 1, extra_raw, use_c2, &c2d);
+            readSectorsWithRetry(dev, lba, 1, extra_raw, use_c2, &c2d,
+                                 account ? &account->filled : nullptr);
             // The delivery starts exactly at the disc position we need — no skip
             std::memcpy(tail, extra_raw, (size_t)corr_sub_skip * 2 * sizeof(int16_t));
         }
@@ -1464,6 +1465,7 @@ ARTrackResult CDRipper::ripTrack(core::ICdDevice&   dev,
         return ar_result;
     }
 
+    if (account) { account->complete = true; account->pcm_crc = pcm_crc32 ^ 0xFFFFFFFFu; }
     ar_result.crc_v1     = arc.v1();
     ar_result.crc_v2     = arc.v2();
     ar_result.ctdb_crc   = ctdb_crc;
@@ -1835,6 +1837,7 @@ void CDRipper::worker(std::string          drive_letter,
     // ripTrack. Combined after the loop for true album gain, then destroyed.
     std::vector<ebur128_state*> album_states(toc_track_count, nullptr);
     bool any_error = false;
+    int  differing = 0;                   // [B]: tracks whose two reads were not the same
 
     // CTDB CRC state threads across all tracks (initialized with seed 0xFFFFFFFF)
     ARTrackResult ctdb_state;
@@ -1866,6 +1869,10 @@ void CDRipper::worker(std::string          drive_letter,
 
         RGResult rg;
         ebur128_state* ebur_kept = nullptr;   // Pass 1 loudness state (kept unless Pass 2 wins)
+        // Counts the sectors that were given up on. Nothing else: without the clamp,
+        // which is not set here, it has no part in what is read or from where.
+        ReadAccount acct;
+        bool        passes_differ = false;    // [B] only
         ARTrackResult ar = ripTrack(*dev, trk, i, toc_track_count,
                                     item.is_first, item.is_last,
                                     use_c2,
@@ -1875,7 +1882,7 @@ void CDRipper::worker(std::string          drive_letter,
                                     ctdb_state.ctdb_bytes,
                                     eff_pressing,
                                     ctdb_total_bytes,
-                                    &ebur_kept);
+                                    &ebur_kept, &acct);
 
         // Carry CTDB state forward to next track
         ctdb_state.ctdb_crc   = ar.ctdb_crc;
@@ -2123,6 +2130,7 @@ void CDRipper::worker(std::string          drive_letter,
 
             RGResult      rg2;
             ebur128_state* ebur_p2 = nullptr;
+            ReadAccount   acct2;
             ARTrackResult ar2 = ripTrack(*dev, trk, i, toc_track_count,
                                          item.is_first, item.is_last,
                                          use_c2,
@@ -2132,7 +2140,7 @@ void CDRipper::worker(std::string          drive_letter,
                                          ctdb_state.ctdb_bytes,
                                          pressing_offset,
                                          ctdb_total_bytes,
-                                         &ebur_p2);
+                                         &ebur_p2, &acct2);
             if (ar2.crc_v1 != 0 || ar2.crc_v2 != 0) {
                 ar2 = checkAR(ar2);
                 pass_count = 2;
@@ -2158,6 +2166,7 @@ void CDRipper::worker(std::string          drive_letter,
                     }
                     ar = ar2;
                     rg = rg2;
+                    acct = acct2;
                     // Pass 2 audio is now the kept audio: its loudness state is
                     // the one album gain must use. Drop Pass 1's.
                     if (ebur_kept) ebur128_destroy(&ebur_kept);
@@ -2188,19 +2197,23 @@ void CDRipper::worker(std::string          drive_letter,
             flushDriveCache(*dev, trk.lba(), full_leadout_frame - kMsfLeadIn, use_c2);  // LBA: both are read bounds (F0-S1)
             const auto det_outs = withSuffix(outs, ".det");
             RGResult      rgd;
-            ARTrackResult ard = ripTrack(*dev, trk, i, toc_track_count, item.is_first, item.is_last,
+            ReadAccount   acctd;
+            ripTrack(*dev, trk, i, toc_track_count, item.is_first, item.is_last,
                                          use_c2, det_outs, opt, rgd, cb,
                                          log_path, mode, drive_offset,
                                          ctdb_state.ctdb_crc, ctdb_state.ctdb_bytes,
-                                         eff_pressing);
-            bool deterministic = (ard.crc_v1 == ar.crc_v1 && ard.crc_v2 == ar.crc_v2);
+                                         eff_pressing, 0, nullptr, &acctd);
+            // By the audio itself. The AccurateRip checksums stood here until 1.7.0-dev.3;
+            // they are not computed in this mode, so nothing was ever found to differ.
+            const bool deterministic = acct.complete && acctd.complete && acct.pcm_crc == acctd.pcm_crc;
+            passes_differ = !deterministic;
+            differing += passes_differ;
             FILE* lf = port::fopenUtf8(log_path, "a");
             if (lf) {
-                fprintf(lf, "Track %d determinism: %s "
-                            "(pass1 v1=%08x v2=%08x  pass2 v1=%08x v2=%08x)\n",
+                fprintf(lf, "Track %d determinism: %s (audio CRC32: pass1 %08x  pass2 %08x)\n",
                         tnum, deterministic ? "OK (passes identical)"
                                             : "FAIL (passes differ -- bad rip)",
-                        ar.crc_v1, ar.crc_v2, ard.crc_v1, ard.crc_v2);
+                        acct.pcm_crc, acctd.pcm_crc);
                 fclose(lf);
             }
             std::error_code ec;
@@ -2210,6 +2223,7 @@ void CDRipper::worker(std::string          drive_letter,
         ar_results[i]    = ar;
         rg_results[i]    = rg;
         album_states[i]  = ebur_kept;   // null if this track failed; owned until album calc
+        noteRipped(tnum, ebur_kept && acct.filled == 0 && !passes_differ && !cancel_.load(), outs);
 
         // Report AR result with Pass label matching dBpoweramp style
         if (cb) {
@@ -2372,6 +2386,7 @@ void CDRipper::worker(std::string          drive_letter,
             if (!houts.empty() && !cancel_.load()) {
                 htoa_file    = houts.front().path;
                 htoa_written = true;
+                noteRipped(0, htoa_acct.filled == 0, houts);
                 // Track ReplayGain describes this file and is written. Album
                 // ReplayGain describes the RELEASE and must not see it: a hidden
                 // track folded into the album figure would shift it away from
@@ -2965,7 +2980,10 @@ void CDRipper::worker(std::string          drive_letter,
         if (cb) {
             RipProgress p; p.state=RipState::Done; p.track=sel_count; p.total=sel_count; p.pct=100;
             std::ostringstream ss;
-            ss << "Rip complete!  AR: " << ar_v2 << "v2 + " << ar_v1 << "v1 / "
+            if (differing > 0)
+                ss << "Rip complete, but " << differing << (differing == 1 ? " track" : " tracks")
+                   << " read differently the second time, see the log  -> " << out_dir;
+            else ss << "Rip complete!  AR: " << ar_v2 << "v2 + " << ar_v1 << "v1 / "
                << sel_count << " tracks  -> " << out_dir;
             p.status_msg = ss.str();
             cb(p);
@@ -2986,16 +3004,37 @@ bool CDRipper::start(const CdInfo&               cd,
                      bool                         rip_htoa,
                      int                          disc_override) {
     if (active_.load()) return false;
+    Disc d;
+    d.drive         = cd.driveLetter();
+    d.model         = cd.driveModel();
+    d.read_offset   = cd.driveOffset();
+    d.leadout_frame = cd.fullLeadoutFrame();
+    d.data_frames   = cd.dataTrackFrames();
+    return start(d, tracks, out_dir, rel, mode, std::move(opt), std::move(cb), selected_toc, rip_htoa, disc_override);
+}
+
+bool CDRipper::start(const Disc&                  disc,
+                     const std::vector<CDTrack>&  tracks,
+                     const std::string&           out_dir,
+                     const MBRelease&             rel,
+                     RipMode                      mode,
+                     RipOptions                   opt,
+                     ProgressCb                   cb,
+                     const std::vector<int>&      selected_toc,
+                     bool                         rip_htoa,
+                     int                          disc_override) {
+    if (active_.load()) return false;
     active_.store(true);
     cancel_.store(false);
     state_.store(RipState::Idle);
     if (thread_.joinable()) thread_.join();
     // (The caller has ended playback from the drive: Cmd::CdQuietReader.)
-    std::string        dl            = cd.driveLetter();
-    int                drv_offset    = cd.driveOffset();
-    std::string        drv_model     = cd.driveModel();
-    uint32_t              full_leadout  = cd.fullLeadoutFrame();
-    std::vector<uint32_t> data_trk_frames = cd.dataTrackFrames();
+    { std::lock_guard<std::mutex> lk(ripped_mx_); ripped_.clear(); }
+    const std::string           dl              = disc.drive;
+    const int                   drv_offset      = disc.read_offset;
+    const std::string           drv_model       = disc.model;
+    const uint32_t              full_leadout    = disc.leadout_frame;
+    const std::vector<uint32_t> data_trk_frames = disc.data_frames;
     auto dev = openDrive(dl);   // may be null — worker reports the error (as baseline)
     // CD-S1: build the extraction plan HERE, so the worker never sees a bare
     // index again. Empty selection == the whole disc, and planAll reproduces
@@ -3011,9 +3050,11 @@ bool CDRipper::start(const CdInfo&               cd,
             ? (rip_htoa ? std::vector<ripsel::Item>{}      // HTOA on its own
                         : ripsel::planAll(toc_track_count))     // untouched default
             : ripsel::plan(toc_track_count, selected_toc);
-    if (plan.empty() && !rip_htoa)
-        return false;                 // nothing selected: refuse, as the format
-                                      // picker already does at zero formats
+    // A refusal hands the ripper back: it is not at work.
+    if (plan.empty() && !rip_htoa) {  // nothing selected: refuse, as the format
+        active_.store(false);         // picker already does at zero formats
+        return false;
+    }
     // CD-S2: CTDB is ONE CRC32 over the whole disc's audio and has no partial
     // form. Run over a subset it is wrong two independent ways: ctdb_total_bytes
     // is summed over the full TOC while only selected tracks feed bytes, so the
@@ -3025,8 +3066,10 @@ bool CDRipper::start(const CdInfo&               cd,
     // anything at all is written. CD-S3 makes the combination unselectable by
     // showing [C] unavailable while the selection is partial; this makes it
     // unexecutable. Neither half assumes the other has been done.
-    if (mode == RipMode::CUETools && !ripsel::isWholeDisc(toc_track_count, plan))
+    if (mode == RipMode::CUETools && !ripsel::isWholeDisc(toc_track_count, plan)) {
+        active_.store(false);
         return false;
+    }
     thread_ = std::thread(&CDRipper::worker, this,
                           dl, tracks, std::move(plan), out_dir, rel, mode, std::move(opt), cb,
                           disc_override, std::move(dev), drv_offset, drv_model,

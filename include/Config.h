@@ -4,6 +4,7 @@
 #include <map>
 #include <iosfwd>
 #include <atomic>
+#include "CdIdentity.h"
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -19,6 +20,9 @@ struct DigiConfig {
     std::string              last_dir;
     std::vector<std::string> playlist_paths;
     std::size_t              playlist_current = 0;
+    // The words of the CD tracks among playlist_paths (CdIdentity.h), by path. They
+    // can not be read from anywhere while the disc is out of the drive.
+    std::map<std::string, cdid::Note> cd_notes;
 
     // Last.fm scrobbling
     std::string              lastfm_key;       // API key (user-provided)
@@ -148,6 +152,12 @@ struct DigiConfig {
     // Follow the playing track: auto-move the playlist cursor to the playing row on
     // track change (F3). false = cursor stays where you left it (browse undisturbed).
     bool  follow_playing = true;
+
+    // F9. true: a loaded audio CD is shown beside the playlist and leaves the playlist
+    // alone. false: the old way, the disc replaces the playlist. Read when a disc is
+    // loaded and at no other time, so changing it moves nothing. A missing key means
+    // true, for those who upgrade as well.
+    bool  cd_preserve_playlist = true;
 
     // Per-row filetype column in the playlist (F11): FLAC/MP3/... between title
     // and duration, MOC-style. Default off.

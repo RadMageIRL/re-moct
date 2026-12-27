@@ -9,6 +9,7 @@
 #include "CursesSeam.h"
 
 #include "UIManager.h"
+#include "OpticalDrives.h"
 #include "ArtFetch.h"
 #include "CoverArt.h"
 #include "PortUtil.h"   // port::exeDir - locate a bundled wingui font beside the exe
@@ -296,7 +297,7 @@ UIManager::UIManager(PlayerPort& player, DigiConfig& config,
                      const std::string& initial_dir,
                      core::INotify* notify)
     : notify_(notify ? notify : &core::notifier()),
-      playlist_(player.playlist()), audio_(player), config_(config)
+      playlist_(player.playlist()), audio_(player), config_(config), deck_(player)
 {
     // ── THE ONE ENUMERATION of the virtual-section flags (slice 17) ─────────
     //
@@ -1123,7 +1124,7 @@ void UIManager::flushPendingSeek() {
     // was requested (n/p or auto-advance inside the window) so it can't leak onto
     // a new track. Absolute is resolved HERE against the live position - never
     // folded at receive time (a drag stream would accumulate against a stale pos).
-    auto d = seek_.resolve((int)playlist_.current(), audio_.positionSec());
+    auto d = seek_.resolve(deck_.rowStamp(), audio_.positionSec());
     if (!d) return;
     last_seek_apply_ = std::chrono::steady_clock::now();
     transport(engineproto::Cmd::SeekBy, *d);   // the one seekBy home (the MP3 bit-reservoir fix), now a command
@@ -1131,7 +1132,7 @@ void UIManager::flushPendingSeek() {
 }
 
 void UIManager::requestSeek(double delta) {
-    seek_.addRelative(delta, (int)playlist_.current());
+    seek_.addRelative(delta, deck_.rowStamp());
     // Apply immediately when outside the cooldown (so a single tap is instant);
     // otherwise accumulate and let the run loop flush once the window elapses.
     using namespace std::chrono;
@@ -1182,75 +1183,37 @@ void UIManager::transport(engineproto::Cmd c, double number, int index, bool fla
 }
 
 void UIManager::manualNext() {
-    const engineproto::Reply r = audio_.execute({ engineproto::Cmd::Next });
-    if (r.row_changed && config_.follow_playing) pl_cursor_ = (int)playlist_.current();
+    // If the disc's own list plays, they move in that list; when nothing plays, what
+    // is on screen decides, and that only this side knows.
+    const engineproto::Reply r = audio_.execute({ engineproto::Cmd::Next, {}, 0.0, cd_view_ ? 1 : -1 });
+    if (r.row_changed && config_.follow_playing) setPlaylistCursor((int)playlist_.current());
 }
 
 void UIManager::manualPrevious() {
-    const engineproto::Reply r = audio_.execute({ engineproto::Cmd::Previous });
-    if (r.row_changed && config_.follow_playing) pl_cursor_ = (int)playlist_.current();   // gated like manual next
-}
-
-// Remove every playlist + queued row for a CD drive letter and keep the cursor
-// in range. Shared by the reader-thread eject path (playback) and the lazy-
-// reopen eject path (stopped). (Slice 3)
-void UIManager::purgeCDRows(const std::string& drive) {
-    std::string prefix = drive + ":CD Track ";
-    edit().removeIf([&](const PlaylistEntry& e) {
-        return e.path.substr(0, prefix.size()) == prefix;
-    });
-    edit().queueRemoveIf([&](const PlaylistEntry& e) {
-        return e.path.substr(0, prefix.size()) == prefix;
-    });
-    pl_cursor_ = std::min(pl_cursor_, std::max(0, (int)playlist_.size() - 1));
-    // The identity describes those rows. It must not outlive them.
-    clearCdIdentity();
+    const engineproto::Reply r = audio_.execute({ engineproto::Cmd::Previous, {}, 0.0, cd_view_ ? 1 : -1 });
+    if (r.row_changed && config_.follow_playing) setPlaylistCursor((int)playlist_.current());   // gated like manual next
 }
 
 // Shift+E in [Drives]: eject the highlighted CD drive. See UIManager.h for the
 // contract. drive_entry is the dir_entries_ value ("F:\" / "/dev/sr0").
 void UIManager::ejectDrive(const std::string& drive_entry) {
-#ifdef _WIN32
-    const std::string spec = drive_entry.substr(0, 1);      // "F"
-#else
-    const std::string spec = drive_entry.rfind("/dev/", 0) == 0
-                                 ? drive_entry.substr(5)    // "sr0"
-                                 : drive_entry;
-#endif
-    const bool is_loaded = !cd_drive_letter_.empty() && cd_drive_letter_ == spec;
+    const std::string spec = opticalSpec(drive_entry);
+    if (spec.empty()) return;
 
     // A rip owns the disc - ejecting mid-rip would yank the platter out from
     // under CDRipper's reads. Refuse; the user cancels the rip first (Ctrl+Y).
-    if (is_loaded && cd_ripper_.isActive()) {
+    if (cd_ripper_.isActive() && rip_drive_ == spec) {
         showTrackToast("Rip in progress", "Cancel it first (Ctrl+Y)", "");
         redraw_needed_.store(true);
         return;
     }
 
-    if (is_loaded) {
-        // Stop-first (strict drives like the HL-DT require it), then the full
-        // slice-3 unload so no stale "loaded" state survives the eject: handle
-        // closed (the media-removal unlock runs in the device destructor), rows
-        // purged, letter + MB metadata cleared - the same cleanup as the
-        // reader-thread eject path.
-        transport(engineproto::Cmd::Stop);   // CD branch closes the handle + tears down the device
-        audio_.closeCD(true);   // idempotent after the stop; covers the stopped case. A waiting track end is forgotten
-        purgeCDRows(spec);
-        cd_drive_letter_.clear();
-        mb_lookup_.cancel();
-        mb_fetching_.store(false);
-        {
-            std::lock_guard<std::mutex> lk(mb_mutex_);
-            mb_error_.clear();
-            mb_release_ = {};
-            mb_release_disc_id_.clear();   // the stamp describes the release; it goes too
-            // Disc-scoped: a medium chosen for THIS disc says nothing about the next
-            // one, and a stale override would silently mislabel it.
-            mb_disc_override_ = 0;
-            mb_pick_.cands.clear();
-            clearCdIdentity();
-        }
-    }
+    // The engine stops first, if it plays from this drive: strict drives like the HL-DT
+    // require it, and the handle has to be closed (the media-removal unlock runs in the
+    // device destructor). Music from elsewhere goes on. Then the disc is forgotten: its
+    // list, the release, the marks. CD tracks in the playlist stay and wait for it.
+    deck_.forgetDrive(spec);
+    syncDisc();
     // Send the physical eject on a fresh seam handle - for a drive RE-MOCT never
     // loaded this is the only device access (no TOC parse, open + eject + close).
     bool ok = false;
@@ -1275,47 +1238,334 @@ void UIManager::ejectDrive(const std::string& drive_entry) {
     redraw_needed_.store(true);
 }
 
-// Ensure the CD handle is open & ready before a play / rip / MB action on a
-// stopped-but-loaded disc. See the declaration in UIManager.h for the full
-// contract. Returns true iff ready; on false (empty tray) the disc has been
-// fully unloaded and the caller must bail. (Slice 3)
-bool UIManager::reopenCDForAction(const std::string& drive) {
-    if (audio_.cdMode()) return true;          // handle already open & active
-    // The engine tries, tells a busy drive from an empty one, and takes the rows
-    // of a disc that is gone (Engine::openAgain). Why it failed arrives as a notice.
-    if (!audio_.openCDAgain(drive)) return false;
-    // THE SILENT-SWAP HOLE. The TOC is that of whatever is in the drive now: a
-    // disc changed while stopped must not keep the previous disc's release, which
-    // would resolve a medium of the wrong album by track count.
-    dropReleaseIfDiscChanged();
+// ─── The CD beside the playlist ──────────────────────────────────────────────
+
+std::string UIManager::opticalSpec(const std::string& e) { return opticaldrives::spec(e); }
+
+// The disc was pulled out, or the tray was found empty: the engine has let it go.
+// What was looked up for it follows in syncDisc.
+void UIManager::discGone(const std::string& drive, bool while_playing) {
+    if (cd_ripper_.isActive() && rip_drive_ == drive) cd_ripper_.cancel();
+    if (while_playing) ui_overlay_ = UIOverlay::None;
+    showTrackToast("CD ejected", "Disc removed", "");
+    syncDisc();
+    pl_cursor_ = std::clamp(pl_cursor_, 0, std::max(0, (int)shown().size() - 1));
+    redraw_needed_.store(true);   // scroll: invariant reveals the clamped cursor
+}
+
+
+void UIManager::setCdView(bool on) {
+    if (on && !deck_.hasOwnList()) {
+        showTrackToast(cdDrive().empty() ? "No CD is loaded" : "This CD is in the playlist",
+                       cdDrive().empty() ? "Load one from [Drives]" : "Load it again to see it apart", "");
+        return;
+    }
+    right_pane_ = RightPane::Playlist;
+    redraw_needed_.store(true);
+    if (on == cd_view_) return;
+    cd_view_ = on;
+    std::swap(pl_cursor_, parked_cursor_);
+    std::swap(pl_scroll_, parked_scroll_);
+    // The follow-sync (F3) must not take the change of view for a change of track.
+    const auto now = nowPlayingRow();
+    last_now_playing_row_ = now ? (int)*now : -1;
+}
+
+bool UIManager::refuseInCdView() {
+    if (!cd_view_) return false;
+    showTrackToast("This is the CD, not the playlist", "F4 shows the playlist", "");
+    redraw_needed_.store(true);
     return true;
 }
 
-// The disc is gone, and the engine has taken its rows: nothing of it may stay
-// "loaded" here (the [CD] tag, the album, the release that was looked up).
-void UIManager::discGone(const std::string& drive, bool while_playing) {
-    if (drive != cd_drive_letter_ && !cd_drive_letter_.empty()) return;     // another drive than the one shown
-    cd_drive_letter_.clear();
-    cd_poll_ticks_ = 0;
-    cd_fail_count_ = 0;
+// Another disc, or other words for it, since the last look?
+void UIManager::syncDisc() {
+    const CdSheet& s = audio_.cdSheet();
+    if (s.rev == cd_rev_seen_) return;
+    cd_rev_seen_ = s.rev;
+    if (s.load != cd_load_seen_) { cd_load_seen_ = s.load; onDiscChanged(); }
+    // The words are the engine's: this interface may have looked them up, or another
+    // one, or a track in the playlist brought them along.
+    cd_identity_.clear();
+    for (const auto& [n, w] : s.titles) cd_identity_[n] = { w.title, w.artist, w.album };
+    cd_identity_assumed_ = s.assumed;
+    redraw_needed_.store(true);
+}
+
+// The loaded disc is another one now, or none. Everything that was said about the old
+// one goes: the synthetic paths of its rows are the same for every disc, so a mark or a
+// title that stayed would be found on a disc it was never meant for.
+void UIManager::onDiscChanged() {
+    cd_sel_.clear();
+    {
+        // An answer that is still on its way was asked for the disc before.
+        std::lock_guard<std::mutex> lk(mb_mutex_);
+        mb_disc_id_ = deck_.disc().id;
+        mb_fetching_.store(false);
+        mb_titles_pending_.store(false);
+        mb_pick_open_pending_.store(false);
+    }
+    if (!deck_.disc().loaded()) forgetRelease(); else dropReleaseIfDiscChanged();
+    {
+        // The same disc in new rows: they get its titles again.
+        std::lock_guard<std::mutex> lk(mb_mutex_);
+        if (!mb_release_.title.empty()) mb_titles_pending_.store(true);
+    }
+    if (cd_view_ && !deck_.hasOwnList()) setCdView(false);
+    if (cd_view_) { pl_cursor_ = 0; pl_scroll_ = 0; }
+    else          { parked_cursor_ = 0; parked_scroll_ = 0; }
+    pl_cursor_ = std::clamp(pl_cursor_, 0, std::max(0, (int)shown().size() - 1));
+    if (ui_overlay_ == UIOverlay::CdAdd || ui_overlay_ == UIOverlay::RipConfirm) ui_overlay_ = UIOverlay::None;
+    redraw_needed_.store(true);
+}
+
+void UIManager::forgetRelease() {
     mb_lookup_.cancel();
     mb_fetching_.store(false);
-    {
-        std::lock_guard<std::mutex> lk(mb_mutex_);
-        mb_error_.clear();
-        mb_release_ = {};
-        mb_release_disc_id_.clear();   // the stamp describes the release; it goes too
-        // Disc-scoped: a medium chosen for THIS disc says nothing about the next
-        // one, and a stale override would silently mislabel it.
-        mb_disc_override_ = 0;
-        mb_pick_.cands.clear();
-        clearCdIdentity();
+    std::lock_guard<std::mutex> lk(mb_mutex_);
+    mb_error_.clear();
+    mb_release_ = {};
+    mb_release_disc_id_.clear();   // the stamp describes the release; it goes too
+    // Disc-scoped: a medium chosen for THIS disc says nothing about the next one, and a
+    // stale override would silently mislabel it.
+    mb_disc_override_ = 0;
+    mb_pick_.cands.clear();
+}
+
+std::string UIManager::cdRowTitle(int track) const {
+    const PlaylistManager& rows = deck_.rows();
+    for (std::size_t i = 0; i < rows.size(); ++i)
+        if (cdTrackNumber(rows.at(i).path) == track) return rows.at(i).display_title;
+    return {};
+}
+
+std::string UIManager::cdLabel() const {
+    std::string s = "CD " + cdDrive();
+#ifdef _WIN32
+    s += ":";
+#endif
+    if (auto it = cd_identity_.empty() ? cd_identity_.end() : cd_identity_.begin();
+        it != cd_identity_.end() && !it->second.album.empty())
+        s += " " + foldForDisplay(it->second.album);
+    return s;
+}
+
+// Why something from a CD does not play is told by the engine: drainEngineNotices.
+bool UIManager::playDiscRow(std::size_t row) {
+    const bool started = deck_.playDiscRow(row);
+    syncDisc();
+    redraw_needed_.store(true);
+    return started;
+}
+
+void UIManager::resumeSession() {
+    const auto r = deck_.resumeSession();
+    if (r.result != engineproto::Result::Ok && r.code == (int)CdStart::Failed) showTrackToast("That can not be played any more", "", "");
+    redraw_needed_.store(true);
+}
+
+// For a lookup or a rip. A drive that is busy proves nothing, so nothing is dropped for
+// it; an empty one means the disc was taken out while nothing played.
+bool UIManager::discThere() {
+    const bool there = deck_.check();
+    syncDisc();
+    redraw_needed_.store(true);
+    return there;
+}
+
+// ─── `a`: from the CD into the playlist ──────────────────────────────────────
+int UIManager::cdCursorTrack() const {
+    if (pl_cursor_ < 0 || pl_cursor_ >= (int)shown().size()) return -1;
+    return cdTrackNumber(shown().at((size_t)pl_cursor_).path);
+}
+
+std::vector<int> UIManager::cdMarkedTracks() const {
+    std::vector<int> out;
+    for (const std::string& p : cd_sel_.list())
+        if (const int n = cdTrackNumber(p); n >= 0) out.push_back(n);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+void UIManager::openCdAdd() {
+    if (cdDrive().empty()) return;
+    cd_add_sure_ = false;
+    ui_overlay_  = UIOverlay::CdAdd;
+    redraw_needed_.store(true);
+}
+
+void UIManager::addCdTracks(const std::vector<int>& tracks) {
+    const int added = deck_.append(tracks);
+    if (added < 0) return;
+    const int there = (int)tracks.size() - added;
+    showTrackToast(added == 1 ? "1 CD track added to the playlist"
+                              : std::to_string(added) + " CD tracks added to the playlist",
+                   there > 0 ? std::to_string(there) + " there already" : "", "");
+    redraw_needed_.store(true);
+}
+
+void UIManager::drawCdAdd() {
+    const int BOX_W = 60, BOX_H = 12;
+    WINDOW* w = newwin(BOX_H, BOX_W, std::max(0, (screen_rows_ - BOX_H) / 2), std::max(0, (screen_cols_ - BOX_W) / 2));
+    if (!w) return;
+    wbkgd(w, config_.awesome_mode ? COLOR_PAIR(CP_DIM) : COLOR_PAIR(0));
+    werase(w);
+    const char* title = " CD TO PLAYLIST ";
+    panelFrame(w, title, true);
+    if (!config_.awesome_mode) mvwaddstr(w, 0, (BOX_W - (int)strlen(title)) / 2, title);
+    auto row = [&](int y, bool on, const std::string& t) {
+        if (!on) wattron(w, A_DIM);
+        const std::wstring wt = utf8_to_wide(padToWidth(t, BOX_W - 6));
+        mvwaddnwstr(w, y, 3, wt.c_str(), (int)wt.size());
+        if (!on) wattroff(w, A_DIM);
+    };
+    row(2, true, cdLabel());
+    if (cd_add_sure_) {
+        row(4, true, "Replace the playlist with this CD?");
+        row(5, true, playlist_.size() == 1 ? "1 entry will be removed from the playlist."
+                                           : std::to_string(playlist_.size()) + " entries will be removed from the playlist.");
+        row(6, true, "Files on disk stay as they are.");
+        row(9, true, "[y] replace   [Esc] back");
+    } else {
+        const int  n      = cdCursorTrack();
+        const auto marked = cdMarkedTracks();
+        row(4, n >= 0, n >= 0 ? "[1] This track: " + cdRowTitle(n) : "[1] This track: (none under the cursor)");
+        row(5, !marked.empty(), marked.empty() ? "[2] Selected tracks: (none - press u to select)"
+                                               : "[2] Selected tracks: " + std::to_string(marked.size()));
+        row(6, true, "[3] The whole CD: " + std::to_string(deck_.allTracks().size()) + " tracks");
+        row(7, true, "[4] Replace the playlist with this CD ...");
+        row(9, true, "[1-4] pick   [Esc] cancel");
     }
-    cd_ripper_.cancel();
-    pl_cursor_ = std::min(pl_cursor_, std::max(0, (int)playlist_.size() - 1));
-    if (while_playing) ui_overlay_ = UIOverlay::None;
-    else               showTrackToast("CD ejected", "Disc removed", "");
-    redraw_needed_.store(true);   // scroll: invariant reveals the clamped cursor
+    show(w); delwin(w);
+}
+
+void UIManager::handleCdAddInput(int ch) {
+    redraw_needed_.store(true);
+    if (cd_add_sure_) {
+        if (ch == 'y' || ch == 'Y') {
+            ui_overlay_ = UIOverlay::None;
+            const int added = deck_.append({}, /*in_place_of_playlist=*/true);
+            syncDisc();
+            if (added < 0) { showTrackToast("CD drive busy", "The playlist was not changed", ""); return; }
+            showTrackToast(std::to_string(added) + " CD tracks are the playlist now", "", "");
+            setCdView(false);
+            pl_cursor_ = 0; pl_scroll_ = 0;
+        } else if (ch == 27 || ch == 'n' || ch == 'N') cd_add_sure_ = false;
+        return;
+    }
+    if (ch == 27) { ui_overlay_ = UIOverlay::None; return; }
+    if (ch == '1' && cdCursorTrack() >= 0) { ui_overlay_ = UIOverlay::None; addCdTracks({ cdCursorTrack() }); }
+    else if (ch == '2' && !cd_sel_.empty()) {
+        ui_overlay_ = UIOverlay::None;
+        addCdTracks(cdMarkedTracks());
+        cd_sel_.clear();
+    }
+    else if (ch == '3') { ui_overlay_ = UIOverlay::None; addCdTracks(deck_.allTracks()); }
+    else if (ch == '4') cd_add_sure_ = true;
+}
+
+// ─── After a rip: the files in the place of the CD tracks ────────────────────
+// Asked only if the playlist holds tracks of the disc that was ripped. Nothing is
+// chosen beforehand. A file stands in the list only if the ripper read its track to the
+// end, the file opens, and it is as long as the track; what fails that is counted and
+// said, and its entry stays what it is.
+void UIManager::offerRippedFiles() {
+    cd_swap_.clear(); cd_swap_note_.clear();
+    if (cd_ripper_.state() == RipState::Cancelled || rip_disc_id_.empty()) return;
+    int left_out = 0;
+    const auto done = cd_ripper_.ripped();
+    for (std::size_t i = 0; i < playlist_.size(); ++i) {
+        const PlaylistEntry e = playlist_.at(i);
+        std::string id; int n = 0;
+        if (!cdid::parse(e.path, id, n) || id != rip_disc_id_) continue;
+        const auto it = std::find_if(done.begin(), done.end(), [&](const CDRipper::Ripped& r) { return r.track == n; });
+        if (it == done.end()) continue;                       // was not asked for
+        int want = n == 0 ? rip_hidden_sec_ : 0;
+        for (const auto& t : rip_tracks_) if (t.number == n) want = t.duration_sec;
+        std::string file;
+        if (it->clean && !it->files.empty()) {
+            // Several formats were written: the first in the order of the rip screen.
+            file = it->files.front().path;
+            std::error_code ec;
+            PlaylistManager probe;                            // reads the length as the playlist does
+            const bool there = fs::is_regular_file(file, ec) && fs::file_size(file, ec) > 0 && !ec
+                               && probe.addTrack(file) != std::string::npos;
+            if (!there || std::abs(probe.at(0).duration_sec - want) > 2) file.clear();
+        }
+        if (file.empty()) { ++left_out; continue; }
+        cd_swap_.push_back({ e.path, file, e.display_title, false });
+    }
+    if (left_out > 0)
+        cd_swap_note_ = std::to_string(left_out) + (left_out == 1 ? " track" : " tracks")
+                      + " not offered: not read cleanly, or the file does not fit";
+    if (cd_swap_.empty()) return;
+    cd_swap_cursor_ = cd_swap_scroll_ = 0;
+    ui_overlay_ = UIOverlay::CdReplace;
+    redraw_needed_.store(true);
+}
+
+void UIManager::drawCdReplace() {
+    const int BOX_W = std::min(72, std::max(40, screen_cols_));
+    const int rows  = std::min((int)cd_swap_.size(), std::max(1, std::min(14, screen_rows_ - 9)));
+    const int BOX_H = rows + 8;
+    WINDOW* w = newwin(BOX_H, BOX_W, std::max(0, (screen_rows_ - BOX_H) / 2), std::max(0, (screen_cols_ - BOX_W) / 2));
+    if (!w) return;
+    wbkgd(w, config_.awesome_mode ? COLOR_PAIR(CP_DIM) : COLOR_PAIR(0));
+    werase(w);
+    const char* title = " RIPPED FILES INTO THE PLAYLIST ";
+    panelFrame(w, title, true);
+    if (!config_.awesome_mode) mvwaddstr(w, 0, (BOX_W - (int)strlen(title)) / 2, title);
+    auto line = [&](int y, const std::string& t, attr_t a = A_NORMAL) {
+        wattron(w, a);
+        const std::wstring wt = utf8_to_wide(padToWidth(t, BOX_W - 6));
+        mvwaddnwstr(w, y, 3, wt.c_str(), (int)wt.size());
+        wattroff(w, a);
+    };
+    line(1, "The playlist has these tracks of the CD. Play the file instead?");
+    panescroll::ensureVisible(cd_swap_cursor_, cd_swap_scroll_, (int)cd_swap_.size(), rows);
+    for (int i = 0; i < rows; ++i) {
+        const int k = cd_swap_scroll_ + i;
+        if (k >= (int)cd_swap_.size()) break;
+        const CdSwap& c = cd_swap_[(size_t)k];
+        line(3 + i, std::string(c.chosen ? "[x] " : "[ ] ") + c.title + "  ->  "
+                    + foldForDisplay(fs::path(c.file).filename().string()), k == cd_swap_cursor_ ? A_REVERSE : A_NORMAL);
+    }
+    if (!cd_swap_note_.empty()) line(BOX_H - 4, cd_swap_note_, A_DIM);
+    const auto n = std::count_if(cd_swap_.begin(), cd_swap_.end(), [](const CdSwap& c) { return c.chosen; });
+    line(BOX_H - 2, "[Space] choose  [a] all  [Enter] replace " + std::to_string(n) + "  [Esc] leave as is");
+    show(w); delwin(w);
+}
+
+void UIManager::handleCdReplaceInput(int ch) {
+    redraw_needed_.store(true);
+    const int n = (int)cd_swap_.size();
+    switch (ch) {
+        case 27: case 'n': case 'N': ui_overlay_ = UIOverlay::None; cd_swap_.clear(); return;
+        case KEY_UP:   case 'k': cd_swap_cursor_ = std::max(0, cd_swap_cursor_ - 1); return;
+        case KEY_DOWN: case 'j': cd_swap_cursor_ = std::min(n - 1, cd_swap_cursor_ + 1); return;
+        case ' ':
+            if (cd_swap_cursor_ < n) {
+                cd_swap_[(size_t)cd_swap_cursor_].chosen = !cd_swap_[(size_t)cd_swap_cursor_].chosen;
+                if (cd_swap_cursor_ + 1 < n) ++cd_swap_cursor_;
+            }
+            return;
+        case 'a': case 'A': {
+            const bool all = std::all_of(cd_swap_.begin(), cd_swap_.end(), [](const CdSwap& c) { return c.chosen; });
+            for (CdSwap& c : cd_swap_) c.chosen = !all;
+            return;
+        }
+        case '\n': case '\r': case KEY_ENTER: {
+            int done = 0;
+            for (const CdSwap& c : cd_swap_) if (c.chosen && edit().replacePath(c.entry, c.file)) ++done;
+            ui_overlay_ = UIOverlay::None;
+            cd_swap_.clear();
+            showTrackToast(done == 0 ? "The playlist was not changed"
+                         : done == 1 ? "1 CD track replaced by its file"
+                                     : std::to_string(done) + " CD tracks replaced by their files", "", "");
+            return;
+        }
+        default: return;
+    }
 }
 
 // Ctrl+Q. In the player it is its end, as always. Attached to an engine it is a
@@ -1354,10 +1604,9 @@ void UIManager::drawLeave() {
 // about what plays is taken from the engine's record.
 void UIManager::pickUpWhatPlays() {
     pl_cursor_ = (int)playlist_.current();       // the scroll follows at the first draw
-    for (const auto& e : playlist_.entries()) {   // a loaded disc is known by its rows
-        std::string drive; int track = 0;
-        if (parseCDPath(e.path, drive, track)) { cd_drive_letter_ = drive; break; }
-    }
+    syncDisc();
+    if (deck_.discPlays()) { setCdView(true); pl_cursor_ = (int)deck_.rows().current(); }
+    cd_was_playing_ = deck_.discPlays();
     if (audio_.playingEpisode()) {
         const auto x = audio_.episodeExtras();
         podcast_playing_art_url_      = x.art;
@@ -1430,6 +1679,7 @@ void UIManager::run() {
         // calls stood, so a frame sees the same state as before; the engine's own
         // clock calls it too, in between, while this loop waits for a key.
         audio_.pump();
+        syncDisc();
         // (The media card, its keys and Discord are the engine's: Integrations.h.)
         // A rip that was announced to the engine is over: the drive is free again.
         if (rip_told_ && !cd_ripper_.isActive()) { rip_told_ = false; audio_.ripEnds(); }
@@ -1589,11 +1839,11 @@ void UIManager::run() {
         // only ever ran checkMedia() on a null handle (always false) and became a
         // 6-second timer that purged the CD rows + MB metadata of a stopped-but-
         // loaded disc. A stopped-but-loaded disc is now a normal, persistent state
-        // (rows survive; [CD] tag + album key off cd_drive_letter_). We cannot
+        // (rows survive; the [CD] tag and the album follow the deck's disc). We cannot
         // poll an open idle drive either (probe B2: it spins the drive up audibly,
         // and the syscall returns before the motor is at speed so latency can't
-        // see it). Eject-while-stopped is instead detected on the next lazy reopen
-        // (reopenCDForAction -> openCD fails on an empty tray).
+        // see it). Eject-while-stopped is instead noticed at the next thing somebody
+        // asks of the disc (CdDeck::check, CdDeck::ensureOpen).
 
         // (A disc pulled out while it plays is noticed by the engine: Notice::CdGone.)
         // (Rows a loader read in the background are installed by the engine and
@@ -1667,10 +1917,7 @@ void UIManager::run() {
             mb_pick_return_    = UIOverlay::None;   // opened from the main view
             MBRelease r;
             { std::lock_guard<std::mutex> lk(mb_mutex_); r = mb_release_; }
-            int n_phys = 0;
-            for (std::size_t k = 0; k < playlist_.size(); ++k)
-                if (cdTrackNumber(playlist_.at(k).path) >= 1) ++n_phys;
-            openMediumStage(r, n_phys);
+            openMediumStage(r, cdTrackCount());
         }
         {
             std::lock_guard<std::mutex> lk(mb_mutex_);   // mb_status_ written by worker threads
@@ -1754,6 +2001,26 @@ void UIManager::run() {
         // The play count is the engine's (PlaybackServices: countRow). What it
         // counted arrives as a notice, with the rest of what the engine has to say.
         drainEngineNotices();
+
+        // The rip has ended: are there CD tracks in the playlist it made files of?
+        // Asked when the screen is free, so the flag stays until then.
+        if (cd_ripper_.isActive()) rip_was_active_ = true;
+        else if (rip_was_active_ && ui_overlay_ == UIOverlay::None && !goto_active_) {
+            rip_was_active_ = false;
+            offerRippedFiles();
+        }
+        // Something else was started while the disc's list played: what is on screen
+        // follows what is heard.
+        if (audio_.state() != PlaybackState::Stopped) session_told_ = false;
+        else if (deck_.session().valid && !session_told_) {      // the way back, said once
+            session_told_ = true;
+            status_msg_ = "Space goes on with what played before the CD";
+            status_msg_ticks_ = 0; status_msg_yellow_ = true;
+        }
+        if (const bool cd = deck_.discPlays(); cd != cd_was_playing_) {
+            cd_was_playing_ = cd;
+            if (!cd && cd_view_ && audio_.state() != PlaybackState::Stopped) setCdView(false);
+        }
 
         // Follow-the-playing-row (F3): snap the cursor on ANY now-playing change
         // (file, CD, stream), not just playlist_.current() changes - starting a
@@ -2041,6 +2308,8 @@ void UIManager::drawOverlay() {
     else if (ui_overlay_ == UIOverlay::ArtPick)  drawArtPick();
     else if (ui_overlay_ == UIOverlay::RecPanel) drawRecPanel();
     else if (ui_overlay_ == UIOverlay::ConvertScope) drawConvertScope();
+    else if (ui_overlay_ == UIOverlay::CdAdd) drawCdAdd();
+    else if (ui_overlay_ == UIOverlay::CdReplace) drawCdReplace();
     else if (ui_overlay_ == UIOverlay::ConvertConfirm) drawConvertConfirm();
     else if (ui_overlay_ == UIOverlay::PlaylistFormat) drawPlaylistFormat();
     else if (ui_overlay_ == UIOverlay::PodcastPlayConflict) drawPodcastPlayConflict();
@@ -2302,8 +2571,8 @@ void UIManager::drawRipConfirm() {   // slice 6: common (ncurses + portable CDSo
         mvwaddstr(w, 0, (BOX_W - (int)strlen(title)) / 2, title);
 
     // Drive / disc info
-    const auto& cd = audio_.cdSource();
-    int ntracks    = (int)cd.tracks().size();
+    const CdDisc& cd = deck_.disc();
+    int ntracks    = (int)cd.tracks.size();
     std::string out_dir;
     std::string album_str;
     std::string drive_model;
@@ -2313,7 +2582,7 @@ void UIManager::drawRipConfirm() {   // slice 6: common (ncurses + portable CDSo
     {
         std::lock_guard<std::mutex> lk(mb_mutex_);
         // P4: the pick drives BOTH the path shown below and the disc line, off
-        // the same track count the rip will use (cd.tracks()), so this modal
+        // the same track count the rip will use (cd.tracks), so this modal
         // cannot promise a folder the worker then disagrees with.
         disc_pick    = resolvedPick(mb_release_, ntracks);
         have_release = !mb_release_.title.empty();
@@ -2324,8 +2593,8 @@ void UIManager::drawRipConfirm() {   // slice 6: common (ncurses + portable CDSo
             album_str += " (" + mb_release_.date.substr(0, 4) + ")";
     }
     album_str = foldForDisplay(album_str);
-    drive_model  = audio_.cdSource().driveModel();
-    drive_offset = audio_.cdSource().driveOffset();
+    drive_model  = cd.model;
+    drive_offset = cd.read_offset;
 
     const int MAX_DIR = BOX_W - 8;
     std::string disp_dir = out_dir;
@@ -2333,7 +2602,7 @@ void UIManager::drawRipConfirm() {   // slice 6: common (ncurses + portable CDSo
         disp_dir = "..." + disp_dir.substr(disp_dir.size() - (MAX_DIR - 3));
 
     mvwprintw(w, 2, 3, "Drive  %s\\   offset %+d samples",
-              cd.driveLetter().c_str(), drive_offset);
+              cd.drive.c_str(), drive_offset);
     // RELABELLED from "Disc %d tracks". That is a TRACK COUNT, and with a real
     // disc number now sitting on the same row it read as one number about discs.
     mvwprintw(w, 3, 3, "Tracks %d", ntracks);
@@ -2722,22 +2991,15 @@ void UIManager::adoptReleaseLocked(const MBRelease& rel) {
     // through here - ^R auto-apply, the picker, both ^F fetches - so there is
     // one place the stamp can be forgotten, and it is this one.
     //
-    // Reads tocOffsets() and calls computeDiscId with the arguments the ^R
-    // lookup already passes. Neither is modified; this is a read of the disc-ID
-    // math, not a change to it.
-    mb_release_disc_id_.clear();
-    const auto& cd = audio_.cdSource();
-    if (!cd.tracks().empty())
-        mb_release_disc_id_ = MBLookup::computeDiscId(cd.tracks().front().number,
-                                                      cd.tracks().back().number,
-                                                      cd.tocOffsets());
+    // The deck computes the ID once, when the disc is loaded, with the arguments the
+    // ^R lookup passes; mb_disc_id_ is the copy that a worker may read.
+    mb_release_disc_id_ = mb_disc_id_;
 }
 
 // ─── Is the loaded disc the one the release was adopted for? ─────────────────
-// Called after every successful openCD. A disc swapped while STOPPED goes
-// through reopenCDForAction, which re-reads the TOC and previously carried the
-// old release straight onto the new disc - the cause behind the wrong-medium
-// scrobbles, and the one open path that clears nothing on its own.
+// Called whenever the loaded disc is another one than before (onDiscChanged). A disc
+// swapped while nothing played once kept the release of the disc before it - the cause
+// behind the wrong-medium scrobbles.
 //
 // The disc ID is a pure function of the TOC, so re-opening the same disc yields
 // the same string and nothing is dropped: MEASURED, four opens of one disc and
@@ -2749,14 +3011,8 @@ void UIManager::adoptReleaseLocked(const MBRelease& rel) {
 // drop only happens when there IS a release, so it can fire at most once per
 // adoption however many times the disc is opened afterwards.
 void UIManager::dropReleaseIfDiscChanged() {
-    std::string loaded;
-    {
-        const auto& cd = audio_.cdSource();
-        if (cd.tracks().empty()) return;          // nothing identifiable yet
-        loaded = MBLookup::computeDiscId(cd.tracks().front().number,
-                                         cd.tracks().back().number,
-                                         cd.tocOffsets());
-    }
+    const std::string loaded = deck_.disc().id;
+    if (loaded.empty()) return;                   // nothing identifiable yet
     bool dropped = false;
     {
         std::lock_guard<std::mutex> lk(mb_mutex_);
@@ -2797,9 +3053,8 @@ DiscPick UIManager::applyReleaseTitles(const MBRelease& rel) {
     // is not a track - counting its row would make a 13-track disc look like a
     // 14-track one and select the wrong medium on a multi-disc release, giving
     // every row the wrong title.
-    int n_phys_md = 0;
-    for (std::size_t k = 0; k < playlist_.size(); ++k)
-        if (cdTrackNumber(playlist_.at(k).path) >= 1) ++n_phys_md;
+    const int n_phys_md = cdTrackCount();
+    const PlaylistManager& rows = deck_.rows();
     DiscPick pick;
     { std::lock_guard<std::mutex> lk(mb_mutex_); pick = resolvedPick(rel, n_phys_md); }
     const int cur_disc = pick.disc;
@@ -2826,8 +3081,8 @@ DiscPick UIManager::applyReleaseTitles(const MBRelease& rel) {
     // built from it may be sent outbound. One source, so the suppression and the
     // red warning on screen can never disagree about whether this disc is known.
     cd_identity_assumed_ = pick.ambiguous();
-    for (std::size_t i = 0; i < playlist_.size(); ++i) {
-        int tnum = cdTrackNumber(playlist_.at(i).path);
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        int tnum = cdTrackNumber(rows.at(i).path);
         if (tnum < 0) continue;
         // Track 0 is the hidden track. Its title comes from the release's
         // pregap, which is a field of its own precisely because it is not in
@@ -2837,18 +3092,12 @@ DiscPick UIManager::applyReleaseTitles(const MBRelease& rel) {
         // screen and then into the file's tags.
         if (tnum == 0) {
             if (!rel.pregap_title.empty()) {
-                std::string dt = rel.artist.empty()
-                    ? rel.pregap_title : rel.artist + " - " + rel.pregap_title;
-                edit().setDisplayTitle(i, foldForDisplay(dt));
                 cd_identity_[0] = { rel.pregap_title, rel.artist, rel.title };
             }
             continue;
         }
         for (const auto& mt : rel.tracks) {
             if (mt.number == tnum && mt.disc == cur_disc && !mt.title.empty()) {
-                std::string dt = mt.artist.empty()
-                    ? mt.title : mt.artist + " - " + mt.title;
-                edit().setDisplayTitle(i, foldForDisplay(dt));
                 // RAW, and from the same MBTrack the row was titled from. The
                 // artist falls back to the release where the track names none -
                 // the display can omit a redundant artist, an outbound scrobble
@@ -2864,9 +3113,9 @@ DiscPick UIManager::applyReleaseTitles(const MBRelease& rel) {
     return pick;
 }
 
-// The titles of the disc, and whether its medium was only assumed, are a fact
-// the engine's services need and only this side has. Handed over whole whenever
-// they change.
+// The titles of the disc, and whether its medium was only assumed. Handed over whole:
+// the engine names the disc's rows and its tracks in the playlist with them, scrobbles
+// under them, and tells them to every interface.
 void UIManager::pushCdIdentity() {
     std::map<int, nowplaying::DiscTrack> titles;
     for (const auto& [tnum, id] : cd_identity_) titles[tnum] = { id.title, id.artist, id.album };
@@ -2876,7 +3125,6 @@ void UIManager::pushCdIdentity() {
 void UIManager::clearCdIdentity() {
     cd_identity_.clear();
     cd_identity_assumed_ = false;
-    audio_.clearDiscTitles();
 }
 
 // ─── The picker's medium stage ───────────────────────────────────────────────
@@ -2936,9 +3184,7 @@ void UIManager::reopenPicker(UIOverlay return_to) {
     }
     // The count the candidate list was BUILT against, so the disc column reads
     // the same as it did the first time. Only derived when nothing cached it.
-    if (n_phys <= 0)
-        for (std::size_t k = 0; k < playlist_.size(); ++k)
-            if (cdTrackNumber(playlist_.at(k).path) >= 1) ++n_phys;
+    if (n_phys <= 0) n_phys = cdTrackCount();
 
     if (cands.size() >= 2) {
         // Cursor on the release ALREADY IN FORCE, matched by id. Row 1 would be
@@ -3157,17 +3403,13 @@ void UIManager::drawTitleBar() {
     if (audio_.cdMode() && audio_.cdCurrentTrack() != CDSource::kNoTrack) {
         int t = audio_.cdCurrentTrack();
         // Check if MB has populated the track name in the playlist
-        std::string cd_title;
-        for (std::size_t i = 0; i < playlist_.size(); ++i) {
-            const auto& e = playlist_.at(i);
-            if (cdTrackNumber(e.path) == t) { cd_title = e.display_title; break; }
-        }
+        const std::string cd_title = cdRowTitle(t);
         // Fall back to generic "CD Track 02 [F:]" if no MB title yet
         if (cd_title.empty() || isCDTrackPath(cd_title))
             np = "CD Track " + (t < 10 ? std::string("0") : "") + std::to_string(t)
-               + " [" + cd_drive_letter_ + ":]";
+               + " [" + cdDrive() + ":]";
         else
-            np = cd_title + " [" + cd_drive_letter_ + ":]";
+            np = cd_title + " [" + cdDrive() + ":]";
     } else
     if (audio_.streamMode()) {
         // Live stream: show the station identity (its RADIO: label) so the top
@@ -3248,16 +3490,16 @@ void UIManager::drawTitleBar() {
         modes += spdbuf;
     }
     if (audio_.muted())      modes += " [MUTE]";
-    // Slice 3: the [CD] tag and MB album track "a disc is loaded" (cd_drive_letter_),
+    // Slice 3: the [CD] tag and MB album track "a disc is loaded" (cdDrive()),
     // not "CD is the active source" (cdMode). A stopped-but-loaded disc keeps its
     // tag + album so stop() no longer visibly forgets the disc.
-    if (!cd_drive_letter_.empty()) modes += " [CD]";
+    if (!cdDrive().empty()) modes += " [CD]";
     if (mb_fetching_.load())  modes += " [MB...]";
-    else if (!cd_drive_letter_.empty()) {
+    else if (!cdDrive().empty()) {
         // P4: composed here, from the raw release plus the resolved disc, so
         // every path that can load metadata produces the SAME text. Track count
-        // read before the lock - audio_ is not mb_mutex_'s to guard.
-        const int ntr = (int)audio_.cdSource().tracks().size();
+        // read before the lock - the deck is not mb_mutex_'s to guard.
+        const int ntr = cdTrackCount();
         std::lock_guard<std::mutex> lk(mb_mutex_);
         const std::string lbl = releaseLabel(mb_release_, resolvedPick(mb_release_, ntr));
         if (!lbl.empty()) modes += " [" + lbl + "]";
@@ -3699,16 +3941,25 @@ std::optional<std::size_t> UIManager::nowPlayingRow() const {
         // != kNoTrack, not > 0: track 0 is the hidden track and has a row like
         // any other, so `<= 0` would leave it unlit while it played.
         if (t == CDSource::kNoTrack) return std::nullopt;
-        for (std::size_t i = 0; i < playlist_.size(); ++i)
-            if (cdTrackNumber(playlist_.at(i).path) == t) return i;
+        const std::string drive = audio_.cdSource().driveLetter();
+        // The playlist's own row: the entry of this disc, or a row of a disc loaded the
+        // old way. Not while the disc's own list plays: that is another turn, even if
+        // the playlist holds the same track.
+        if (!cd_view_ && deck_.discPlays()) return std::nullopt;
+        const std::string entry = cdid::make(deck_.disc().id, t);
+        for (std::size_t i = 0; i < shown().size(); ++i) {
+            const std::string& p = shown().at(i).path;
+            std::string d; int n = 0;
+            if (p == entry || (parseCDPath(p, d, n) && n == t && d == drive)) return i;
+        }
         return std::nullopt;   // queue-launched CD track: no row, lights nothing
     }
     const bool stream = audio_.streamMode();
     const std::string want = stream ? audio_.streamUrl()
                                     : audio_.currentTrack().path;
     if (want.empty()) return std::nullopt;
-    for (std::size_t i = 0; i < playlist_.size(); ++i)
-        if (playlist_.at(i).path == want) return i;
+    for (std::size_t i = 0; i < shown().size(); ++i)
+        if (shown().at(i).path == want) return i;
     return std::nullopt;   // queue-launched station: no row, lights nothing
 }
 
@@ -3723,7 +3974,7 @@ const TrackInfo* UIManager::nowPlayingTrack() const {
 // The math moved to PaneScroll.h unchanged when the browser pane got the same
 // invariant (slice 9); this body is a wrapper over what it always did.
 void UIManager::ensurePlaylistCursorVisible() {
-    panescroll::ensureVisible(pl_cursor_, pl_scroll_, (int)playlist_.size(),
+    panescroll::ensureVisible(pl_cursor_, pl_scroll_, (int)shown().size(),
                               win_playlist_ ? paneVisibleRows(win_playlist_) : 0);
 }
 
@@ -3749,6 +4000,7 @@ static std::string browserFileLabel(const std::string& path) {
 }
 
 static std::string fileTypeTag(const std::string& path_in) {
+    if (cdid::isPath(path_in)) return "CD";        // among files it says something
     if (isCDTrackPath(path_in) || isStreamPath(path_in)) return "";
     // A cue track shows the type of the audio file it lies in. The draw loop asks
     // for every visible row, and an album's rows share one sheet, so the answer
@@ -3808,10 +4060,11 @@ void UIManager::drawPlaylist() {
     getmaxyx(win_playlist_, rows, cols);
     (void)rows;
     bool focused = (focus_ == Pane::Playlist);
-    // Total playlist duration
+    const PlaylistManager& list = shown();       // the playlist, or the CD in its place (F4)
+    // Total duration
     int total_secs = 0;
-    for (std::size_t ii = 0; ii < playlist_.size(); ++ii)
-        total_secs += playlist_.at(ii).duration_sec;
+    for (std::size_t ii = 0; ii < list.size(); ++ii)
+        total_secs += list.at(ii).duration_sec;
     std::string total_str;
     if (total_secs > 0) {
         int th = total_secs / 3600;
@@ -3837,15 +4090,15 @@ void UIManager::drawPlaylist() {
     //
     // Every other playlist, and every CD without a hidden track, takes the
     // else-branch of a single bool and is byte-for-byte what it was.
-    const bool   htoa_row  = cdHasHtoaRow();
-    const size_t pl_tracks = playlist_.size() - (htoa_row ? 1u : 0u);
+    const bool   htoa_row  = cdHasHtoaRow();   // in the list on screen
+    const size_t pl_tracks = list.size() - (htoa_row ? 1u : 0u);
 
-    std::string hdr = " Playlist [";
-    if (playlist_.size() == 0) {
+    std::string hdr = cd_view_ ? " " + cdLabel() + " [" : std::string(" Playlist [");
+    if (list.size() == 0) {
         hdr += "0]";
-    } else if (htoa_row && pl_cursor_ >= 0 && pl_cursor_ < (int)playlist_.size()
+    } else if (htoa_row && pl_cursor_ >= 0 && pl_cursor_ < (int)list.size()
                && [&]{ std::string d; int n = 0;
-                       return parseCDPath(playlist_.at((size_t)pl_cursor_).path, d, n)
+                       return parseCDPath(list.at((size_t)pl_cursor_).path, d, n)
                               && n == 0; }()) {
         // Sitting on the hidden track: no numbered track is current, and "0"
         // would claim the disc has a track numbered zero. It does not.
@@ -3853,17 +4106,21 @@ void UIManager::drawPlaylist() {
     } else {
         // Position counts rows the user can be on, minus the hidden one when it
         // sits above the cursor - so the number still matches the track.
-        int pos = std::min(pl_cursor_ + 1, (int)playlist_.size());
+        int pos = std::min(pl_cursor_ + 1, (int)list.size());
         if (htoa_row && pos > 0) --pos;
         hdr += std::to_string(std::max(pos, 1)) + "/" + std::to_string(pl_tracks) + "]";
     }
     if (htoa_row) hdr += "  +1 HTOA";
-    if (audio_.isLoading()) {
+    if (!cd_view_ && audio_.isLoading()) {
         hdr += "  [loading " + std::to_string(audio_.loadingCount()) + "...]";
     } else if (!total_str.empty()) {
         hdr += "  " + total_str;
     }
-    const char* slbl = playlist_.sortLabel();
+    // Which list this is has to be plain at any width, so the way to the other one
+    // stands here only while there is one.
+    if (cd_view_) hdr += "  F4:playlist";
+    else if (deck_.hasOwnList()) hdr += "  F4:CD";
+    const char* slbl = cd_view_ ? "" : playlist_.sortLabel();
     if (slbl && slbl[0]) hdr += std::string("  sort:") + slbl;
     hdr += " ";
     if (!aw) {
@@ -3877,8 +4134,8 @@ void UIManager::drawPlaylist() {
     // Guard against a stale scroll offset left past the end of the list (e.g.
     // a load where every track was a duplicate) - otherwise the bounds check
     // below fires on the first row and the pane draws blank.
-    if (pl_scroll_ >= (int)playlist_.size())
-        pl_scroll_ = std::max(0, (int)playlist_.size() - 1);
+    if (pl_scroll_ >= (int)list.size())
+        pl_scroll_ = std::max(0, (int)list.size() - 1);
     if (pl_scroll_ < 0) pl_scroll_ = 0;
     ensurePlaylistCursorVisible();   // the invariant: every offscreen-cursor path self-heals here
     // Lit row = nowPlayingRow(); see the accessor for why current() can't be used
@@ -3903,8 +4160,8 @@ void UIManager::drawPlaylist() {
     const unsigned sparkle_phase = (unsigned)(text_scroll_offset_ / 2);
     for (int i = 0; i < visible; ++i) {
         size_t idx = (size_t)(pl_scroll_ + i);
-        if (idx >= playlist_.size()) break;
-        const auto& e  = playlist_.at(idx);
+        if (idx >= list.size()) break;
+        const auto& e  = list.at(idx);
         bool cursor  = ((int)idx == pl_cursor_);
         bool playing = now_row && *now_row == idx;
         short rpair = CP_DIM; attr_t rattr = A_BOLD;
@@ -3959,7 +4216,8 @@ void UIManager::drawPlaylist() {
         // the render (scrollToWidth marquees iff dispWidth > nw). A second
         // width calc anywhere makes long titles scroll against the wrong width.
         int nw = cw - (int)mark.size() - (int)dur.size() - 3 - ftw;
-        std::string name = (nw > 0) ? scrollToWidth(e.display_title, nw, text_scroll_offset_) : "";
+        const bool gone = deck_.missing(e.path);     // a track of a CD that is in no drive
+        std::string name = (nw > 0) ? scrollToWidth(gone ? "[no disc] " + e.display_title : e.display_title, nw, text_scroll_offset_) : "";
         std::string ftcol = ftw ? (padToWidth(ftype, 4) + " ") : "";
         std::string line = " " + mark + name + " " + ftcol + dur + " ";
         std::wstring wline = utf8_to_wide(padToWidth(line, cw));
@@ -4008,10 +4266,16 @@ void UIManager::drawPlaylist() {
                               |COLOR_PAIR(CP_STATUS_OK)|COLOR_PAIR(CP_DIM));
     }
     if (aw) {
-        panelFrame(win_playlist_, hdr, focused, L'\uf03a');
+        panelFrame(win_playlist_, hdr, focused, cd_view_ ? L'\uf192' : L'\uf03a');
     } else if (!focused) {
         wattron(win_playlist_, COLOR_PAIR(CP_BORDER));
         box(win_playlist_, 0, 0);
+        // Without the focus the frame takes the place of the header. While a CD is loaded
+        // there are two lists this can be, so then it says which, on the frame.
+        if (deck_.hasOwnList()) {
+            const std::wstring wh = utf8_to_wide(truncateToWidth(hdr, std::max(0, cols - 4)));
+            mvwaddnwstr(win_playlist_, 0, 2, wh.c_str(), (int)wh.size());
+        }
         wattroff(win_playlist_, COLOR_PAIR(CP_BORDER));
     }
 }
@@ -4296,9 +4560,9 @@ void UIManager::drawSearchResults() {
 
     // Active source (set at \-time): playlist rows, or the browser's dir_display_.
     const bool browse = (search_source_ == SearchSource::Browser);
-    const std::size_t src_n = browse ? dir_display_.size() : playlist_.size();
+    const std::size_t src_n = browse ? dir_display_.size() : shown().size();
     auto src_row = [&](std::size_t pi) -> const std::string& {
-        return browse ? dir_display_[pi] : playlist_.at(pi).display_title;
+        return browse ? dir_display_[pi] : shown().at(pi).display_title;
     };
 
     std::string hdr = " Search: " + search_query_ + "  ["
@@ -4377,7 +4641,7 @@ void UIManager::drawSearchResults() {
 // slice-5 draw-time invariant's job (never touch pl_scroll_ here), and the
 // slice-6 follow-sync is unaffected (nothing about what's PLAYING changes).
 void UIManager::jumpToPlaylistIndex(std::size_t idx) {
-    if (idx >= playlist_.size()) return;
+    if (idx >= shown().size()) return;
     pl_cursor_ = (int)idx;
     focus_ = Pane::Playlist;      // put the user's eyes where the cursor landed
     right_pane_ = RightPane::Playlist;
@@ -5412,7 +5676,7 @@ void UIManager::drawTrackInfo() {
         subj_entry.display_title = subj.display_title;
         subj_entry.duration_sec  = subj.duration_sec;
         const PlaylistEntry& entry = (subj.source == InfoSource::Playlist)
-                                   ? playlist_.at(idx) : subj_entry;
+                                   ? shown().at(idx) : subj_entry;
         const std::string& path = entry.path;
 
         // Use cached metadata from PlaylistManager - no file open needed
@@ -6264,7 +6528,17 @@ void UIManager::drainEngineNotices() {
                 dropReleaseIfDiscChanged();
                 break;
             case services::Notice::Kind::CdBusy:
-                showTrackToast("CD drive busy", "Try again", "");
+                if (cd_ripper_.isActive() && rip_drive_ == n.text) showTrackToast("The CD is being ripped", "Ctrl+Y cancels the rip", "");
+                else                                               showTrackToast("CD drive busy", "Try again", "");
+                redraw_needed_.store(true);
+                break;
+            case services::Notice::Kind::CdMissing:
+                showTrackToast("This CD is not in a drive", n.text.empty() ? "Insert it and press Enter again" : foldForDisplay(n.text), "");
+                redraw_needed_.store(true);
+                break;
+            case services::Notice::Kind::CdSwapped:
+                showTrackToast("Another disc is in the drive", "Its tracks are shown now", "");
+                syncDisc();
                 redraw_needed_.store(true);
                 break;
             case services::Notice::Kind::CdGone:
@@ -6821,9 +7095,10 @@ void UIManager::handleInput(int ch) {
             return;
         }
         ui_overlay_ = UIOverlay::None;
-        if (!audio_.cdMode()) return;
-        const auto& cd = audio_.cdSource();
-        auto tracks = cd.tracks();
+        // The question may have stood on the screen for a while: is it still this disc?
+        if (!discThere()) return;
+        const CdDisc cd = deck_.disc();
+        const auto& tracks = cd.tracks;
         MBRelease rel;
         std::string out_dir;
         {
@@ -6871,7 +7146,7 @@ void UIManager::handleInput(int ch) {
         std::vector<int> toc_numbers;
         toc_numbers.reserve(tracks.size());
         for (const auto& t : tracks) toc_numbers.push_back(t.number);
-        const auto sel = cdsel::toTocIndices(cd_sel_.list(), cd_drive_letter_, toc_numbers);
+        const auto sel = cdsel::toTocIndices(cd_sel_.list(), cd.drive, toc_numbers);
         // Nothing marked at all is the whole disc; the hidden track marked on
         // its own is NOT - it means no numbered track was asked for. Both hand
         // start() an empty toc_indices, so the bool is what tells them apart.
@@ -6895,8 +7170,14 @@ void UIManager::handleInput(int ch) {
         // worker embeds and writes THESE bytes instead of re-fetching a front
         // cover and quietly overriding the choice. Empty = it fetches as before.
         cd_ripper_.setArtOverride(rip_art_bytes_);
-        if (!cd_ripper_.isActive()) { audio_.quietReader(); rip_told_ = true; }   // the ripper reads the drive now
-        cd_ripper_.start(audio_.cdSource(), tracks, out_dir, rel, chosen, std::move(opt),
+        // The ripper needs the drive for itself. If this disc plays, the engine stops it;
+        // the playlist, or a station, goes on.
+        rip_drive_      = cd.drive;
+        rip_disc_id_    = cd.id;
+        rip_tracks_     = cd.tracks;
+        rip_hidden_sec_ = cd.hidden_sec;
+        if (!cd_ripper_.isActive()) { audio_.quietReader(cd.drive); rip_told_ = true; }
+        cd_ripper_.start({ cd.drive, cd.model, cd.read_offset, cd.leadout_frame, cd.data_frames }, tracks, out_dir, rel, chosen, std::move(opt),
             [this](const RipProgress& p) {
                 rip_status_ = p.status_msg;
                 rip_msg_ticks_ = 0;
@@ -6907,6 +7188,8 @@ void UIManager::handleInput(int ch) {
     }
 
     // ── Convert scope chooser (convert-core) ────────────────────────────────
+    if (ui_overlay_ == UIOverlay::CdAdd)     { handleCdAddInput(ch);     return; }
+    if (ui_overlay_ == UIOverlay::CdReplace) { handleCdReplaceInput(ch); return; }
     if (ui_overlay_ == UIOverlay::ConvertScope) {
         if (ch == 'n' || ch == 'N' || ch == 27) {
             ui_overlay_ = UIOverlay::None; redraw_needed_.store(true); return;
@@ -7555,8 +7838,8 @@ void UIManager::handleInput(int ch) {
                     // user is here.
                     tag_edit_values_[0] = ct.title;
                     if (tag_edit_values_[0].empty() && subj.source == InfoSource::Playlist
-                        && subj.pl_index < playlist_.size())
-                        tag_edit_values_[0] = playlist_.at(subj.pl_index).display_title;
+                        && subj.pl_index < shown().size())
+                        tag_edit_values_[0] = shown().at(subj.pl_index).display_title;
                     tag_edit_values_[1] = ct.artist;
                     tag_edit_values_[2] = ct.album;
                     tag_edit_values_[3] = ct.genre;
@@ -7586,10 +7869,10 @@ void UIManager::handleInput(int ch) {
                 return;
             }
             case 'n': case 'N':
-                transport(engineproto::Cmd::Next, 0.0, -1, true);       // this pane's own next: see the command
+                manualNext();
                 return;
             case 'p': case 'P':
-                transport(engineproto::Cmd::Previous, 0.0, -1, true);
+                manualPrevious();
                 return;
             default: return;
         }
@@ -7604,10 +7887,10 @@ void UIManager::handleInput(int ch) {
             case '-': case '_': transport(engineproto::Cmd::VolumeBy, -5.0); break;
             case '=': case '+': transport(engineproto::Cmd::VolumeBy, +5.0); break;
             case 'n': case 'N':
-                transport(engineproto::Cmd::Next, 0.0, -1, true);       // this pane's own next: see the command
+                manualNext();
                 break;
             case 'p': case 'P':
-                transport(engineproto::Cmd::Previous, 0.0, -1, true);
+                manualPrevious();
                 break;
             case '[': requestSeek(-5.0); break;
             case ']': requestSeek(+5.0); break;
@@ -7715,6 +7998,20 @@ void UIManager::handleInput(int ch) {
             redraw_needed_.store(true);
             showTrackToast(config_.follow_playing ? "Follow playing: ON"
                                                   : "Follow playing: OFF", "", "");
+            break;
+        case KEY_F(4):    // the playlist area: playlist <-> loaded CD
+            if (ui_overlay_ == UIOverlay::None) {
+                setCdView(!cd_view_);
+                if (cd_view_) focus_ = Pane::Playlist;
+            }
+            break;
+        case KEY_F(9):    // what loading a CD does to the playlist (persisted)
+            config_.cd_preserve_playlist = !config_.cd_preserve_playlist;
+            // Only for the next disc that is loaded: nothing changes now.
+            showTrackToast(config_.cd_preserve_playlist ? "Loading a CD keeps the playlist"
+                                                        : "Loading a CD replaces the playlist",
+                           "From the next CD you load", "");
+            redraw_needed_.store(true);
             break;
         case KEY_F(5):    // reopen the release / disc picker (O4)
             // Free key, checked against BOTH binding forms before it was
@@ -7967,16 +8264,11 @@ void UIManager::handleInput(int ch) {
                 rip_status_    = "Rip cancelled by user.";
                 rip_msg_ticks_ = 0;
                 redraw_needed_.store(true);
-            } else if (!cd_drive_letter_.empty()) {
-                // Slice 3: rip works on a stopped-but-loaded disc. Gate on loaded
-                // (cd_drive_letter_), not cdMode - stop() closed the handle, so
-                // reopen it first. reopenCDForAction handles an empty tray (eject
-                // while stopped): purge + toast + false, and we bail.
-                if (!reopenCDForAction(cd_drive_letter_)) break;
-                if (!audio_.cdSource().tracks().empty()) {
-                    ui_overlay_ = UIOverlay::RipConfirm;
-                    redraw_needed_.store(true);
-                }
+            } else if (!cdDrive().empty()) {
+                // A loaded disc is enough, it need not play, and what plays goes on.
+                if (!discThere()) break;
+                ui_overlay_ = UIOverlay::RipConfirm;
+                redraw_needed_.store(true);
             } else {
                 rip_status_    = "Ctrl+Y: Insert a CD and load it from [Drives] first.";
                 rip_msg_ticks_ = 0;
@@ -7989,7 +8281,7 @@ void UIManager::handleInput(int ch) {
             // which is how repeated presses came to look like they were cycling
             // through candidates. Nothing in the build ever cycled: each press
             // is a fresh identical request that replaces the previous answer.
-            if (cd_drive_letter_.empty()) {
+            if (cdDrive().empty()) {
                 showTrackToast("MB: no disc loaded", "", "");
                 break;
             }
@@ -7998,27 +8290,22 @@ void UIManager::handleInput(int ch) {
                 break;
             }
             {
-                // Slice 3: look up a stopped-but-loaded disc. Gate on loaded, not
-                // cdMode - reopen the handle first (stop() closed it); bail on an
-                // empty tray (reopenCDForAction purges + toasts).
-                if (!reopenCDForAction(cd_drive_letter_)) break;
-                const auto& cd = audio_.cdSource();
-                if (cd.tracks().empty()) {
-                    showTrackToast("MB: this disc has no audio tracks", "", "");
-                    break;
-                }
+                // A loaded disc is enough, it need not play, and what plays goes on.
+                if (!discThere()) break;
+                const CdDisc& cd = deck_.disc();
                 mb_fetching_.store(true);
                 redraw_needed_.store(true);
-                int first = cd.tracks().front().number;
-                int last  = cd.tracks().back().number;
-                const int n_phys = (int)cd.tracks().size();
-                auto offsets = cd.tocOffsets();
+                int first = cd.tracks.front().number;
+                int last  = cd.tracks.back().number;
+                const int n_phys = cdTrackCount();
+                auto offsets = cd.offsets;
                 mb_lookup_.lookup(first, last, offsets,
-                    [this, n_phys](bool ok, std::vector<MBRelease> rels,
+                    [this, n_phys, disc = cd.id](bool ok, std::vector<MBRelease> rels,
                                    const std::string& note) {
                         // All writes to UIManager state from worker thread
                         // must be under mb_mutex_ to prevent races with UI reads
                         std::lock_guard<std::mutex> lk(mb_mutex_);
+                        if (lateAnswer(disc)) return;
                         mb_fetching_.store(false);
                         if (!ok || rels.empty()) {
                             mb_error_ = ok ? "No releases matched this disc" : note;
@@ -8089,8 +8376,16 @@ void UIManager::handleInput(int ch) {
             // From playlist pane: add the cursor track
             // From dir browser: add the highlighted file
             PlaylistEntry qe;
-            if (focus_ == Pane::Playlist && pl_cursor_ < (int)playlist_.size()) {
-                qe = playlist_.at((size_t)pl_cursor_);
+            if (focus_ == Pane::Playlist && pl_cursor_ < (int)shown().size()) {
+                qe = shown().at((size_t)pl_cursor_);
+                // A row of the disc: the queue may come to it when the disc is gone, so
+                // it takes the track with the disc's name on it.
+                if (cd_view_) {
+                    const int n = cdTrackNumber(qe.path);
+                    if (n >= 0 && !deck_.disc().id.empty()) send({ engineproto::Cmd::QueueAdd, cdid::make(deck_.disc().id, n) });
+                    right_pane_ = RightPane::Queue;
+                    break;
+                }
             } else if (focus_ == Pane::DirBrowser && in_library_
                        && !libnav::rowIsPath(lib_nav_.level)) {
                 // Levels 1-2 are artist and album NAMES - nothing queueable, and
@@ -8168,7 +8463,10 @@ void UIManager::handleInput(int ch) {
             showTrackToast("Theme reloaded", DigiConfig::themePath(), "");
             break;
         case ' ':
-            transport(engineproto::Cmd::Toggle); break;
+            // After a CD has ended, was stopped or taken out: go on with what it interrupted.
+            if (audio_.state() == PlaybackState::Stopped && deck_.session().valid) resumeSession();
+            else transport(engineproto::Cmd::Toggle);
+            break;
         case 't': case 'T':
             show_remaining_ = !show_remaining_; break;
         case 'Z': {
@@ -8217,8 +8515,8 @@ void UIManager::handleInput(int ch) {
         case '*': {
             // Star/favourite the highlighted track - playlist pane or browser
             std::string fav_path;
-            if (focus_ == Pane::Playlist && pl_cursor_ < (int)playlist_.size()) {
-                fav_path = playlist_.at((size_t)pl_cursor_).path;
+            if (focus_ == Pane::Playlist && pl_cursor_ < (int)shown().size()) {
+                fav_path = shown().at((size_t)pl_cursor_).path;
             } else if (focus_ == Pane::DirBrowser && in_favs_
                        && dir_cursor_ < (int)dir_entries_.size()) {
                 fav_path = dir_entries_[(size_t)dir_cursor_];
@@ -8316,6 +8614,7 @@ void UIManager::handleInput(int ch) {
             break;
         case 'o':
             // Cycle playlist sort mode
+            if (refuseInCdView()) break;
             edit().cycleSort();               // (the gate says "rows moved" itself)
             pl_cursor_ = (int)playlist_.current();
             break;
@@ -8509,7 +8808,9 @@ void UIManager::handleInput(int ch) {
             break;
         case 'c': case 'C':
             if (focus_ == Pane::Playlist) {
-                bool was_playing = (audio_.state() != PlaybackState::Stopped);
+                if (refuseInCdView()) break;
+                // The loaded disc plays from its own list and has no part in this.
+                const bool was_playing = audio_.state() != PlaybackState::Stopped && !deck_.discPlays();
                 edit().clear();
                 if (was_playing) transport(engineproto::Cmd::Stop);
                 pl_cursor_ = 0; pl_scroll_ = 0;
@@ -8545,9 +8846,9 @@ void UIManager::handleInput(int ch) {
                 // CD-S3: the same key, in the pane where CD tracks actually live.
                 // `u` was a no-op here, so this costs no new binding. Only CD rows
                 // respond; every other playlist row stays inert exactly as before.
-                if (pl_cursor_ >= 0 && pl_cursor_ < (int)playlist_.size()) {
-                    const std::string& p = playlist_.at((size_t)pl_cursor_).path;
-                    if (isCDTrackPath(p)) {
+                if (pl_cursor_ >= 0 && pl_cursor_ < (int)shown().size()) {
+                    const std::string& p = shown().at((size_t)pl_cursor_).path;
+                    if (isLoadedCDPath(p)) {
                         bool now = cd_sel_.toggle(p);
                         // Lower-left status row, yellow, ~2s - NOT a toast. This
                         // is in-place state the user is looking straight at while
@@ -8636,8 +8937,8 @@ void UIManager::handleInput(int ch) {
             if (right_pane_ == RightPane::Chapters) {
                 right_pane_ = RightPane::Playlist;
             } else {
-                if (focus_ == Pane::Playlist && pl_cursor_ < (int)playlist_.size()) {
-                    refreshChaptersIfNeeded(playlist_.at((size_t)pl_cursor_).path);
+                if (focus_ == Pane::Playlist && pl_cursor_ < (int)shown().size()) {
+                    refreshChaptersIfNeeded(shown().at((size_t)pl_cursor_).path);
                     chapters_ep_id_.clear();
                 } else if (focus_ == Pane::DirBrowser) {
                     if (in_podcasts_ && in_podcast_feed_ && dir_cursor_ >= 1 &&
@@ -8719,6 +9020,7 @@ void UIManager::handleInput(int ch) {
         case '`':
             audio_.setBalance(0.0f); break;
         case 'K':   // move track up (was u/U)
+            if (focus_ == Pane::Playlist && refuseInCdView()) break;
             if (focus_ == Pane::Playlist && pl_cursor_ < (int)playlist_.size()) {
                 edit().moveUp((std::size_t)pl_cursor_);
                 if (pl_cursor_ > 0) --pl_cursor_;   // scroll follows via the draw-time invariant
@@ -8733,6 +9035,7 @@ void UIManager::handleInput(int ch) {
             }
             break;
         case 'J':   // move track down (was D)
+            if (focus_ == Pane::Playlist && refuseInCdView()) break;
             if (focus_ == Pane::Playlist && pl_cursor_ < (int)playlist_.size()) {
                 edit().moveDown((std::size_t)pl_cursor_);
                 if (pl_cursor_ + 1 < (int)playlist_.size()) ++pl_cursor_;   // scroll follows via the invariant
@@ -8741,6 +9044,7 @@ void UIManager::handleInput(int ch) {
             }
             break;
         case 'd':
+            if (focus_ == Pane::Playlist && refuseInCdView()) break;
             if (focus_ == Pane::Playlist && pl_cursor_ < (int)playlist_.size()) {
                 // Stream-aware "is the cursor on the playing row" - nowPlayingRow()
                 // folds in the state()!=Stopped check and is not stale in stream mode,
@@ -8826,7 +9130,27 @@ void UIManager::handleInput(int ch) {
             }
             break;
         case 'a': case 'A':
-            if (focus_ == Pane::DirBrowser && in_podcasts_) {
+            if (focus_ == Pane::Playlist) {
+                // On a track of the loaded disc: which of them, or all.
+                if (cd_view_ || cdCursorTrack() >= 0) openCdAdd();
+            } else if (in_drive_list_) {
+                // On an optical drive: the whole disc, whatever loading a disc is set to
+                // do, and without a change of what is on screen.
+                const std::string spec = dir_cursor_ >= 0 && dir_cursor_ < (int)dir_entries_.size()
+                                       ? opticalSpec(dir_entries_[(size_t)dir_cursor_]) : std::string();
+                if (spec.empty()) break;
+                if (cdDrive() != spec || !deck_.check()) {
+                    if (const CdOpen o = deck_.load(spec, false); o != CdOpen::Ready) {
+                        syncDisc();
+                        showTrackToast(o == CdOpen::Busy ? "CD drive busy" : "No audio CD in this drive",
+                                       o == CdOpen::Busy ? "Try again" : "", "");
+                        redraw_needed_.store(true);
+                        break;
+                    }
+                }
+                syncDisc();
+                addCdTracks(deck_.allTracks());
+            } else if (focus_ == Pane::DirBrowser && in_podcasts_) {
                 // Podcasts: 'a' = add a feed by URL, at the FEED level only (mirrors the
                 // original '/' scoping). Episode level has no add-feed verb -> explicit
                 // no-op: must NOT fall through to the file-add below, which would build
@@ -8975,13 +9299,14 @@ void UIManager::gotoClose(bool commit) {
                     if (after > before) {
                         // Jump to the first genuinely-new entry (trust the size
                         // delta, not the line count - dedup may drop duplicates).
+                        setCdView(false);
                         pl_cursor_ = (int)before;   // scroll placed by the draw-time invariant
                         if (audio_.state() == PlaybackState::Stopped) {
                             playRow(before);
                         }
                     } else {
                         // All duplicates / none on disk - keep the view valid.
-                        if (pl_cursor_ >= (int)after) pl_cursor_ = std::max(0, (int)after - 1);
+                        if (!cd_view_ && pl_cursor_ >= (int)after) pl_cursor_ = std::max(0, (int)after - 1);
                     }
                 } else if (fs::exists(target) && fs::is_directory(target)) {
                     current_dir_   = target;
@@ -9030,6 +9355,7 @@ void UIManager::gotoClose(bool commit) {
                     // Jump to the first genuinely-new entry. Dedup may have
                     // dropped some lines, so trust the size delta rather than
                     // the raw line count returned by loadPlaylist().
+                    setCdView(false);
                     pl_cursor_ = (int)before;   // scroll placed by the draw-time invariant
                     if (audio_.state() == PlaybackState::Stopped) {
                         playRow(before);
@@ -9038,7 +9364,7 @@ void UIManager::gotoClose(bool commit) {
                     // Nothing new was appended (every track was already present,
                     // or none existed on disk). Keep the view on-screen instead
                     // of scrolling past the end and blanking the pane.
-                    if (pl_cursor_ >= (int)after) pl_cursor_ = std::max(0, (int)after - 1);
+                    if (!cd_view_ && pl_cursor_ >= (int)after) pl_cursor_ = std::max(0, (int)after - 1);
                 }
                 break;
             }
@@ -9095,6 +9421,7 @@ void UIManager::gotoClose(bool commit) {
                     // jump to it, reveal the playlist pane, then play. Coexists with
                     // existing file/CD entries; addStream dedups by URL.
                     std::size_t idx = edit().addStream(url, label);
+                    setCdView(false);
                     pl_cursor_  = (int)idx;   // scroll placed by the draw-time invariant
                     right_pane_ = RightPane::Playlist;
                     send({ engineproto::Cmd::PlayStream, url, 0.0, (int)idx });   // selects the row; connects on a worker thread
@@ -9212,11 +9539,11 @@ void UIManager::gotoClose(bool commit) {
                 search_labels_.clear();
                 search_query_ = goto_input_;
                 const bool browse = (search_source_ == SearchSource::Browser);
-                const std::size_t n = browse ? dir_display_.size() : playlist_.size();
+                const std::size_t n = browse ? dir_display_.size() : shown().size();
                 if (!q.empty()) {
                     for (std::size_t i = 0; i < n; ++i) {
                         const std::string& row = browse ? dir_display_[i]
-                                                        : playlist_.at(i).display_title;
+                                                        : shown().at(i).display_title;
                         std::string disp = row;
                         for (char& c : disp) c = (char)std::tolower((unsigned char)c);
                         if (disp.find(q) != std::string::npos) {
@@ -9419,7 +9746,7 @@ void UIManager::navigateDown() {
     if (focus_ == Pane::DirBrowser) {
         if (dir_cursor_+1 < (int)dir_entries_.size()) ++dir_cursor_;   // scroll follows via the invariant
     } else {
-        if (pl_cursor_+1 < (int)playlist_.size()) ++pl_cursor_;   // scroll follows via the invariant
+        if (pl_cursor_+1 < (int)shown().size()) ++pl_cursor_;   // scroll follows via the invariant
     }
 }
 
@@ -9442,7 +9769,7 @@ void UIManager::navigatePage(int dir) {
         dir_cursor_ = std::clamp(dir_cursor_ + dir * v, 0, n - 1);
         // scroll follows via the draw-time invariant
     } else {
-        int n = (int)playlist_.size();
+        int n = (int)shown().size();
         if (n == 0) return;
         int v = std::max(1, paneVisibleRows(win_playlist_) - 1);
         pl_cursor_ = std::clamp(pl_cursor_ + dir * v, 0, n - 1);
@@ -9458,7 +9785,7 @@ void UIManager::navigateHomeEnd(bool to_end) {
         if (n == 0) return;
         dir_cursor_ = to_end ? n - 1 : 0;   // scroll via the invariant
     } else {
-        int n = (int)playlist_.size();
+        int n = (int)shown().size();
         if (n == 0) return;
         pl_cursor_ = to_end ? n - 1 : 0;   // scroll via the invariant
     }
@@ -9584,6 +9911,7 @@ void UIManager::activateSelection() {
             // entries (delete from the playlist to remove). addStream dedups by
             // URL, so re-selecting a station just jumps to its existing row.
             std::size_t idx = edit().addStream(url, label);
+            setCdView(false);
             pl_cursor_ = (int)idx;   // reported bug fix: scroll placed by the draw-time invariant
             right_pane_ = RightPane::Playlist;
             in_radio_search_ = false;
@@ -9821,18 +10149,18 @@ void UIManager::activateSelection() {
                 edit().loadPlaylist(full.string(), &miss);
                 if (miss > 0)
                     showTrackToast("Playlist loaded", std::to_string(miss) + " file(s) not found", "");
+                setCdView(false);
                 pl_cursor_ = 0; pl_scroll_ = 0;
             }
         }
     } else {
-        if (pl_cursor_ < (int)playlist_.size()) {
-            // The engine selects the row and starts it: a CD track through the
-            // drive (reopened if it was ejected while stopped), a file directly,
-            // which leaves CD mode by itself. Only a file goes on the recent list.
-            if (auto p = playRow((size_t)pl_cursor_); p.has_value()) {
-                std::string drive; int track_num;
-                if (!parseCDPath(p.value(), drive, track_num)) config_.addRecentTrack(p.value());
-            }
+        if (cd_view_) {
+            if (pl_cursor_ >= 0 && pl_cursor_ < (int)shown().size()) playDiscRow((size_t)pl_cursor_);
+        } else if (pl_cursor_ >= 0 && pl_cursor_ < (int)playlist_.size()) {
+            // The engine selects the row and starts it. A CD track whose disc is not
+            // there changes nothing: what plays goes on, from its own row. Only a file
+            // or a station goes on the recent list.
+            if (auto p = playRow((size_t)pl_cursor_); p.has_value() && !isCDTrackPath(p.value())) config_.addRecentTrack(p.value());
         }
     }
 }
@@ -9958,24 +10286,29 @@ void UIManager::enterDriveList() {
     // Concurrent opens of a drive CDSource holds are contract (see CdIoWin).
     cd_drives_with_media_.clear();
     for (const auto& e : dir_entries_) {
-        std::string spec;
-#ifdef _WIN32
-        if (e.size() >= 2 && e[1] == ':') {
-            std::wstring w(e.begin(), e.end());
-            if (GetDriveTypeW(w.c_str()) == DRIVE_CDROM) spec = e.substr(0, 1);
-        }
-#else
-        if (e.rfind("/dev/sr", 0) == 0) spec = e.substr(5);   // "sr0"
-#endif
+        const std::string spec = opticalSpec(e);
         if (spec.empty()) continue;
+        if (cd_ripper_.isActive() && spec == rip_drive_) { cd_drives_with_media_.push_back(e); continue; }
         if (auto dev = core::cdio().open(spec); dev && dev->mediaPresent())
             cd_drives_with_media_.push_back(e);
+        else if (dev) {                                  // it answered: there is nothing in it
+            deck_.forgetDrive(spec);
+        }
+    }
+    syncDisc();
+    // And if the playlist has CD tracks: which discs are they? One more read of the
+    // drives with a disc in them, asked for by the same key, and not without a reason.
+    if (std::any_of(playlist_.entries().begin(), playlist_.entries().end(),
+                    [](const PlaylistEntry& p) { return cdid::isPath(p.path); })) {
+        std::vector<std::string> with;
+        for (const auto& e : cd_drives_with_media_) with.push_back(opticalSpec(e));
+        deck_.lookInto(with);
     }
 }
 
-// CD-S3: the one answer to "is this a partial rip?". Counted off the playlist's
-// CD rows rather than the device, so it costs nothing on the draw path and needs
-// no disc access. Marking every row is NOT partial - it is the same rip as
+// CD-S3: the one answer to "is this a partial rip?". Counted off what
+// the deck knows of the disc, so it costs nothing on the draw path and needs no disc
+// access. Marking every row is NOT partial - it is the same rip as
 // marking none, which is why both must answer false or the modal would grow a
 // summary line for a selection that takes the whole disc anyway.
 // How many of the DISC's tracks are on screen. The hidden track is a row but it
@@ -9983,21 +10316,13 @@ void UIManager::enterDriveList() {
 // what "whole disc" has always meant. Counting it here would make marking all
 // thirteen tracks of a thirteen-track disc read as a partial rip, which silently
 // drops the cue sheet, the album ReplayGain and the CUETools verdict.
-size_t UIManager::cdRowCount() const {
-    size_t n = 0;
-    for (size_t i = 0; i < playlist_.size(); ++i) {
-        const std::string& p = playlist_.at(i).path;
-        std::string drv; int num = 0;
-        if (parseCDPath(p, drv, num) && num >= 1) ++n;
-    }
-    return n;
-}
+size_t UIManager::cdRowCount() const { return deck_.disc().tracks.size(); }
 
 // Is there a hidden-track row on screen? One at most, and always track 0.
 bool UIManager::cdHasHtoaRow() const {
-    for (size_t i = 0; i < playlist_.size(); ++i) {
+    for (size_t i = 0; i < shown().size(); ++i) {
         std::string drv; int num = 0;
-        if (parseCDPath(playlist_.at(i).path, drv, num) && num == 0) return true;
+        if (parseCDPath(shown().at(i).path, drv, num) && num == 0) return true;
     }
     return false;
 }
@@ -10040,109 +10365,33 @@ bool UIManager::cdSelectionIsPartial() const {
 }
 
 void UIManager::activateDrive(const std::string& drive_entry) {
-#ifdef _WIN32
-    // Check if this is a CD-ROM drive
-    std::string drive_path = drive_entry;
-    if (drive_path.back() != '\\' && drive_path.back() != '/')
-        drive_path += "\\";
-    std::wstring wdrive(drive_path.begin(), drive_path.end());
-    if (GetDriveTypeW(wdrive.c_str()) == DRIVE_CDROM) {
-        // Extract single drive letter (e.g. "D" from "D:\")
-        std::string letter = drive_entry.substr(0, 1);
-        // Stop file playback and switch to CD mode
-        if (audio_.cdMode()) audio_.closeCD();
-        if (audio_.openCD(letter)) {
-            // Purge any existing CD track entries for this drive letter
-            // (handles re-inserting same drive or switching discs)
-            std::string prefix = letter + ":CD Track ";
-            edit().removeIf([&](const PlaylistEntry& e) {
-                return e.path.substr(0, prefix.size()) == prefix;
-            });
-            dropReleaseIfDiscChanged();   // same disc -> keeps the choice; new disc -> drops it
-            cd_drive_letter_ = letter;
-            cd_poll_ticks_   = 0;
-            cd_fail_count_   = 0;
-            // CD-S3: drop any rip selection from the previous disc. The synthetic
-            // paths are disc-INDEPENDENT ("G:CD Track 05" matches track 5 of
-            // whatever is in G:), so carrying them across a swap would silently
-            // select tracks on a disc the user never marked. The failure
-            // directions are not symmetric: clearing costs a redone selection,
-            // not clearing rips the wrong thing. This runs on every open, which
-            // is also the path the CD poll re-enters on media change.
-            cd_sel_.clear();
-            // Same reasoning, one field over: the synthetic paths are
-            // disc-INDEPENDENT, so a title resolved for the PREVIOUS disc would
-            // still be found by track number on this one. That is precisely how a
-            // stale release reached the scrobbler. Cleared on every open, which is
-            // also the path the CD poll re-enters on media change.
-            clearCdIdentity();
-            // Populate playlist with CD tracks
-            edit().clear();
-            // The hidden track goes first, because it is first on the disc.
-            // Detection is the TOC and nothing else - the pregap length is known
-            // the moment the disc is identified, so the row appears instantly
-            // with no read, no spin-up and no wait. The cost of that is a row
-            // that can turn out to be silence, which is accepted and ruled.
-            //
-            // Track number 0, so it reads as not one of the disc's numbered
-            // tracks at a glance, and so the path grammar needs no change:
-            // "G:CD Track 00" already parses and already yields 0.
-            {
-                const auto& ctracks = audio_.cdTracks();
-                if (!ctracks.empty()) {
-                    if (const auto span = htoa::span(ctracks[0].lba())) {
-                        const std::string htitle = "CD Track 00";
-                        edit().addCDTrack(letter + ":" + htitle, htitle,
-                                             (int)(span->sectors / htoa::kSectorsPerSecond));
-                    }
-                }
-            }
-            for (const auto& t : audio_.cdTracks()) {
-                std::string title = std::string("CD Track ") +
-                                    (t.number < 10 ? "0" : "") +
-                                    std::to_string(t.number);
-                // Add a fake path so PlaylistManager can hold it
-                edit().addCDTrack(letter + ":" + title, title, t.duration_sec);
-            }
-            pl_cursor_ = 0; pl_scroll_ = 0;
-            audio_.rowMoved(0);
-            right_pane_ = RightPane::Playlist;
-            return;
+    if (const std::string spec = opticalSpec(drive_entry); !spec.empty()) {
+        // The setting is asked here and nowhere else (F9, cd_preserve_playlist): the disc
+        // gets a list of its own, or it replaces the playlist as it did before 1.7.
+        const bool own = config_.cd_preserve_playlist;
+        const CdOpen opened = deck_.load(spec, !own);
+        syncDisc();
+        switch (opened) {
+            case CdOpen::Ready:
+                right_pane_ = RightPane::Playlist;
+                if (own) setCdView(true);
+                else { pl_cursor_ = 0; pl_scroll_ = 0; }
+                redraw_needed_.store(true);
+                return;
+            case CdOpen::Busy:
+                if (cd_ripper_.isActive() && rip_drive_ == spec)
+                    showTrackToast("The CD is being ripped", "Ctrl+Y cancels the rip", "");
+                else showTrackToast("CD drive busy", "Try again", "");
+                redraw_needed_.store(true);
+                return;
+            default: break;      // no audio disc: a data disc is browsed like a folder
         }
-        // Fall through to normal browse if CD open failed
-    }
-#else
-    // Linux (slice 6): a /dev/sr* entry is a CD drive → enter CD mode; anything
-    // else (root, mount point) is a directory → the fs::exists browse below.
-    if (drive_entry.rfind("/dev/sr", 0) == 0) {
-        // spec = device basename ("sr0"); CdIoSgIo maps it to /dev/sr0, and the
-        // same basename is the CD-path key ("sr0:CD Track NN") parseCDPath reads.
-        std::string spec = drive_entry.substr(5);           // strip "/dev/"
-        if (audio_.cdMode()) audio_.closeCD();
-        if (audio_.openCD(spec)) {
-            std::string prefix = spec + ":CD Track ";
-            edit().removeIf([&](const PlaylistEntry& e) {
-                return e.path.substr(0, prefix.size()) == prefix;
-            });
-            dropReleaseIfDiscChanged();   // see the Windows twin above
-            cd_drive_letter_ = spec;
-            cd_poll_ticks_   = 0;
-            cd_fail_count_   = 0;
-            edit().clear();
-            for (const auto& t : audio_.cdTracks()) {
-                std::string title = std::string("CD Track ") +
-                                    (t.number < 10 ? "0" : "") +
-                                    std::to_string(t.number);
-                edit().addCDTrack(spec + ":" + title, title, t.duration_sec);
-            }
-            pl_cursor_ = 0; pl_scroll_ = 0;
-            audio_.rowMoved(0);
-            right_pane_ = RightPane::Playlist;
-            return;
-        }
-        return;   // CD open failed - don't try to browse a device node as a dir
-    }
+#ifndef _WIN32
+        showTrackToast("No audio CD in this drive", "", "");
+        redraw_needed_.store(true);
+        return;                  // a device node is no folder
 #endif
+    }
     if (fs::exists(drive_entry)) {
         current_dir_   = drive_entry;
         in_drive_list_ = false;
@@ -10407,7 +10656,7 @@ UIManager::InfoSubject UIManager::infoPaneSubject() const {
     }
 
     if (isPlayingPodcast() && audio_.state() != PlaybackState::Stopped
-        && !(focus_ == Pane::Playlist && pl_cursor_ < (int)playlist_.size())) {
+        && !(focus_ == Pane::Playlist && pl_cursor_ < (int)shown().size())) {
         s.source        = InfoSource::Podcast;
         s.path          = playingEpisodePath();
         s.display_title = foldForDisplay(audio_.currentTrack().title);   // TrackInfo is raw
@@ -10415,17 +10664,17 @@ UIManager::InfoSubject UIManager::infoPaneSubject() const {
         return s;
     }
 
-    if (playlist_.empty()) return s;
+    if (shown().empty()) return s;
     std::size_t idx;
-    if (focus_ == Pane::Playlist && pl_cursor_ < (int)playlist_.size()) idx = (std::size_t)pl_cursor_;
+    if (focus_ == Pane::Playlist && pl_cursor_ < (int)shown().size()) idx = (std::size_t)pl_cursor_;
     else if (auto r = nowPlayingRow())                                  idx = *r;
-    else                                                                idx = playlist_.current();
-    if (idx >= playlist_.size()) idx = playlist_.size() - 1;   // defensive, as before
+    else                                                                idx = shown().current();
+    if (idx >= shown().size()) idx = shown().size() - 1;   // defensive, as before
     s.source        = InfoSource::Playlist;
     s.pl_index      = idx;
-    s.path          = playlist_.at(idx).path;
-    s.display_title = playlist_.at(idx).display_title;
-    s.duration_sec  = playlist_.at(idx).duration_sec;
+    s.path          = shown().at(idx).path;
+    s.display_title = shown().at(idx).display_title;
+    s.duration_sec  = shown().at(idx).duration_sec;
     return s;
 }
 
@@ -12668,7 +12917,7 @@ void UIManager::openArtPicker() {
     // instead, and its candidates become the rows.
     art_pick_ = {};
     art_pick_.loading = true;
-    art_pick_.disc_tracks = (int)audio_.cdSource().tracks().size();
+    art_pick_.disc_tracks = cdTrackCount();
     art_thumb_want_   = -1;
     art_thumb_row_    = -1;
     art_index_done_.store(false);
@@ -13390,8 +13639,9 @@ void UIManager::handleMBSearchInput(int ch) {
                 redraw_needed_.store(true);
 
                 bool started = mb_lookup_.lookupDiscogsRelease(discogs_id,
-                    [this](bool ok, const MBRelease& rel, const std::string& err) {
+                    [this, disc = deck_.disc().id](bool ok, const MBRelease& rel, const std::string& err) {
                         std::lock_guard<std::mutex> lk(mb_mutex_);
+                        if (lateAnswer(disc)) return;
                         mb_search_.searching = false;
                         if (!ok) {
                             mb_status_       = "Discogs fetch failed: " + err;
@@ -13426,8 +13676,9 @@ void UIManager::handleMBSearchInput(int ch) {
             redraw_needed_.store(true);
 
             bool started = mb_lookup_.lookupByMbid(p_mbid,
-                [this](bool ok, const MBRelease& rel, const std::string& err) {
+                [this, disc = deck_.disc().id](bool ok, const MBRelease& rel, const std::string& err) {
                     std::lock_guard<std::mutex> lk(mb_mutex_);
+                    if (lateAnswer(disc)) return;
                     mb_search_.searching = false;
                     if (!ok) {
                         mb_status_       = "MB fetch failed: " + err;

@@ -57,6 +57,8 @@ template <class V, class S> void situation(V& v, S& s) {
     v.object("info", s.info, [](auto& w, auto& i) { streamInfo(w, i); }); v("caps", s.caps); v("drain", s.can_drain); v("copy", s.can_copy);
     v.object("rec", s.rec, [](auto& w, auto& r) { recorder(w, r); });
     v("cdm", s.cd_mode); v("cdt", s.cd_track); v("cdd", s.cd_duration); v.object("cd", s.cd, [](auto& w, auto& c) { drive(w, c); });
+    v("cdrev", s.cd_rev); v("cdplays", s.cd_plays); v("cdlook", s.cd_looked); v("cdrow", s.cd_row); v("cdin", s.cd_present); v("cdout", s.cd_gone);
+    v.object("cdwait", s.cd_waits, [](auto& w, auto& x) { w("on", x.valid); w("path", x.path); w("pos", x.pos); w("live", x.live); });
     v("slm", s.sleep_minutes); v("sll", s.sleep_left);
     v("ep", s.episode); v("epid", s.episode_id); v("eppath", s.episode_path); v("epart", s.extras.art); v("epdisk", s.extras.art_disk);
     v("epfeed", s.extras.art_is_feed); v("epch", s.extras.chapters);
@@ -207,9 +209,41 @@ inline bool decodeFrame(const std::string& text, PlayerState& s, Frame& out, std
     return true;
 }
 
+// ── The loaded disc ──────────────────────────────────────────────────────────
+// Asked for with {"cmd":"cd_sheet"} when the state's cdrev moved.
+struct TitleRow { int n = 0; nowplaying::DiscTrack t; };
+template <class V, class S> void discFacts(V& v, S& d) {
+    v("drive", d.drive); v("disc", d.id); v("offsets", d.offsets); v("hidden", d.hidden_sec); v("inlist", d.in_playlist);
+    v("model", d.model); v("offset", d.read_offset); v("leadout", d.leadout_frame); v("data", d.data_frames);
+    v.list("tracks", d.tracks, [](auto& w, auto& t) { cdTrack(w, t); });
+}
+inline std::string encodeSheet(std::uint64_t id, const CdSheet& s) {
+    Writer w; discFacts(w, s.disc);
+    w("rev", s.rev); w("load", s.load); w("assumed", s.assumed);
+    w.list("rows", s.rows, [](auto& x, auto& e) { x("path", e.path); x("title", e.display_title); x("dur", e.duration_sec); });
+    std::vector<TitleRow> titles;
+    for (const auto& [n, t] : s.titles) titles.push_back({ n, t });
+    w.list("titles", titles, [](auto& x, auto& t) { x("n", t.n); x("title", t.t.title); x("artist", t.t.artist); x("album", t.t.album); });
+    w.j["t"] = "cd"; w.j["id"] = id;
+    return dump(w.j);
+}
+inline bool decodeSheet(const std::string& text, CdSheet& out, std::uint64_t& id, std::string& why) {
+    json j;
+    if (!enginewire::detail::parseObject(text, j, why) || !enginewire::detail::typeIs(j, "cd", why)) return false;
+    CdSheet s; std::vector<TitleRow> titles;
+    Reader r(j, why);
+    r("id", id); discFacts(r, s.disc); r("rev", s.rev); r("load", s.load); r("assumed", s.assumed);
+    r.list("rows", s.rows, [](auto& x, auto& e) { x("path", e.path); x("title", e.display_title); x("dur", e.duration_sec); });
+    r.list("titles", titles, [](auto& x, auto& t) { x("n", t.n); x("title", t.t.title); x("artist", t.t.artist); x("album", t.t.album); });
+    if (!r.ok) return false;
+    for (auto& t : titles) s.titles[t.n] = std::move(t.t);
+    out = std::move(s);
+    return true;
+}
+
 // ── Requests of an attached interface ────────────────────────────────────────
 struct Ask {
-    enum class Kind { None, Frame, Edit, Cover, Devices, Record, DiscTitles, SettingsChanged, SettingsWrite };
+    enum class Kind { None, Frame, Edit, Cover, Devices, Record, DiscTitles, SettingsChanged, SettingsWrite, CdSheet };
     Kind          kind = Kind::None;
     std::uint64_t id = 0;
     bool          viz = false, cover = false;                  // Frame
@@ -266,6 +300,7 @@ inline bool decodeAsk(const std::string& text, Ask& out, std::string& why) {
     else if (name == "disc_titles") a.kind = Ask::Kind::DiscTitles;
     else if (name == "settings_changed") a.kind = Ask::Kind::SettingsChanged;
     else if (name == "settings_write")   a.kind = Ask::Kind::SettingsWrite;
+    else if (name == "cd_sheet")         a.kind = Ask::Kind::CdSheet;
     else return true;
     out.kind = a.kind;                                                          // so that the caller knows whose mistake it is
     Reader r(j, why);
@@ -275,7 +310,7 @@ inline bool decodeAsk(const std::string& text, Ask& out, std::string& why) {
     if (a.path.size() > kMaxText || a.artist.size() > kMaxText || a.title.size() > kMaxText) { why = "a text is too long"; return false; }
     if (a.kind == Ask::Kind::Edit) {
         static const char* const ops[] = { "add_track", "add_indexed", "add_stream", "add_cd", "add_cue", "add_folder", "load", "remove", "remove_rows", "clear",
-                                           "up", "down", "sort", "title", "queue_add", "queue_remove", "queue_remove_rows", "queue_clear" };
+                                           "up", "down", "sort", "title", "queue_add", "queue_remove", "queue_remove_rows", "queue_clear", "replace" };
         if (std::none_of(std::begin(ops), std::end(ops), [&](const char* o) { return a.op == o; })) { why = "unknown change"; return false; }
         if (a.duration < 0) { why = "duration is wrong"; return false; }
         if (const auto it = j.find("rows"); it != j.end()) {
@@ -283,7 +318,7 @@ inline bool decodeAsk(const std::string& text, Ask& out, std::string& why) {
             std::uint64_t last = 0; bool first = true;
             for (const auto& e : *it) { std::uint64_t n = 0; if (!Reader::one(e, n) || (!first && n <= last)) { why = "rows are wrong"; return false; } last = n; first = false; a.rows.push_back(n); }
         }
-        const bool needs_path = a.op == "add_track" || a.op == "add_indexed" || a.op == "add_stream" || a.op == "add_cd" || a.op == "add_cue" || a.op == "add_folder" || a.op == "load" || a.op == "queue_add";
+        const bool needs_path = a.op == "add_track" || a.op == "add_indexed" || a.op == "add_stream" || a.op == "add_cd" || a.op == "add_cue" || a.op == "add_folder" || a.op == "load" || a.op == "queue_add" || a.op == "replace";
         if (needs_path && a.path.empty()) { why = "nothing was named"; return false; }
         const bool needs_index = a.op == "remove" || a.op == "up" || a.op == "down" || a.op == "title" || a.op == "queue_remove";
         if (needs_index && (a.index < 0 || a.index > 10000000)) { why = "no such row"; return false; }

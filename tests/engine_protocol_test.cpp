@@ -103,6 +103,14 @@ int main() {
     CHECK(ok({ Cmd::RepinMode, "", 0.0, 0 }) && ok({ Cmd::RepinMode, "", 0.0, 4 }) && !bad({ Cmd::RepinMode, "", 0.0, 5 }).empty() && !bad({ Cmd::RepinMode, "", 0.0, -1 }).empty());
     CHECK(ok({ Cmd::CdOpen, "F" }) && ok({ Cmd::CdOpen, "sr0" }));
     CHECK(!bad({ Cmd::CdOpen, "" }).empty() && !bad({ Cmd::CdOpen, "../sda" }).empty() && !bad({ Cmd::CdOpen, "F:" }).empty() && !bad({ Cmd::CdOpen, std::string(65, 'a') }).empty());
+    // The CD beside the playlist.
+    CHECK(ok({ Cmd::CdLoad, "F" }) && ok({ Cmd::CdLoad, "" }) && ok({ Cmd::CdForget, "sr0" }) && ok({ Cmd::CdForget, "" }) && ok({ Cmd::CdCheck }) && ok({ Cmd::CdResume }));
+    CHECK(ok({ Cmd::CdQuietReader, "F" }) && !bad({ Cmd::CdQuietReader, "F:" }).empty() && !bad({ Cmd::CdLoad, "F,G" }).empty() && !bad({ Cmd::CdLoad, "../sda" }).empty() && !bad({ Cmd::CdForget, std::string(65, 'a') }).empty());
+    CHECK(ok({ Cmd::CdLook, "" }) && ok({ Cmd::CdLook, "F,G" }) && ok({ Cmd::CdLook, "sr0,sr1" }) && !bad({ Cmd::CdLook, "F;G" }).empty() && !bad({ Cmd::CdLook, std::string(513, 'a') }).empty());
+    CHECK(ok({ Cmd::CdPlayRow, "", 0.0, 0 }) && !bad({ Cmd::CdPlayRow }).empty() && !bad({ Cmd::CdPlayRow, "", 0.0, 1001 }).empty());
+    CHECK(ok({ Cmd::CdAppend, "" }) && ok({ Cmd::CdAppend, "0,1,99" }) && ok({ Cmd::CdAppend, "07" }));
+    for (const char* t : { "1,", ",1", "1,,2", "100", "-1", "1 2", "a", "," }) CHECK(!bad({ Cmd::CdAppend, t }).empty());
+    CHECK(!bad({ Cmd::CdAppend, std::string("1") + [] { std::string s; for (int i = 0; i < 300; ++i) s += ",1"; return s; }() }).empty());
     CHECK(ok({ Cmd::BookChosen, "/m/b.m4b" }) && !bad({ Cmd::BookChosen, "" }).empty() && !bad({ Cmd::BookChosen, std::string(4097, 'a') }).empty());
     {
         Command e; e.cmd = Cmd::EpisodeMark; e.text = "/m/ep.mp3"; e.text2 = "id 1";
@@ -127,7 +135,7 @@ int main() {
     // A command number that is none.
     Command junk; junk.cmd = static_cast<Cmd>(9999);
     CHECK(bad(junk) == "unknown command");
-    junk.cmd = static_cast<Cmd>(49);
+    junk.cmd = static_cast<Cmd>(static_cast<int>(Cmd::CdAppend) + 1);
     CHECK(bad(junk) == "unknown command");
     junk.cmd = static_cast<Cmd>(0);
     CHECK(bad(junk) == "unknown command");

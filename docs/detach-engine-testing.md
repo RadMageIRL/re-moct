@@ -72,7 +72,19 @@ Leave them out unless you test them: what is scrobbled from here is a real scrob
 | Start a long track, attach, detach, attach again quickly some ten times | The sound does not stutter |
 | `Ctrl+Q`, `S` | Engine and interface end |
 
-## 4. What only a person can check
+## 4. A CD beside the playlist (10 minutes, with a disc in a drive)
+
+| Do | Expect |
+|---|---|
+| A playlist of files, one of them playing; load the CD from `[Drives]` | The CD is shown in the place of the playlist; the file plays on; `F4` shows the playlist, whole |
+| `Enter` on a track of the CD; `Ctrl+Q`, `D` | The CD plays; nothing is attached any more and it goes on, also at the change of the track |
+| `remoct-x status`, `remoct-x cd list` | The track by name, and `>` before it |
+| `remoct-x attach` | The CD is on the screen, on the row that plays; `F4` shows the playlist as it was |
+| `remoct-x cd resume` | The file goes on at the place where the CD interrupted it |
+| `remoct-x cd add 1 2`, then `remoct-x queue list` | Two more rows at the end, nothing else is changed |
+| Take the disc out, put another one in, `Enter` on one of those rows | It says that this CD is not in a drive; what plays goes on; the other disc is not played in its place |
+
+## 5. What only a person can check
 
 Each of these is open. Nothing here was tried with the real thing.
 

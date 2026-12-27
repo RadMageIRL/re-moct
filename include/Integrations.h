@@ -59,7 +59,7 @@ public:
         double        live_position = 0.0;               // for an absolute seek
         int           row = 0;
         bool          recording = false;
-        bool          rip_active = false;                // a rip owns the drive: the media keys do nothing
+        bool          rip_active = false;                // a rip owns a drive. The media keys work: the engine refuses only that drive
         bool          media_on = false, discord_on = false;
         std::uint64_t replays = 0;                       // repeat-one started the same track again this often
         std::string   episode_art, episode_art_disk;     // of the podcast episode that plays
@@ -150,6 +150,7 @@ private:
     std::chrono::steady_clock::time_point last_seek_ {};
     bool        card_shown_ = false;
     std::string card_artist_, card_title_, card_art_;
+    int         card_row_ = 0; bool card_stream_ = false;      // what the title belongs to
     std::string file_;                                   // whose picture is in file_cover_
     std::vector<std::uint8_t> file_cover_;
     std::string episode_url_;                            // whose picture is in episode_cover_

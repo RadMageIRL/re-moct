@@ -143,6 +143,13 @@ inline constexpr CmdName kCmdNames[] = {
     { engineproto::Cmd::EpisodeArt, "episode_art" },
     { engineproto::Cmd::EpisodeChapters, "episode_chapters" },
     { engineproto::Cmd::CdOpenAgain, "cd_open_again" },
+    { engineproto::Cmd::CdLoad, "cd_load" },
+    { engineproto::Cmd::CdCheck, "cd_check" },
+    { engineproto::Cmd::CdForget, "cd_forget" },
+    { engineproto::Cmd::CdLook, "cd_look" },
+    { engineproto::Cmd::CdPlayRow, "cd_play_row" },
+    { engineproto::Cmd::CdResume, "cd_resume" },
+    { engineproto::Cmd::CdAppend, "cd_append" },
 };
 inline const char* nameOf(engineproto::Cmd c) {
     for (const CmdName& n : kCmdNames) if (n.cmd == c) return n.name;
@@ -224,6 +231,7 @@ inline std::string encode(const engineproto::Reply& r) {
     detail::json j{ {"t", "reply"}, {"id", r.id}, {"result", nameOf(r.result)},
                     {"row_changed", r.row_changed}, {"started", r.started} };
     if (!r.message.empty()) j["message"] = r.message;
+    if (r.code != 0) j["code"] = r.code;
     return detail::dump(j);
 }
 
@@ -245,6 +253,9 @@ inline std::string encode(const engineproto::Status& s, std::uint64_t id = 0, in
         {"stream", s.stream}, {"recording", s.recording},
         {"playlist_revision", s.playlist_revision}, {"play_generation", s.play_generation},
     };
+    if (!s.disc_id.empty() || !s.disc_drive.empty())
+        j.update({ {"disc_drive", s.disc_drive}, {"disc_id", s.disc_id}, {"disc_tracks", s.disc_tracks}, {"disc_plays", s.disc_plays} });
+    if (!s.disc_waits.empty()) j["disc_waits"] = s.disc_waits;
     if (id > 0)       j["id"] = id;
     if (clients >= 0) j["clients"] = clients;
     return detail::dump(j);
@@ -471,6 +482,10 @@ inline bool decodeReply(const std::string& text, engineproto::Reply& out, std::s
         if (!it->is_boolean()) { why = "started is not yes or no"; return false; }
         r.started = it->get<bool>();
     }
+    if (const auto it = j.find("code"); it != j.end()) {
+        if (!detail::wholeNumber(*it, -1000000, 1000000, v)) { why = "code is not a number"; return false; }
+        r.code = static_cast<int>(v);
+    }
     out = r;
     return true;
 }
@@ -507,18 +522,20 @@ inline bool decodeStatus(const std::string& text, engineproto::Status& out, std:
         dst = it->get<bool>();
         return true;
     };
-    long long protocol = s.protocol, volume = 0, ql = 0, pl = 0, pi = 0, prev = 0, pgen = 0;
+    long long protocol = s.protocol, volume = 0, ql = 0, pl = 0, pi = 0, prev = 0, pgen = 0, dt = 0;
     if (!whole("protocol", 1, 1000000, protocol) || !str("version", s.version) || !str("state", s.state)
         || !str("path", s.path) || !str("title", s.title) || !str("artist", s.artist) || !str("album", s.album)
         || !num("position", s.position) || !num("duration", s.duration)
         || !whole("volume", 0, 200, volume) || !flag("shuffle", s.shuffle) || !str("repeat", s.repeat)
         || !whole("queue_length", 0, 10000000, ql) || !whole("playlist_length", 0, 10000000, pl)
         || !whole("playlist_index", 0, 10000000, pi) || !flag("stream", s.stream) || !flag("recording", s.recording)
-        || !whole("playlist_revision", 0, (1LL << 62), prev) || !whole("play_generation", 0, (1LL << 62), pgen))
+        || !whole("playlist_revision", 0, (1LL << 62), prev) || !whole("play_generation", 0, (1LL << 62), pgen)
+        || !str("disc_drive", s.disc_drive) || !str("disc_id", s.disc_id) || !whole("disc_tracks", 0, 1000, dt)
+        || !flag("disc_plays", s.disc_plays) || !str("disc_waits", s.disc_waits))
         return false;
     if (s.state != "playing" && s.state != "paused" && s.state != "stopped") { why = "unknown state"; return false; }
     s.protocol = static_cast<int>(protocol); s.volume = static_cast<int>(volume);
-    s.queue_length = static_cast<int>(ql); s.playlist_length = static_cast<int>(pl); s.playlist_index = static_cast<int>(pi);
+    s.queue_length = static_cast<int>(ql); s.playlist_length = static_cast<int>(pl); s.playlist_index = static_cast<int>(pi); s.disc_tracks = static_cast<int>(dt);
     s.playlist_revision = static_cast<std::uint64_t>(prev); s.play_generation = static_cast<std::uint64_t>(pgen);
     out = s;
     return true;

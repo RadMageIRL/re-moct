@@ -1,5 +1,6 @@
 #pragma once
 #include <functional>
+#include <utility>
 #include <memory>
 namespace cue { struct Album; }   // CueResolve.h; the browser holds one by pointer
 #include "EngineProtocol.h"
@@ -18,6 +19,7 @@ namespace cue { struct Album; }   // CueResolve.h; the browser holds one by poin
 #include <unordered_set>
 #include <optional>
 #include "MBLookup.h"
+#include "CdClient.h"
 #include "CDRipper.h"
 #include "RadioBrowser.h"
 #include "PodcastFeed.h"    // podcasts slice 2: PodcastEpisode/PodcastFeed for the [Podcasts] section
@@ -51,7 +53,7 @@ enum class RightPane { Playlist, Visualizer, Help, TrackInfo, Bookmarks, Lyrics,
 enum class SearchSource { Playlist, Browser };   // which list \-search targets (from focus_)
 
 // Modal overlays drawn on top of the normal layout
-enum class UIOverlay { None, RipConfirm, MBSearch, MBPick, ArtPick, RecPanel, ConvertScope, ConvertConfirm, PlaylistFormat, PodcastPlayConflict, PodcastIndexCreds, LibraryRoot, Leave };
+enum class UIOverlay { None, RipConfirm, MBSearch, MBPick, ArtPick, RecPanel, ConvertScope, ConvertConfirm, PlaylistFormat, PodcastPlayConflict, PodcastIndexCreds, LibraryRoot, Leave, CdAdd, CdReplace };
 
 class UIManager {
 public:
@@ -462,10 +464,61 @@ private:
     void refreshRadioArt(int box_cols, int box_rows);              // UI thread: resolve/fetch/decode
     const std::vector<uint8_t>& logoBytes();                       // lazy-load the bundled logo bytes
 
-    // CD state
-    std::string cd_drive_letter_;
-    int         cd_poll_ticks_   = 0;
-    int         cd_fail_count_   = 0;
+    // ── The CD beside the playlist (CdClient.h) ──────────────────────────────
+    // The engine's deck has the disc, its list and whose turn it is. Here is only what is seen:
+    // the playlist area shows the playlist or the loaded disc (F4), and each has a
+    // cursor and a scroll position of its own. pl_cursor_ and pl_scroll_ belong to the
+    // list on screen, the parked pair to the other one.
+    CdClient    deck_;
+    bool        cd_view_       = false;
+    int         parked_cursor_ = 0;
+    int         parked_scroll_ = 0;
+    bool session_told_ = false;          // the hint that Space goes back was shown
+    bool        cd_was_playing_ = false;
+    std::string rip_drive_;                       // the drive a rip reads from
+    // The list on screen. For everything that belongs to the cursor.
+    const PlaylistManager& shown() const { return cd_view_ ? deck_.rows() : playlist_; }
+    const std::string&     cdDrive() const { return deck_.disc().drive; }   // "" = no disc is loaded
+    int         cdTrackCount() const { return (int)deck_.disc().tracks.size(); }
+    void        setCdView(bool on);
+    // Move the playlist's cursor, whichever list is on screen.
+    void        setPlaylistCursor(int row) { (cd_view_ ? parked_cursor_ : pl_cursor_) = row; }
+    // In the CD view: say that this key works on the playlist. True: said, do nothing.
+    bool        refuseInCdView();
+    // Looks at the deck: another disc, or other titles, since the last look? Called
+    // once per pass and after every command that may change it.
+    void        syncDisc();
+    std::uint64_t cd_rev_seen_ = 0, cd_load_seen_ = 0;
+    void        onDiscChanged();
+    void        forgetRelease();                  // everything known of the disc by lookup
+    std::string cdRowTitle(int track) const;      // what the disc's row says
+    std::string cdLabel() const;                  // drive and album, for headers
+    static std::string opticalSpec(const std::string& drive_entry);   // "" = no optical drive
+    bool        playDiscRow(std::size_t row);
+    void        resumeSession();
+    // Is the loaded disc there, for a lookup or a rip? Says so if not.
+    bool        discThere();
+    // `a`: which tracks go to the playlist, or the whole playlist for this disc.
+    bool        cd_add_sure_ = false;             // the second question
+    std::vector<int> cdMarkedTracks() const;
+    int         cdCursorTrack() const;            // -1 = the cursor is on no row of the disc
+    void        openCdAdd();
+    void        drawCdAdd();
+    void        handleCdAddInput(int ch);
+    void        addCdTracks(const std::vector<int>& tracks);
+    // After a rip: ripped files in the place of the same tracks in the playlist.
+    struct CdSwap { std::string entry, file, title; bool chosen = false; };
+    std::vector<CdSwap> cd_swap_;
+    std::string cd_swap_note_;                    // what is not in the list, and why
+    int         cd_swap_cursor_ = 0;
+    int         cd_swap_scroll_ = 0;
+    bool        rip_was_active_ = false;
+    std::string rip_disc_id_;                     // the disc that is being ripped
+    std::vector<CDTrack> rip_tracks_;
+    int         rip_hidden_sec_ = 0;
+    void        offerRippedFiles();
+    void        drawCdReplace();
+    void        handleCdReplaceInput(int ch);
 
     // Focus-aware search (\): pick-to-jump, deliberately NOT a filter. The results
     // overlay lists matches; picking one moves the ACTIVE pane's cursor to the row's
@@ -488,25 +541,6 @@ private:
     void drawSearchResults();
     void jumpToPlaylistIndex(std::size_t idx);
     void jumpToBrowserIndex(std::size_t idx);   // browser twin: keeps focus on DirBrowser
-
-    // Slice 3: lazily reopen the CD handle for an action (play / rip / MB) on a
-    // stopped-but-loaded disc - stop() closes the handle (probe B2: holding it
-    // open idle spins the drive up audibly), so any action must reopen first.
-    // Routes through audio_.openCD(), which re-reads the TOC + re-inits the
-    // device. openCD can fail TRANSIENTLY right after file playback (WASAPI
-    // uninit->init settling), so failure is handled non-destructively: bounded
-    // retry (3 attempts, ~200 ms apart), each failure logged with its failure
-    // point (CDSource::lastOpenFail). Purge + clear cd_drive_letter_ + toast
-    // ONLY on a confirmed empty tray (drive answered: TocRead/NoAudioTracks) -
-    // that is the eject-while-stopped detection point now that the poll purge
-    // is gone. A DeviceOpen (busy) failure keeps the disc state and just toasts
-    // "drive busy" - a stale row self-heals on the next action; unloading a
-    // present disc does not. Returns true iff the handle is open & ready;
-    // callers bail on false.
-    bool reopenCDForAction(const std::string& drive);
-    // Remove all playlist + queue rows for a CD drive letter (shared by the
-    // reopen-eject path and the reader-thread eject path).
-    void purgeCDRows(const std::string& drive);
 
     // Shift+E in [Drives]: eject the highlighted CD drive. Stops + fully unloads
     // first when it's the loaded disc (slice-3 teardown, incl. the media-removal
@@ -535,6 +569,15 @@ private:
     // ever be touched by the UI thread (its entries_ vector is unsynchronised),
     // so worker callbacks never call playlist_ methods directly.
     std::atomic<bool> mb_titles_pending_ { false };
+    std::string       mb_disc_id_;   // the loaded disc, for the lookup workers: under mb_mutex_
+    // Under mb_mutex_, first thing in a worker's callback: the answer to a question about a
+    // disc that is not the loaded one any more. It is dropped.
+    bool lateAnswer(const std::string& asked_for) {
+        if (asked_for == mb_disc_id_) return false;
+        mb_fetching_.store(false);
+        mb_search_.searching = false;
+        return true;
+    }
     // Returns the pick it applied, so the run loop can open the medium stage
     // when the disc was assumed rather than determined. Computing it twice would
     // be two chances to disagree.
@@ -633,7 +676,7 @@ private:
     // tray), which no disc can claim: a search done before inserting a disc must
     // not end up tagging whatever turns up.
     std::string mb_release_disc_id_;
-    // Called after EVERY successful openCD. Drops the release cluster when the
+    // Called when the loaded disc changes. Drops the release cluster when the
     // disc is not the one it was adopted for, and says so.
     void dropReleaseIfDiscChanged();
     // Where the picker returns when it closes. The art picker already had to

@@ -25,6 +25,7 @@
 // loop except the wait for a key). Remote, the lock is nothing.
 
 #include "CDSource.h"              // CDTrack, and OpenFail
+#include "CdDisc.h"
 #include "EngineProtocol.h"
 #include "Integrations.h"          // StationCover
 #include "PlaybackServices.h"      // services::Notice, nowplaying::Record
@@ -172,7 +173,7 @@ public:
         return execute(k).result == engineproto::Result::Ok;
     }
     void closeCD(bool forget_track_end = false) { command(engineproto::Cmd::CdClose, 0.0, -1, forget_track_end); }
-    void quietReader()                { command(engineproto::Cmd::CdQuietReader); }      // a rip begins
+    void quietReader(const std::string& drive = {}) { command(engineproto::Cmd::CdQuietReader, 0.0, -1, false, drive); }   // a rip begins
     void ripEnds()                    { command(engineproto::Cmd::CdRipEnds); }
     void markEpisode(const std::string& path, const std::string& id) { command(engineproto::Cmd::EpisodeMark, 0.0, -1, false, path, id); }
     void episodeArt(const std::string& url, const std::string& disk, bool is_feed) { command(engineproto::Cmd::EpisodeArt, 0.0, -1, is_feed, url, disk); }
@@ -234,6 +235,12 @@ public:
     virtual int    cdDurationSec() const = 0;
     virtual int    cdCurrentTrack() const = 0;
     virtual CdInfo cdSource() const = 0;
+    // The CD beside the playlist, the engine's CdDeck. An interface uses CdClient.h.
+    virtual const CdSheet&         cdSheet() const = 0;
+    virtual const PlaylistManager& cdRows() const = 0;       // the disc's own list
+    virtual bool      cdPlays() const = 0;                   // and not the playlist
+    virtual CdSession cdSession() const = 0;                 // what it interrupted
+    virtual bool      cdMissing(const std::string& path) const = 0;
     std::vector<CDTrack> cdTracks() const { return cdSource().track_list; }
 
     // The cover of the song a station plays, found by the engine. Asking says that

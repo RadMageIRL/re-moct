@@ -67,12 +67,13 @@ static void rule() {
     CHECK(merge("book=/a|b.m4b|10\n", "book=/c.m4b|0\nbook=/a|b.m4b|10\n", "book=/a|b.m4b|77.5\n", false) == "book=/c.m4b|0\nbook=/a|b.m4b|77.5\n");
     CHECK(merge("stat=/a|3|100\n", "stat=/a|3|100\nstat=/b|1|5\n", "stat=/a|4|200\n", false) == "stat=/a|4|200\nstat=/b|1|5\n");
     CHECK(merge("pod_ep=x\t5\t0\npod_ep=y\t1\t0\n", "pod_ep=x\t5\t1\npod_ep=y\t1\t0\n", "pod_ep=x\t5\t0\npod_ep=y\t9\t0\n", false) == "pod_ep=x\t5\t1\npod_ep=y\t9\t0\n");
+    CHECK(merge("cdtrack=cdda:a#01\t20\n", "cdtrack=cdda:a#01\t20\ncdtrack=cdda:a#02\t9\n", "cdtrack=cdda:a#01\t20\tOne\n", false) == "cdtrack=cdda:a#01\t20\tOne\ncdtrack=cdda:a#02\t9\n");
     // Both sides changed one entry: it stands once, and mine is what stands.
     CHECK(merge("book=/a|10\n", "book=/a|20\n", "book=/a|30\n", false) == "book=/a|20\n");
     CHECK(merge("pod_ep=x\t1\t0\n", "pod_ep=x\t2\t0\n", "pod_ep=x\t3\t1\n", false) == "pod_ep=x\t2\t0\n");
     CHECK(merge("station=u\tA\n", "station=u\tB\n", "station=u\tC\n", false) == "station=u\tB\n");
     // What the engine owns, an attached interface does not write, whatever it has.
-    for (const char* k : { "track", "stat", "playlist_current", "volume", "repeat_mode", "shuffle", "eq_enabled", "eq_0", "eq_9" }) {
+    for (const char* k : { "track", "cdtrack", "stat", "playlist_current", "volume", "repeat_mode", "shuffle", "eq_enabled", "eq_0", "eq_9" }) {
         const std::string key = k;
         CHECK(merge(key + "=1\n", key + "=2\n", key + "=1\n", true) == key + "=1\n");
         CHECK(merge(key + "=1\n", key + "=2\n", "", true).empty());

@@ -33,6 +33,7 @@ static PlayerState full() {
     s.sleep_minutes = 30; s.sleep_left = 29; s.episode = true; s.episode_id = "id"; s.episode_path = "/ep"; s.extras.art = "u"; s.extras.art_disk = "d"; s.extras.art_is_feed = true; s.extras.chapters = "c";
     s.cover_key = "A\tB"; s.cover_done = true; s.cover_version = 8; s.cover_size = 9999;
     s.rows_rev = 11; s.rows_base = 10; s.content_rev = 9; s.queue_rev = 8; s.rows = 100; s.row = 99; s.queue = 2; s.shuffle = true; s.loading = true; s.repeat = 2; s.sort = 4; s.pending = 12; s.settings_rev = 6; s.clients = 3;
+    s.cd_rev = 21; s.cd_plays = true; s.cd_looked = true; s.cd_row = 3; s.cd_waits = { true, "/m/\xe3\x81\x95.flac", 73.25, true }; s.cd_present = { "one-", "two-" }; s.cd_gone = { "three-" };
     return s;
 }
 static std::string all(const PlayerState& s) { Writer m; moving(m, s); return dump(m.j) + situationOf(s); }
@@ -65,7 +66,9 @@ static bool same(const PlayerState& a, const PlayerState& b) {
             a.rec.error == b.rec.error && a.cd.drive_letter == b.cd.drive_letter && a.cd.drive_model == b.cd.drive_model &&
             a.cd.drive_offset == b.cd.drive_offset && a.cd.offset_known == b.cd.offset_known && a.cd.full_leadout == b.cd.full_leadout &&
             a.cd.data_frames == b.cd.data_frames && a.cd.is_paused == b.cd.is_paused && a.cd.media_removed == b.cd.media_removed &&
-            a.cd.open_fail == b.cd.open_fail && a.cd.track_list.size() == b.cd.track_list.size() &&
+            a.cd_rev == b.cd_rev && a.cd_plays == b.cd_plays && a.cd_looked == b.cd_looked && a.cd_row == b.cd_row && a.cd_waits.valid == b.cd_waits.valid &&
+            a.cd_waits.path == b.cd_waits.path && a.cd_waits.pos == b.cd_waits.pos && a.cd_waits.live == b.cd_waits.live && a.cd_present == b.cd_present &&
+            a.cd_gone == b.cd_gone && a.cd.open_fail == b.cd.open_fail && a.cd.track_list.size() == b.cd.track_list.size() &&
             std::equal(a.cd.track_list.begin(), a.cd.track_list.end(), b.cd.track_list.begin(), [](const auto& x, const auto& y) {
                 return x.number == y.number && x.start_frame == y.start_frame && x.length_lba == y.length_lba && x.duration_sec == y.duration_sec; });
 }
@@ -140,12 +143,39 @@ static void answers() {
     a = {}; a.bytes.assign(kCoverPiece, '\x7f'); CHECK(encodeAnswer(a).size() < enginewire::kMaxFrameBytes);
 }
 
+static CdSheet sheet() {
+    CdSheet s; s.rev = 21; s.load = 4; s.assumed = true;
+    s.disc.drive = "sr0"; s.disc.id = "kJpRfNEYuE8aWEAUnqIJ8KpRXjc-"; s.disc.offsets = { 150, 1650, 4000000000u }; s.disc.hidden_sec = 20; s.disc.in_playlist = true;
+    s.disc.model = "M \"x\""; s.disc.read_offset = -30; s.disc.leadout_frame = 300000; s.disc.data_frames = { 9, 10 };
+    s.disc.tracks = { { 1, 182, 20000, 266 }, { 2, 20182, 10000, 133 } };
+    s.rows = { { "sr0:CD Track 00", "Hidden", 20 }, { "sr0:CD Track 01", "One \xe3\x81\x95", 266 } };
+    s.titles[0].title = "Hidden"; s.titles[2].title = "Two"; s.titles[2].artist = "X"; s.titles[2].album = "Y";
+    return s;
+}
+
+static void discs() {
+    const CdSheet a = sheet(); CdSheet b; std::uint64_t id = 0; std::string why;
+    CHECK(decodeSheet(encodeSheet(77, a), b, id, why) && id == 77);
+    CHECK(b.rev == 21 && b.load == 4 && b.assumed && b.disc.drive == a.disc.drive && b.disc.id == a.disc.id && b.disc.offsets == a.disc.offsets && b.disc.hidden_sec == 20 &&
+          b.disc.in_playlist && b.disc.model == a.disc.model && b.disc.read_offset == -30 && b.disc.leadout_frame == 300000 && b.disc.data_frames == a.disc.data_frames);
+    CHECK(b.disc.tracks.size() == 2 && b.disc.tracks[1].number == 2 && b.disc.tracks[1].start_frame == 20182 && b.disc.tracks[1].length_lba == 10000 && b.disc.tracks[1].duration_sec == 133);
+    CHECK(b.rows.size() == 2 && b.rows[1].path == a.rows[1].path && b.rows[1].display_title == a.rows[1].display_title && b.rows[1].duration_sec == 266);
+    CHECK(b.titles.size() == 2 && b.titles[0].title == "Hidden" && b.titles[2].title == "Two" && b.titles[2].artist == "X" && b.titles[2].album == "Y");
+    // None is loaded: that is said too, and nothing of the last one stays.
+    CHECK(decodeSheet(encodeSheet(78, CdSheet{}), b, id, why) && id == 78 && !b.disc.loaded() && b.rows.empty() && b.titles.empty() && b.disc.tracks.empty() && b.disc.offsets.empty());
+    // Whole or not at all.
+    CHECK(decodeSheet(encodeSheet(79, a), b, id, why));
+    for (const char* bad : { "rubbish", "{}", "{\"t\":\"frame\"}", "{\"t\":\"cd\",\"id\":1,\"rows\":5}", "{\"t\":\"cd\",\"id\":1,\"rows\":[7]}", "{\"t\":\"cd\",\"id\":1,\"drive\":[]}", "{\"t\":\"cd\",\"id\":1,\"offsets\":[\"a\"]}" })
+        CHECK(!decodeSheet(bad, b, id, why) && b.rev == 21 && b.rows.size() == 2 && b.disc.drive == "sr0");
+    Ask q; CHECK(decodeAsk("{\"t\":\"cmd\",\"cmd\":\"cd_sheet\",\"id\":5}", q, why) && q.kind == Ask::Kind::CdSheet && q.id == 5);
+}
+
 // Real messages with bytes changed at random: read or refused, never a throw, and
 // a refused one changes nothing.
 static void noise() {
     std::mt19937 rng(20261226); const PlayerState a = full(); float x[64] = {}; int read = 0;
     std::map<int, nowplaying::DiscTrack> t; t[1].title = "a"; RecOptions o;
-    const std::vector<std::string> seeds { encodeFrame(1, a, situationOf(a), { { services::Notice::Kind::StationLost, "x", "", "" } }, packSamples(x, 64)), askRecord(1, o, "s", "/d"), askDiscTitles(1, t, false),
+    const std::vector<std::string> seeds { encodeSheet(1, sheet()), encodeFrame(1, a, situationOf(a), { { services::Notice::Kind::StationLost, "x", "", "" } }, packSamples(x, 64)), askRecord(1, o, "s", "/d"), askDiscTitles(1, t, false),
                                            "{\"t\":\"cmd\",\"cmd\":\"edit\",\"id\":1,\"op\":\"remove_rows\",\"rows\":[1,2,3]}", encodeAnswer([] { Answer z; z.names = { "a" }; z.bytes = "abc"; return z; }()) };
     for (int i = 0; i < 60000; ++i) {
         std::string s = seeds[static_cast<std::size_t>(i) % seeds.size()];
@@ -156,12 +186,14 @@ static void noise() {
         PlayerState st = a; Frame f; Ask q; Answer z; std::string why;
         if (decodeFrame(s, st, f, why)) ++read; else CHECK(all(st) == all(a));
         decodeAsk(s, q, why); decodeAnswer(s, z, why);
+        CdSheet c = sheet(); std::uint64_t cid = 0;
+        if (!decodeSheet(s, c, cid, why)) CHECK(c.rev == 21 && c.rows.size() == 2);
     }
     std::printf("noise: 60000 changed messages, %d of them still a frame\n", read);
 }
 
 int main() {
-    frames(); asks(); answers(); noise();
+    frames(); asks(); answers(); discs(); noise();
     if (g_fail == 0) std::printf("player_wire_test: ALL PASS (%d checks)\n", g_checks);
     else             std::printf("player_wire_test: %d FAILURE(S) of %d checks\n", g_fail, g_checks);
     return g_fail != 0;

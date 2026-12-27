@@ -25,8 +25,19 @@ namespace { thread_local bool t_on_clock = false; }
 
 bool Engine::onClockThread() { return t_on_clock; }
 
-Engine::Engine(AudioManager& audio, PlaylistManager& playlist)
-    : audio_(audio), playlist_(playlist), services_(audio, playlist), edit_(playlist, services_, audio) {
+Engine::Engine(AudioManager& audio, PlaylistManager& playlist, CdDeck::IdFn disc_id)
+    : audio_(audio), playlist_(playlist), services_(audio, playlist), edit_(playlist, services_, audio),
+      deck_(audio, playlist, disc_id ? std::move(disc_id) : [](int, int, const std::vector<std::uint32_t>&) { return std::string(); }) {
+    deck_.setDrives([this] { return drives ? drives() : std::vector<std::string>(); });
+    deck_.setInUse([this](const std::string& d) { return rip_active_ && d == rip_drive_; });
+    deck_.setDiscChanged([this] { onDiscChanged(); });
+    edit_.on_clear = [this] { deck_.dropSession(); };       // what the disc interrupted went with the playlist
+    services_.disc_row = [this](int track) {
+        for (const PlaylistManager* l : { &std::as_const(deck_).rows(), static_cast<const PlaylistManager*>(&playlist_) })
+            for (std::size_t i = 0; i < l->size(); ++i)
+                if (cdTrackNumber(l->at(i).path) == track) return l->at(i).display_title;
+        return std::string();
+    };
     // The first line a process writes to the log is slow: the logger looks through
     // its folder for old files to trim (1.8 s were measured in a full temporary
     // folder). That must not happen inside a tick, at a track boundary. So it
@@ -56,7 +67,7 @@ void Engine::tick() {
     }
     // Order as in the UI loop this came from: the callbacks fired by pollEvents
     // advance the playlist index, and arming must see the index after that.
-    if (rip_active_ && audio_.cdMode()) audio_.clearTrackEnd();      // a callback that was under way: see Cmd::CdQuietReader
+    if (rip_active_ && audio_.cdMode() && audio_.cdSource().driveLetter() == rip_drive_) audio_.clearTrackEnd();      // a callback that was under way: see Cmd::CdQuietReader
     audio_.pollEvents();
     // Arm only while a LOCAL FILE is actively sounding. CD and stream modes never
     // preload (their transitions are hard cuts by design), stopped has nothing to
@@ -74,7 +85,10 @@ void Engine::tick() {
         services_.tick((long)std::time(nullptr));
         // The reader found the tray open while the disc played.
         if (audio_.cdMode() && audio_.cdSource().mediaRemoved()) {
+            // Silence, and nothing starts by itself: not the playlist, and not what played
+            // before the disc. Its tracks in the playlist stay and wait for it.
             const std::string drive = audio_.cdSource().driveLetter();
+            audio_.stop();
             audio_.closeCD();
             audio_.clearTrackEnd();
             dropDisc(drive, true);
@@ -162,30 +176,6 @@ void Engine::onPreloadNext() {
     // playlist index where it is - on_track_end_ / the poll handle it.
 }
 
-void Engine::playPath(const std::string& p) {
-    restarts_.fetch_add(1, std::memory_order_relaxed);
-    // (Rows of a CD were handled on Windows only here and in the track-end rule
-    // below: from the time when the drive was. On Linux a disc stopped after each
-    // track. Changed in the experiment; see engine_cd_test.)
-    std::string drive; int track_num;
-    if (parseCDPath(p, drive, track_num)) {
-        // Slice 3: auto-advance reopen (mid-playback) - fails silently by
-        // design on an empty tray (openCD no-ops, playCDTrack returns false,
-        // advance ends). An ejected disc here is already caught by the reader-
-        // thread detector -> UIManager playing-eject purge; see the queue-pop
-        // reopen below. reopenCDForAction (UIManager) isn't reachable from here.
-        if (!audio_.cdMode()) audio_.openCD(drive);
-        audio_.playCDTrack(track_num);
-        return;
-    }
-    if (audio_.cdMode()) audio_.closeCD();
-    audio_.play(p);
-    // No arming here (XF C3): the reconcile poll re-arms on the next
-    // UI tick against the resolver - queue head first, then peekNext,
-    // never under repeat-one. This retires the C2 repeat-one guard
-    // that lived here along with the arm itself.
-}
-
 // ── Auto-advance callback ─────────────────────────────────────────
 void Engine::onTrackEnd() {
     advances_.fetch_add(1, std::memory_order_relaxed);
@@ -217,47 +207,25 @@ void Engine::onTrackEnd() {
         return;
     }
 
-    // Helper: route a path to CD or file playback
+    const auto started = [this] { if (deck_.lastStart() == CdDeck::Start::Started) restarts_.fetch_add(1, std::memory_order_relaxed); };
 
-
-    // ── Queue priority ────────────────────────────────────────────
-    while (!playlist_.queueEmpty()) {
-        auto entry = playlist_.queuePop();
-        if (!entry.has_value()) break;
-        const std::string& qpath = entry->path;
-        audio_.clearNext();
-        std::string drive; int track_num;
-        if (parseCDPath(qpath, drive, track_num)) {
-            // Slice 3: this auto-advance queue-pop is a second reopen shape
-            // (openCD on the !cdMode branch). It fails SILENTLY BY DESIGN on
-            // an empty tray (continue, no row-purge/toast) - unlike the UI
-            // paths' reopenCDForAction. That helper lives in UIManager and
-            // isn't reachable here, and it isn't needed: this runs mid-
-            // playback (a track just ended), so an ejected disc is already
-            // caught by the reader-thread detector (CDSource media_removed_
-            // -> UIManager's playing-eject purge). This path only skips the
-            // dead queue entry and advances.
-            if (audio_.cdMode()) {
-                if (track_num > (int)audio_.cdTracks().size()) continue;
-                audio_.playCDTrack(track_num);
-            } else {
-                if (!audio_.openCD(drive)) continue;
-                if (track_num > (int)audio_.cdTracks().size()) { audio_.closeCD(); continue; }
-                audio_.playCDTrack(track_num);
-            }
-            return;
-        }
-        if (audio_.cdMode()) audio_.closeCD();
-        playPath(qpath);
+    // ── The disc's own list plays ─────────────────────────────────
+    // It goes on in that list and stops at its end. The playlist and the
+    // queue wait (CdDeck.h).
+    if (deck_.discPlays()) {
+        if (playlist_.repeatMode() == RepeatMode::One) services_.trackReplayed();
+        deck_.discTrackEnded();
+        if (audio_.state() != PlaybackState::Stopped) started();
         return;
     }
 
+    // ── Queue priority ────────────────────────────────────────────
+    // An entry whose disc is not there is dropped, and the next one tried.
+    if (deck_.playQueue()) { started(); return; }
+
     // ── Repeat-one: replay the current row ────────────────────────
-    // ABOVE the CD block on purpose (XF item 4): with next()'s old
-    // repeat-one early return removed so n/p can navigate, the CD
-    // block's next() would ADVANCE the disc under repeat-one. Handling
-    // repeat-one first keeps CD repeat-one looping - play_path routes
-    // CD rows through parseCDPath/playCDTrack itself.
+    // ABOVE the advance on purpose (XF item 4): next() navigates under
+    // repeat-one, so that n and p work.
     if (playlist_.repeatMode() == RepeatMode::One) {
         if (auto p = playlist_.currentPath(); p.has_value()) {
             // Tell the scrobbler a NEW PASS of the same track is starting.
@@ -268,32 +236,18 @@ void Engine::onTrackEnd() {
             // guard from suppressing it. Reachable by files and CD only -
             // a stream never fires this callback.
             services_.trackReplayed();
-            playPath(p.value());
+            if (deck_.startPath(p.value()) != CdDeck::Start::Started && isCDTrackPath(p.value()))
+                audio_.stop();      // its disc is gone
+            started();
         }
         return;
     }
 
     // ── Normal playlist advance ───────────────────────────────────
-    if (audio_.cdMode()) {
-        if (auto peek = playlist_.peekNext(); peek.has_value()) {
-            if (isCDTrackPath(peek.value())) {
-                if (playlist_.next().has_value()) {
-                    if (auto p = playlist_.currentPath(); p.has_value()) {
-                        std::string drive; int track_num;
-                        if (parseCDPath(p.value(), drive, track_num))
-                            audio_.playCDTrack(track_num);
-                    }
-                }
-                return;
-            }
-        }
-        // Nothing comes after it: the end of the playlist, below. (It returned here
-        // with nothing done, and a disc that had ended was shown as playing.)
-    }
-    if (playlist_.next().has_value()) {
-        if (auto p = playlist_.currentPath(); p.has_value())
-            playPath(p.value());
-    } else {
+    // Files, stations and CD tracks alike, on both systems. A CD track whose
+    // disc is not there is passed over.
+    if (deck_.playlistNext()) started();
+    else {
         // End of playlist (repeat off, shuffle order exhausted or last
         // row done): STOP. Without this the callback returned having
         // done nothing while the engine stayed in Playing at EOF -
@@ -331,7 +285,15 @@ engineproto::Status Engine::status() const {
         } else {
             const TrackInfo& t = audio_.currentTrack();
             s.path = t.path; s.title = t.title; s.artist = t.artist; s.album = t.album;
-            if (audio_.cdMode()) { s.position = (double)audio_.cdPositionSec(); s.duration = (double)audio_.cdDurationSec(); }
+            if (audio_.cdMode()) {
+                s.position = (double)audio_.cdPositionSec(); s.duration = (double)audio_.cdDurationSec();
+                // The file's facts are empty then. What the disc's own words are:
+                const nowplaying::Record rec = services_.nowPlaying();
+                if (rec.kind == nowplaying::Kind::Disc) { s.title = rec.title; s.artist = rec.artist; s.album = rec.album; }
+                const int n = audio_.cdCurrentTrack();
+                if (n != CDSource::kNoTrack && deck_.disc().loaded() && deck_.disc().drive == audio_.cdSource().driveLetter())
+                    s.path = cdid::make(deck_.disc().id, n);
+            }
             else                 { s.position = audio_.positionSec();           s.duration = audio_.durationSec(); }
         }
     }
@@ -344,70 +306,254 @@ engineproto::Status Engine::status() const {
     s.recording         = audio_.streamRecorder().recording();
     s.playlist_revision = playlist_.contentRevision();
     s.play_generation   = audio_.playGeneration();
+    const CdDisc& d = deck_.disc();
+    s.disc_drive  = d.drive; s.disc_id = d.id;
+    s.disc_tracks = (int)d.tracks.size();
+    s.disc_plays  = std::as_const(deck_).discPlaysNow();
+    s.disc_waits  = deck_.session().valid ? deck_.session().path : std::string();
     return s;
 }
 
-// One row of the playlist or the queue is started. This is the body the UI's
-// manual next and previous shared (play_next / play_prev), moved here.
+// ── The CD beside the playlist ───────────────────────────────────────────────
+
+// The loaded disc is another one than before, or none. What was said about the old
+// one goes; tracks of this one that are in the playlist brought their words along.
+void Engine::onDiscChanged() {
+    ++cd_rev_; ++cd_load_;
+    std::map<int, nowplaying::DiscTrack> titles;
+    bool assumed = false;
+    if (deck_.disc().loaded())
+        for (const int n : deck_.allTracks())
+            if (const cdid::Note* w = deck_.note(cdid::make(deck_.disc().id, n)); w && !w->title.empty()) {
+                titles[n] = { w->title, w->artist, w->album };
+                assumed = assumed || w->assumed;
+            }
+    if (titles.empty()) services_.clearDiscTitles();
+    else                setDiscTitles(std::move(titles), assumed);
+}
+
+void Engine::setDiscTitles(std::map<int, nowplaying::DiscTrack> titles, bool assumed) {
+    if (deck_.disc().loaded()) {
+        const auto note = [&](int n) {
+            cdid::Note w;
+            if (const auto it = titles.find(n); it != titles.end()) { w.title = it->second.title; w.artist = it->second.artist; w.album = it->second.album; w.assumed = assumed; }
+            return w;
+        };
+        PlaylistManager& rows = deck_.rows();
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            std::string drive; int n = 0;
+            if (!parseCDPath(rows.at(i).path, drive, n) || drive != deck_.disc().drive) continue;
+            if (const cdid::Note w = note(n); !w.title.empty()) rows.setDisplayTitle(i, CdDeck::titleOf(n, w));
+        }
+        deck_.renameEntries(note);
+    }
+    if (titles.empty() && !assumed) services_.clearDiscTitles();
+    else                            services_.setDiscTitles(std::move(titles), assumed);
+    ++cd_rev_;
+}
+
+const CdSheet& Engine::cdSheet() {
+    if (cd_sheet_.rev != cd_rev_) {
+        cd_sheet_.rev     = cd_rev_;
+        cd_sheet_.load    = cd_load_;
+        cd_sheet_.disc    = deck_.disc();
+        cd_sheet_.rows    = deck_.hasOwnList() ? deck_.rows().entries() : std::vector<PlaylistEntry>();
+        cd_sheet_.titles  = services_.discTitles();
+        cd_sheet_.assumed = services_.discAssumed();
+    }
+    return cd_sheet_;
+}
+
 void Engine::dropDisc(const std::string& drive, bool while_playing) {
-    const std::string prefix = drive + ":CD Track ";
-    auto of_it = [&](const PlaylistEntry& e) { return e.path.compare(0, prefix.size(), prefix) == 0; };
+    if (deck_.disc().drive == drive) deck_.unload();
+    else if (!deck_.disc().loaded()) services_.clearDiscTitles();     // titles that were told for rows of an older interface
+    deck_.forgetDrive(drive);
+    // An interface that knows nothing of the deck wrote its rows into the playlist by
+    // itself (Cmd::CdOpen). Entries that carry a disc ID stay: they wait for their disc.
+    auto of_it = [&](const PlaylistEntry& e) { std::string d; int n = 0; return parseCDPath(e.path, d, n) && d == drive; };
     edit_.removeIf(of_it);
     edit_.queueRemoveIf(of_it);
-    services_.clearDiscTitles();                 // they describe those rows
     services_.tell({ services::Notice::Kind::CdGone, drive, while_playing ? "playing" : "", "" });
 }
 
-// Moved from the interface (reopenCDForAction), so that a disc plays with no
-// interface there. What follows from it on a screen is the interface's: notices.
 bool Engine::openAgain(const std::string& drive) {
     if (audio_.cdMode()) return true;            // open and active
     if (drive.empty())   return false;           // no disc known to open
-    // A reopen right after file playback can fail for a moment (the device is
-    // settling), and one failure is no proof that the disc is gone. Two things
-    // tell the cases apart: three tries, 200 ms apart (only within something the
-    // user asked for; do not raise these numbers, more tries become an audible
-    // seek storm), and the point of failure. DeviceOpen: the drive could not be
-    // had, it is busy. TocRead, NoAudioTracks: the drive answered and holds no
-    // audio disc. Only the second takes the rows away: a stale row heals itself at
-    // the next try, a disc that was thrown out does not.
-    bool no_disc = false;
-    for (int attempt = 1; attempt <= 3; ++attempt) {
-        if (attempt > 1) std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        if (audio_.openCD(drive)) {
-            if (attempt > 1) Log::writef("cd", "reopen %s: recovered on attempt %d/3 (transient)", drive.c_str(), attempt);
-            services_.tell({ services::Notice::Kind::CdOpenedAgain, drive, "", "" });
-            return true;
-        }
-        const auto fail = audio_.cdSource().lastOpenFail();
-        const char* why = fail == CDSource::OpenFail::DeviceOpen ? "io.open (device handle)" : fail == CDSource::OpenFail::TocRead ? "readToc"
-                        : fail == CDSource::OpenFail::NoAudioTracks ? "no audio tracks" : "unknown";
-        Log::writef("cd", "reopen %s: attempt %d/3 failed at %s", drive.c_str(), attempt, why);
-        no_disc = fail == CDSource::OpenFail::TocRead || fail == CDSource::OpenFail::NoAudioTracks;      // the last try counts
+    switch (deck_.ensureOpen(drive, {})) {
+        case CdDeck::Open::Ready: services_.tell({ services::Notice::Kind::CdOpenedAgain, drive, "", "" }); return true;
+        case CdDeck::Open::Busy:  services_.tell({ services::Notice::Kind::CdBusy, drive, "", "" });        return false;
+        default:                  dropDisc(drive, false);                                                   return false;
     }
-    if (!no_disc) {
-        Log::writef("cd", "reopen %s: all attempts busy - disc state kept", drive.c_str());
-        services_.tell({ services::Notice::Kind::CdBusy, drive, "", "" });
-        return false;
-    }
-    Log::writef("cd", "reopen %s: confirmed no disc - unloading", drive.c_str());
-    dropDisc(drive, false);
-    return false;
 }
 
-bool Engine::startRow(const std::string& path, engineproto::Reply& r) {
-    std::string drive; int track_num;
-    if (parseCDPath(path, drive, track_num)) {
-        if (!openAgain(drive)) {                      // busy, or ejected while stopped
-            r.result = engineproto::Result::Refused; r.message = "the disc is not available";
-            return false;
-        }
-        audio_.playCDTrack(track_num);
-        return true;
+void Engine::sayCd(CdDeck::Start s, const std::string& path, engineproto::Reply& r) {
+    using K = services::Notice::Kind;
+    r.code = (int)s;
+    std::string drive; int n = 0;
+    const bool row_of_drive = parseCDPath(path, drive, n);
+    switch (s) {
+        case CdDeck::Start::Started: return;
+        case CdDeck::Start::Failed:                      // a file that does not open is no refusal, as before
+            r.started = false;
+            if (isCDTrackPath(path)) { r.result = engineproto::Result::Refused; r.message = "the track can not be played"; }
+            return;
+        case CdDeck::Start::Busy:
+            r.result = engineproto::Result::Refused;
+            r.message = rip_active_ ? "the CD is being ripped" : "the CD drive is busy";
+            services_.tell({ K::CdBusy, row_of_drive ? drive : deck_.disc().drive, "", "" });
+            return;
+        case CdDeck::Start::NoDisc:
+        case CdDeck::Start::OtherDisc:
+            r.result = engineproto::Result::Refused;
+            if (row_of_drive) { r.message = "the disc is not in the drive any more"; dropDisc(drive, false); return; }
+            const cdid::Note* w = deck_.note(path);
+            const std::string album = w ? w->album : std::string();
+            r.message = album.empty() ? "this CD is not in a drive" : "this CD is not in a drive: " + album;
+            services_.tell({ K::CdMissing, album, path, "" });
+            return;
     }
-    if (audio_.cdMode()) audio_.closeCD();
-    audio_.play(path);
-    return true;
+}
+
+void Engine::start(const std::string& path, engineproto::Reply& r, bool by_name) {
+    // Asked for by name: worth a look into the drives, even if one was taken before.
+    if (by_name && drives && cdid::isPath(path) && !deck_.available(path)) deck_.lookInto(drives());
+    const bool was_open = audio_.cdMode();
+    const CdDeck::Start s = deck_.startPath(path);
+    std::string drive; int n = 0;
+    if (s == CdDeck::Start::Started && !was_open && parseCDPath(path, drive, n))
+        services_.tell({ services::Notice::Kind::CdOpenedAgain, drive, "", "" });      // it may be another disc
+    sayCd(s, path, r);
+}
+
+void Engine::startRow(std::size_t row, engineproto::Reply& r) {
+    const std::string path = playlist_.at(row).path;
+    // A CD track whose disc is not there changes nothing: what plays goes on, from its own row.
+    const bool cd = isCDTrackPath(path);
+    if (cd) { start(path, r, /*by_name=*/true); if (r.result != engineproto::Result::Ok) return; }
+    playlist_.selectAt(row);
+    r.row_changed = true;
+    if (!cd) start(path, r, /*by_name=*/true);
+}
+
+cdid::Note Engine::discNote(int track) const {
+    cdid::Note w;
+    const auto& titles = services_.discTitles();
+    if (const auto it = titles.find(track); it != titles.end()) {
+        w.title = it->second.title; w.artist = it->second.artist; w.album = it->second.album; w.assumed = services_.discAssumed();
+    }
+    return w;
+}
+
+// A row of the disc's own list was asked for. The disc itself may be gone, or be
+// another one: then the deck shows what is there.
+void Engine::afterDiscRow(CdDeck::Start s, engineproto::Reply& r) {
+    const std::string drive = deck_.disc().drive;
+    r.code = (int)s;
+    if (s == CdDeck::Start::Started) return;
+    if (s == CdDeck::Start::OtherDisc) {
+        deck_.load(drive, false);
+        r.result = engineproto::Result::Refused; r.message = "another disc is in the drive";
+        services_.tell({ services::Notice::Kind::CdSwapped, drive, "", "" });
+        return;
+    }
+    sayCd(s, drive + ":CD Track 00", r);         // any row of that drive says which drive it is
+}
+
+engineproto::Reply Engine::cd(const engineproto::Command& c) {
+    using namespace engineproto;
+    Reply r;
+    auto refuse = [&](const std::string& why) { r.result = Result::Refused; r.message = why; };
+    auto openSaid = [&](CdDeck::Open o) {
+        r.code = (int)o;
+        if      (o == CdDeck::Open::Busy)      refuse(rip_active_ ? "the CD is being ripped" : "the CD drive is busy");
+        else if (o == CdDeck::Open::NoDisc)    refuse("no audio disc in that drive");
+        else if (o == CdDeck::Open::OtherDisc) refuse("another disc is in the drive");
+        return o == CdDeck::Open::Ready;
+    };
+    switch (c.cmd) {
+        case Cmd::CdLoad: {
+            if (!c.text.empty()) { openSaid(deck_.load(c.text, c.flag)); break; }
+            CdDeck::Open o = CdDeck::Open::NoDisc;               // no drive was named: the first with a disc in it
+            for (const std::string& d : drives ? drives() : std::vector<std::string>()) {
+                const CdDeck::Open x = deck_.load(d, c.flag);
+                if (x == CdDeck::Open::Ready) { o = x; break; }
+                if (x == CdDeck::Open::Busy) o = x;
+            }
+            if (!openSaid(o) && o == CdDeck::Open::NoDisc) r.message = "no audio disc in a drive";
+            break;
+        }
+        case Cmd::CdCheck: {
+            const std::string drive = deck_.disc().drive;
+            if (drive.empty()) { r.code = (int)CdDeck::Open::NoDisc; refuse("no CD is loaded"); break; }
+            const CdDeck::Open o = deck_.check();
+            openSaid(o);
+            if (o == CdDeck::Open::Busy)      services_.tell({ services::Notice::Kind::CdBusy, drive, "", "" });
+            if (o == CdDeck::Open::NoDisc)    dropDisc(drive, false);
+            if (o == CdDeck::Open::OtherDisc) {
+                deck_.load(drive, deck_.disc().in_playlist);
+                services_.tell({ services::Notice::Kind::CdSwapped, drive, "", "" });
+            }
+            break;
+        }
+        case Cmd::CdForget: {
+            // It plays from there: strict drives want it stopped before anything else, and
+            // the handle has to be closed (the media-removal unlock is in its destructor).
+            const std::string drive = c.text.empty() ? deck_.disc().drive : c.text;
+            if (drive.empty()) break;
+            if (audio_.cdMode() && audio_.cdSource().driveLetter() == drive) { audio_.stop(); audio_.clearTrackEnd(); }
+            if (deck_.disc().drive == drive) deck_.unload();
+            deck_.forgetDrive(drive);
+            break;
+        }
+        case Cmd::CdLook: {
+            std::vector<std::string> which;
+            if (c.text.empty()) { if (drives) which = drives(); }
+            else for (std::size_t i = 0; i <= c.text.size(); ) {
+                const std::size_t e = std::min(c.text.find(',', i), c.text.size());
+                if (e > i) which.push_back(c.text.substr(i, e - i));
+                i = e + 1;
+            }
+            deck_.lookInto(which);
+            break;
+        }
+        case Cmd::CdPlayRow:
+            if (!deck_.hasOwnList())                                 { refuse("no CD is loaded"); break; }
+            if ((std::size_t)c.index >= deck_.rows().size())         { refuse("no such track"); break; }
+            // An episode keeps its own place and is not gone back to from here.
+            afterDiscRow(deck_.playDiscRow((std::size_t)c.index, !services_.playingEpisode()), r);
+            break;
+        case Cmd::CdResume: {
+            if (!deck_.session().valid) { refuse("nothing waits"); break; }
+            const std::string path = deck_.session().path;
+            if (drives && cdid::isPath(path) && !deck_.available(path)) deck_.lookInto(drives());
+            if (deck_.resumeSession()) break;
+            sayCd(deck_.lastStart(), path, r);
+            if (r.result == Result::Ok) refuse("that can not be played any more");
+            break;
+        }
+        case Cmd::CdAppend: {
+            if (!deck_.disc().loaded()) { refuse("no CD is loaded"); break; }
+            if (c.flag) {
+                // In the place of the playlist. A disc that was loaded the old way has its
+                // rows in it, so it gets a list of its own first.
+                if (deck_.disc().in_playlist && !openSaid(deck_.load(deck_.disc().drive, false))) break;
+                if (audio_.state() != PlaybackState::Stopped && !deck_.discPlays()) audio_.stop();
+                edit_.clear();
+                audio_.clearNext();
+            }
+            std::vector<int> tracks;
+            for (std::size_t i = 0; i < c.text.size(); ) {
+                const std::size_t e = std::min(c.text.find(',', i), c.text.size());
+                tracks.push_back(std::atoi(c.text.substr(i, e - i).c_str()));
+                i = e + 1;
+            }
+            if (tracks.empty()) tracks = deck_.allTracks();
+            r.code = deck_.append(tracks, [this](int n) { return discNote(n); });
+            break;
+        }
+        default: break;
+    }
+    return r;
 }
 
 // `start` false: the rows are added and nothing else happens (Cmd::PlaylistAdd).
@@ -418,14 +564,23 @@ void Engine::playNamed(const std::string& text, engineproto::Reply& r, bool star
     auto startAt = [&](std::size_t row) {
         if (row == std::string::npos) { refuse("nothing to play"); return; }
         if (!start) return;                                       // added; that was all that was asked
-        if (!playlist_.selectAt(row)) { refuse("nothing to play"); return; }
-        r.row_changed = true;
-        const std::string p = playlist_.currentPath().value_or("");
-        if (isStreamPath(p)) { audio_.play(p); return; }          // connects in the background
-        if (audio_.cdMode()) audio_.closeCD();
-        if (!audio_.play(p)) refuse("it can not be played");
+        const std::string p = playlist_.at(row).path;
+        startRow(row, r);
+        if (r.result == Result::Ok && !r.started && !isStreamPath(p)) refuse("it can not be played");      // a station connects in the background
     };
     if (isStreamPath(text)) { startAt(edit_.addStream(text, PlaylistManager::streamLabel(text))); return; }
+    if (cdid::isPath(text)) {                                     // a track of a disc, if it is known here
+        std::size_t row = playlist_.indexOfPath(text);
+        std::string id; int n = 0;
+        if (row == std::string::npos && cdid::parse(text, id, n) && id == deck_.disc().id) {
+            engineproto::Command k; k.cmd = engineproto::Cmd::CdAppend; k.text = std::to_string(n);
+            cd(k);
+            row = playlist_.indexOfPath(text);
+        }
+        if (row == std::string::npos) { refuse("that disc is not loaded"); return; }
+        startAt(row);
+        return;
+    }
     if (isCDTrackPath(text)) { refuse("a CD track is played from the drive list"); return; }
     if (cue::isCuePath(text)) {
         cue::VirtualTrack vt;
@@ -464,7 +619,14 @@ void Engine::playNamed(const std::string& text, engineproto::Reply& r, bool star
 void Engine::queueNamed(const std::string& text, engineproto::Reply& r) {
     using engineproto::Result;
     PlaylistEntry e;
-    if (isStreamPath(text)) {
+    int disc_track = 0;
+    if (std::string id; cdid::parse(text, id, disc_track)) {
+        // A track of the loaded disc, under the disc's name: the queue may come to it
+        // when the disc is gone, and then no other disc may be played in its place.
+        if (id == deck_.disc().id) e = deck_.entryFor(disc_track, [this](int n) { return discNote(n); });
+        else if (const std::size_t row = playlist_.indexOfPath(text); row != std::string::npos) e = playlist_.at(row);
+        if (e.path.empty()) { r.result = Result::Refused; r.message = "that disc is not loaded"; return; }
+    } else if (isStreamPath(text)) {
         e.path = text; e.display_title = PlaylistManager::streamLabel(text);
     } else if (cue::isCuePath(text)) {
         cue::VirtualTrack vt;
@@ -495,7 +657,7 @@ Integrations::Facts Engine::facts() const {
     if (f.stream)               f.card_position = (double)audio_.streamPositionSec();
     else if (audio_.cdMode()) { f.card_position = (double)audio_.cdPositionSec(); f.card_duration = (double)audio_.cdDurationSec(); }
     else                      { f.card_position = f.live_position; f.card_duration = audio_.durationSec(); }
-    f.row        = (int)playlist_.current();
+    f.row        = deck_.rowStamp();
     f.recording  = f.stream && audio_.streamRecorder().recording();
     f.rip_active = rip_active_;
     f.media_on   = services_.mediaCardOn();
@@ -541,31 +703,32 @@ engineproto::Reply Engine::execute(const engineproto::Command& c) {
         case Cmd::Toggle: if (st != PlaybackState::Stopped) audio_.togglePause(); break;
         case Cmd::Stop:   audio_.stop(); break;
         case Cmd::Next:
-            // The UI's manual next, moved: the queue goes first and has no row.
-            if (c.flag) {
-                // The side panes' next: no queue, no drive, the row as it is.
-                if (auto p = playlist_.next(); p.has_value()) audio_.play(p.value());
-                else                                          audio_.stop();
-            } else if (!playlist_.queueEmpty()) {
-                if (auto qe = playlist_.queuePop(); qe.has_value()) {
-                    audio_.clearNext();
-                    startRow(qe->path, r);
-                }
-            } else if (auto p = playlist_.next(); p.has_value()) {
-                r.row_changed = true;
-                startRow(p.value(), r);
-            } else {
-                audio_.stop();
+        case Cmd::Previous: {
+            // If the disc's own list plays, they move in that list, and the playlist and
+            // the queue stay where they are. When nothing plays, what is on screen
+            // decides, and the interface says so (index 1: the disc's list).
+            const bool fwd  = c.cmd == Cmd::Next;
+            const bool disc = st != PlaybackState::Stopped ? deck_.discPlays() : c.index == 1 && deck_.hasOwnList();
+            if (disc) {
+                const bool went = fwd ? deck_.discNext() : deck_.discPrevious();
+                if (!went && deck_.lastStart() != CdDeck::Start::Started && audio_.state() == PlaybackState::Stopped) afterDiscRow(deck_.lastStart(), r);
+                if (!went && fwd) audio_.stop();
+                break;
             }
-            break;
-        case Cmd::Previous:
             if (c.flag) {
-                if (auto p = playlist_.previous(); p.has_value()) audio_.play(p.value());
-            } else if (auto p = playlist_.previous(); p.has_value()) {
-                r.row_changed = true;
-                startRow(p.value(), r);
+                // The side panes' own: no queue, no drive, the row as it is.
+                if (auto p = fwd ? playlist_.next() : playlist_.previous(); p.has_value()) deck_.startPath(p.value());
+                else if (fwd)                                                               audio_.stop();
+                break;
             }
+            if (fwd && !playlist_.queueEmpty() && deck_.playQueue()) break;      // a queued track has no row to move to
+            if (fwd ? deck_.playlistNext() : deck_.playlistPrevious()) {
+                r.row_changed = true;
+                // A row of a disc that was loaded the old way: its disc may be gone.
+                if (const std::string p = playlist_.currentPath().value_or(""); deck_.lastStart() != CdDeck::Start::Started) sayCd(deck_.lastStart(), p, r);
+            } else if (fwd) audio_.stop();
             break;
+        }
         case Cmd::SeekTo:
             if (audio_.streamMode())     { r.result = Result::Refused; r.message = "a station can not be sought"; }
             else if (st == PlaybackState::Stopped) { r.result = Result::Refused; r.message = "nothing is playing"; }
@@ -581,7 +744,11 @@ engineproto::Reply Engine::execute(const engineproto::Command& c) {
         case Cmd::VolumeBy:   audio_.adjustVolume((float)(c.number / 100.0)); break;
         case Cmd::SetShuffle: playlist_.setShuffle(c.flag); break;
         case Cmd::SetRepeat:  playlist_.setRepeat(c.index == 1 ? RepeatMode::One : c.index == 2 ? RepeatMode::All : RepeatMode::Off); break;
-        case Cmd::Play:
+        case Cmd::Play: {
+            std::string id; int n = 0;
+            if (c.flag && cdid::parse(c.text, id, n) && id != deck_.disc().id) {
+                r.result = Result::Refused; r.message = "that disc is not loaded"; break;       // before anything goes
+            }
             if (c.flag) edit_.clear();                            // "play this", not "play this as well"
             playNamed(c.text, r, /*start=*/true);
             // The play count goes by the number of the row, and after "play
@@ -596,27 +763,18 @@ engineproto::Reply Engine::execute(const engineproto::Command& c) {
                 else                                         services_.rowMoved();
             }
             break;
+        }
         case Cmd::PlaylistAdd:    playNamed(c.text, r, /*start=*/false); break;
         case Cmd::PlaylistRemove:
             if ((std::size_t)c.index >= playlist_.size()) { r.result = Result::Refused; r.message = "no such row"; }
             else edit_.removeAt((std::size_t)c.index);
             break;
         case Cmd::PlaylistClear:  edit_.clear(); break;
-        case Cmd::PlayRow: {
-            // Enter on a row, moved from the UI. Unlike next it closes no CD
-            // first: starting a file leaves CD mode by itself.
-            if (!playlist_.selectAt((std::size_t)c.index)) { r.result = Result::Refused; r.message = "no such row"; break; }
-            r.row_changed = true;
-            const std::string p = playlist_.currentPath().value_or("");
-            std::string drive; int track_num;
-            if (parseCDPath(p, drive, track_num)) {
-                if (!openAgain(drive)) { r.result = Result::Refused; r.message = "the disc is not available"; break; }
-                audio_.playCDTrack(track_num);
-                break;
-            }
-            r.started = audio_.play(p);
+        case Cmd::PlayRow:
+            // Enter on a row, moved from the UI.
+            if ((std::size_t)c.index >= playlist_.size()) { r.result = Result::Refused; r.message = "no such row"; break; }
+            startRow((std::size_t)c.index, r);
             break;
-        }
         case Cmd::PlayPath:
             // A file by itself (a downloaded episode): no row, nothing selected.
             r.started = audio_.play(c.text);
@@ -671,11 +829,23 @@ engineproto::Reply Engine::execute(const engineproto::Command& c) {
             // While the reader is being ended the audio callback can see a track
             // that plays no more and take it for the end of the track. Then the
             // next track would start and read the drive beside the ripper.
-            rip_active_ = true;
+            // With the drive named (every interface since the CD has a list of its own) what
+            // plays from it is stopped, and everything else goes on.
+            if (!c.text.empty()) {
+                if (audio_.cdMode() && audio_.cdSource().driveLetter() == c.text) { audio_.stop(); audio_.clearTrackEnd(); }
+                rip_active_ = true; rip_drive_ = c.text;
+                break;
+            }
+            rip_active_ = true; rip_drive_ = audio_.cdSource().driveLetter();
             audio_.cdSource().stopReader();
             if (audio_.cdMode()) audio_.clearTrackEnd();
             break;
-        case Cmd::CdRipEnds:     rip_active_ = false; break;
+        case Cmd::CdRipEnds:     rip_active_ = false; rip_drive_.clear(); break;
+        case Cmd::CdLoad: case Cmd::CdCheck: case Cmd::CdForget: case Cmd::CdLook:
+        case Cmd::CdPlayRow: case Cmd::CdResume: case Cmd::CdAppend:
+            r = cd(c); r.id = c.id;
+            services_.rowMoved();        // the playlist's row may have moved (a disc loaded the old way): no play
+            break;
         case Cmd::EpisodeArt:    services_.setEpisodeArt(c.text, c.text2, c.flag); break;
         case Cmd::EpisodeChapters: services_.setEpisodeChapters(c.text); break;
         case Cmd::EpisodeMark:   services_.markEpisode(c.text, c.text2); break;
@@ -717,6 +887,9 @@ PlayerState Engine::playerState() {
     s.cd_mode = a.cdMode(); s.cd_track = a.cdCurrentTrack();
     s.cd_position = a.cdPositionSec(); s.cd_duration = a.cdDurationSec();
     s.cd = LocalPlayer::cdInfo(a);
+    s.cd_rev = cd_rev_; s.cd_plays = deck_.discPlays(); s.cd_row = deck_.hasOwnList() ? deck_.rows().current() : 0;
+    s.cd_waits = deck_.session(); s.cd_looked = deck_.looked();
+    s.cd_present = deck_.present(); s.cd_gone = deck_.gone();
 
     const PlaybackServices& v = services_;
     s.sleep_minutes = v.sleepMinutes(); s.sleep_left = v.sleepRemaining();

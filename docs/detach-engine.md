@@ -2,7 +2,7 @@
 
 **This branch, `experimental-detachengine`, is an experiment.** It is not a release, it is not
 merged anywhere, and its builds are not for distribution. It starts from the cue sheet
-candidate 1.7.0-dev.1 and reports itself as `1.7.0-dev.1-x.detach.N`.
+candidate 1.7.0-dev.3 and reports itself as `1.7.0-dev.3-x.detach.N`.
 
 ## Status: experimental, and not qualified
 
@@ -271,8 +271,38 @@ disc that is gone, and noticing one that is pulled out are `Engine::openAgain` a
 `Engine::dropDisc`; the interface is told by notices. So a disc plays on with no interface
 there. Reading MusicBrainz, choosing a release and **ripping stay with the interface**: the
 ripper opens the drive itself, as it always did, and the interface tells the engine that a rip
-owns the drive. While it does, the media keys do nothing. If the interface dies in a rip, the
-engine is told by the end of the connection.
+owns the drive, and which. While it does, that drive is refused to everybody else; the
+playlist, a station and the media keys go on. If the interface dies in a rip, the engine is
+told by the end of the connection.
+
+**The CD beside the playlist** (`include/CdDeck.h`, the same class as in the player) is a member
+of the engine. It keeps the loaded disc, the disc's own list, whose turn it is, what the disc
+interrupted, and the tracks of CDs in the playlist, each tied to the disc ID that is computed
+from its table of contents. `Engine::onTrackEnd`, `Next`, `Previous`, `PlayRow` and the queue
+go through it. An interface has no deck: `include/CdClient.h` reads it through `PlayerPort` and
+changes it with commands, and is the same code in the player and attached.
+
+| | whose |
+|---|---|
+| the playlist, the queue, the CD tracks in it and their words | the engine's; saved with the session |
+| the loaded disc, its rows and titles, the row that plays | the engine's |
+| whether the disc's list plays; what it interrupted (path, place) | the engine's |
+| which discs are in which drive, as far as it was looked | the engine's |
+| whether the CD or the playlist is on screen; two cursors, two scroll positions; marked tracks | each interface's |
+| the MusicBrainz release, the picker, the rip and the question after it | the interface's that began it |
+| `cd_preserve_playlist` | a setting; the interface asks it when a disc is loaded there, and says `flag` with `cd_load` for the old way |
+
+The disc and its rows change seldom, so they are not in every frame: the state carries a number
+(`cdrev`), and a client that has an older one asks for them (`cd_sheet`). They arrive in one
+message and are whole or not there. A second number, `load`, moves only when a disc came or
+went, so that new titles are not taken for a new disc.
+
+Of what is on the command line for a CD: loading, listing, playing, adding, going on and
+letting go are there, because each is one command of the engine. An eject is not: it is a
+command to the drive and was never the engine's. Replacing the playlist by a CD is not either,
+because it takes a second question; `queue clear` and `cd add` do it in two steps that say what
+they are. `cd load` always gives the disc a list of its own, whatever the setting says: a script
+that loads a disc must not empty somebody's playlist.
 
 Three things about a CD behaved otherwise in the program this branch started from, and are
 changed here: after the last track the player stayed "playing"; on Linux the next track of a
@@ -338,11 +368,13 @@ version), `cmd`, `reply`, `status`, `list`, and `bye`. On the wire a command has
 `play_path` `play_stream` `sleep` `mute_toggle` `add` `remove` `clear` `status`, and five
 that only make sense on a connection: `subscribe` `rows` `queue_list` `queue_save`
 `shutdown`. The settings of the player and the drive have names of the same kind (`balance`,
-`eq_gain`, `cd_open`, ...).
+`eq_gain`, `cd_open`, ...), and so have those of the CD beside the playlist: `cd_load`
+`cd_check` `cd_forget` `cd_look` `cd_play_row` `cd_resume` `cd_append`. The commands of
+x.detach.3 are all there and mean what they meant; a reply may say a number more (`code`).
 
 An attached interface says a few more (`include/PlayerWire.h`): `frame`, `edit` (a change to
 the playlist), `record`, `devices`, `cover` (in pieces of 256 KB), `disc_titles`,
-`settings_changed`, `settings_write`; it is answered with `frame` and `answer`. Every field of
+`settings_changed`, `settings_write`, `cd_sheet`; it is answered with `frame`, `answer` and `cd`. Every field of
 the state record is named once in that file, and writing and reading walk the same list.
 
 A field that is not known is ignored, so that a newer side can say more. A known field of
@@ -395,6 +427,9 @@ file that happens to be called `play` is still reachable as `./play`.
 | `queue add SOURCE...` | to the end of the playlist |
 | `queue next SOURCE` | after the current track, then on with the playlist |
 | `queue list [--json]`, `queue remove N`, `queue clear`, `queue save FILE` | the playlist; N as the list shows it |
+| `cd load [DRIVE]` | the disc in that drive (`D`, `sr0`), or in the first that has one. The playlist and what plays stay |
+| `cd list [--json]`, `cd play [N]`, `cd add [N...]` | its tracks; N as the list shows it |
+| `cd resume`, `cd unload` | on with what the disc interrupted; let the disc go |
 | `shutdown` | end the engine in order |
 | `attach` | the interface on the running engine, see below |
 

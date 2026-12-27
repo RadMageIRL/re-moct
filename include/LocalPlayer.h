@@ -30,8 +30,8 @@ public:
 
     engineproto::Reply execute(const engineproto::Command& c) override { return engine_.execute(c); }
     engineproto::Reply beginRecording(const RecOptions& o, const std::string& station, const std::string& dir) override { return engine_.beginRecording(o, station, dir); }
-    void setDiscTitles(std::map<int, nowplaying::DiscTrack> t, bool assumed) override { engine_.services().setDiscTitles(std::move(t), assumed); }
-    void clearDiscTitles() override { engine_.services().clearDiscTitles(); }
+    void setDiscTitles(std::map<int, nowplaying::DiscTrack> t, bool assumed) override { engine_.setDiscTitles(std::move(t), assumed); }
+    void clearDiscTitles() override { engine_.setDiscTitles({}, false); }
     void endOfPlayer() override { engine_.services().flushBook(); engine_.services().flushEpisode(); }
     const PlaylistManager& playlist() const override { return playlist_; }
     PlaylistGate& edit() override                    { return engine_.edit(); }
@@ -81,6 +81,11 @@ public:
     int    cdDurationSec() const override  { return audio_.cdDurationSec(); }
     int    cdCurrentTrack() const override { return audio_.cdCurrentTrack(); }
     CdInfo cdSource() const override       { return cdInfo(audio_); }
+    const CdSheet&         cdSheet() const override { return engine_.cdSheet(); }
+    const PlaylistManager& cdRows() const override  { return engine_.deck().ownRows(); }
+    bool      cdPlays() const override     { return engine_.deck().discPlays(); }
+    CdSession cdSession() const override   { return engine_.deck().session(); }
+    bool      cdMissing(const std::string& path) const override { return engine_.deck().missing(path); }
 
     StationCover stationCover() override {
         if (engine_.cover_wanted) engine_.cover_wanted();

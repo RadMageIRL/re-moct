@@ -108,6 +108,11 @@ public:
     int    cdDurationSec() const override { return s_.cd_duration; }
     int    cdCurrentTrack() const override { return s_.cd_track; }
     CdInfo cdSource() const override { return s_.cd; }
+    const CdSheet&         cdSheet() const override { return sheet_; }
+    const PlaylistManager& cdRows() const override { return cd_copy_; }
+    bool      cdPlays() const override { return s_.cd_plays; }
+    CdSession cdSession() const override { return s_.cd_waits; }
+    bool      cdMissing(const std::string& path) const override;
 
     StationCover stationCover() override;
     int  sleepMinutes() const override { return s_.sleep_minutes; }
@@ -136,6 +141,7 @@ private:
     void moveUp(std::size_t i) override { ask("up", {}, {}, {}, 0, static_cast<long long>(i)); }
     void moveDown(std::size_t i) override { ask("down", {}, {}, {}, 0, static_cast<long long>(i)); }
     void cycleSort() override { ask("sort"); }
+    bool replacePath(const std::string& path, const std::string& file) override { return ask("replace", path, {}, file).ok; }
     void setDisplayTitle(std::size_t i, const std::string& t) override { ask("title", {}, {}, t, 0, static_cast<long long>(i)); }
     void queueAdd(const PlaylistEntry& e) override { ask("queue_add", e.path, {}, e.display_title, e.duration_sec); }
     void queueRemoveAt(int i) override { ask("queue_remove", {}, {}, {}, 0, i); }
@@ -170,6 +176,10 @@ private:
     PlaylistManager  copy_;
     std::uint64_t    copy_rows_rev_ = 0, copy_queue_rev_ = 0;
     bool             copied_ = false;
+    CdSheet          sheet_;                             // the loaded disc, as it was when sheet_.rev was the number
+    PlaylistManager  cd_copy_;                           // its rows
+    std::uint64_t    sheet_id_ = 0;                      // the request whose answer is waited for (0: none)
+    void syncSheet();
 
     std::vector<float> samples_;
     std::chrono::steady_clock::time_point samples_wanted_ {}, cover_wanted_ {};

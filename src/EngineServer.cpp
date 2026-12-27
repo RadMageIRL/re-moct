@@ -351,6 +351,12 @@ void EngineServer::ask(const std::shared_ptr<Client>& c, playerwire::Ask& a) {
         if (changed) c->situation = std::move(now);
         return;
     }
+    if (a.kind == K::CdSheet) {
+        CdSheet sheet;
+        { Engine::Guard g(engine_); sheet = engine_.cdSheet(); }
+        enqueue(c, playerwire::encodeSheet(a.id, sheet));
+        return;
+    }
     playerwire::Answer r; r.id = a.id; r.ok = true;
     switch (a.kind) {
         case K::Edit: { Engine::Guard g(engine_); edit(a, r); break; }
@@ -371,7 +377,7 @@ void EngineServer::ask(const std::shared_ptr<Client>& c, playerwire::Ask& a) {
             r.ok = x.result == engineproto::Result::Ok; r.message = x.message;
             break;
         }
-        case K::DiscTitles: { Engine::Guard g(engine_); if (a.titles.empty() && !a.assumed) engine_.services().clearDiscTitles(); else engine_.services().setDiscTitles(std::move(a.titles), a.assumed); break; }
+        case K::DiscTitles: { Engine::Guard g(engine_); engine_.setDiscTitles(std::move(a.titles), a.assumed); break; }
         case K::SettingsChanged: { Engine::Guard g(engine_); if (engine_.settings_changed) engine_.settings_changed(); break; }
         case K::SettingsWrite:   { Engine::Guard g(engine_); if (engine_.settings_write) engine_.settings_write(); break; }
         default: r.ok = false; r.message = "unknown request"; break;
@@ -405,6 +411,7 @@ void EngineServer::edit(const playerwire::Ask& a, playerwire::Answer& r) {
     else if (a.op == "queue_remove") { if (inside(at, static_cast<std::size_t>(playlist_.queueSize()))) e.queueRemoveAt(static_cast<int>(at)); }
     else if (a.op == "queue_remove_rows") { if (a.rows.empty() || inside(static_cast<std::size_t>(a.rows.back()), static_cast<std::size_t>(playlist_.queueSize()))) e.queueRemoveRows(rows()); }
     else if (a.op == "queue_clear")  e.queueClear();
+    else if (a.op == "replace")      { if (!e.replacePath(a.path, a.title)) { r.ok = false; r.message = "it can not be replaced"; } }
 }
 
 // From the engine's tick, with the engine's lock held: find who asked, hand the

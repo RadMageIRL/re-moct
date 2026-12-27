@@ -5,6 +5,37 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0-dev.3-x.detach.4] - experimental, not released
+
+**An experiment on a branch of its own (`experimental-detachengine`), like the entries below it.**
+It has everything of 1.7.0-dev.3, the CD beside the playlist, and there the engine is the one
+that knows about it.
+
+### Added (experimental)
+
+- **The CD beside the playlist belongs to the engine.** Which disc is loaded, its own list,
+  whether that list or the playlist plays, and what the CD interrupted: all of it goes on with
+  no interface there, is the same for every interface that is attached, and is found again by
+  the one that comes back. Whether an interface shows the CD or the playlist, its cursors, its
+  scroll positions and the marked tracks are its own.
+- **`remoct-x cd`** on the command line: `load [DRIVE]`, `list [--json]`, `play [N]`,
+  `add [N...]`, `resume` and `unload`. `status` says when a CD is loaded and names the track
+  that plays. After a CD has ended, `play` without a source goes on with what it interrupted.
+- The titles of a disc are the engine's too: looked up in one interface, they are in all.
+
+### Changed (experimental)
+
+- The media keys work during a rip. Only the drive that is ripped is refused.
+- `n` and `p` in the track info pane and in the visualizer do what they do elsewhere: the queue comes
+  first, and a CD track of the playlist is played.
+- A station that sends no titles no longer has the title of the track before it on the media card.
+- A `cdda:` address, as `queue list` shows it for a track of a CD, can be given to `queue next`
+  and `play` while its disc is loaded.
+
+### Not in it
+
+- Ripping, looking a disc up and ejecting it belong to the interface. There is no command for them.
+
 ## [1.7.0-dev.1-x.detach.3] - experimental, not released
 
 **An experiment on a branch of its own (`experimental-detachengine`), like the entry below it.**
@@ -79,6 +110,70 @@ stand beside an installed RE-MOCT. What it is and how far it goes is in `docs/de
 - The full interface can not attach to an engine in another process. Quitting the player stops
   the music, as always.
 - With no UI there is no OS media card, no media keys, no Discord and no CD.
+## [1.7.0-dev.3] - not released
+
+A development candidate. A CD no longer takes the playlist's place for good.
+
+### Added
+
+- **Loading a CD leaves the playlist, the queue and the music alone.** Until now it emptied the
+  playlist and stopped what was playing, and a disc that was loaded at the end left an empty
+  playlist in the saved session. Now the CD is shown in the place of the playlist, the header
+  says which of the two it is, and `F4` switches. Each has its own cursor and scroll position.
+- **The CD plays beside the playlist.** `n`, `p`, shuffle and repeat stay on the CD while it
+  plays; the queue waits. At its end there is silence, and `Space` goes back to what the CD
+  interrupted, at the place where it was. After an eject nothing starts by itself.
+- **CD tracks in the playlist.** `a` in the CD view adds this track, the selected ones or the
+  whole CD, or replaces the playlist with the CD after a second question. `a` on a drive in
+  `[Drives]` adds the whole CD. They can be moved, sorted and shuffled among files and stations
+  and are kept with the session. Each is tied to its disc: without that disc it is marked
+  `[no disc]` and passed over, another CD is never played in its place, and it plays again as
+  soon as the disc is found, in any drive.
+- **After a rip, the files can take the place of the CD tracks in the playlist.** RE-MOCT asks,
+  and only for tracks that were read completely and whose files are there and can be read.
+- **`cd_preserve_playlist`**, on by default, also after an update. `0`, or `F9`, brings back the
+  old way, in which loading a CD replaces the playlist. Changing it changes nothing at that
+  moment, only what the next CD does.
+
+### Changed
+
+- **The music goes on during a rip and a disc lookup.** Only a CD that plays from the same drive
+  stops.
+- **Linux: the row of a hidden first track** is shown there too.
+
+### Fixed
+
+- **Linux: a CD goes on to its next track.** It stopped after each one.
+- **A track that waits in the queue is played from the disc it was taken from.** After a change of
+  the disc the same number was played from the new one.
+- **The rip mode [B] really compares its two reads.** It read every track twice and then compared
+  two checksums that are not computed in this mode, zero with zero, so the log said "passes
+  identical" whatever the drive had delivered. Every version so far does that. Now the audio
+  itself is compared, and the closing message names the number of tracks that differ. The files
+  were never affected, only the verdict: a rip made with [B] has to be regarded as read once.
+- **After a refused rip, the next one can start.** RE-MOCT believed the refused one still ran.
+- **Linux: `notify-send` no longer writes its errors across the screen** when the system has no
+  notification service.
+
+## [1.7.0-dev.2] - not released
+
+A development candidate, like 1.7.0-dev.1 below it. Five faults that 1.6.5 has as well.
+
+### Fixed
+
+- **A CD track is heard to its end.** The last 1.3 seconds or so of every track were cut off:
+  the end was announced when the drive had read the last sector, not when it had been heard.
+  Many tracks end in silence, which hid it; a live album does not.
+- **A CD track is no longer skipped at the change.** Now and then the track that had just begun
+  was taken for finished as well, and the one after it came.
+- **The system's media controls show title and artist without an account.** Without Last.fm,
+  ListenBrainz or Discord they said that something plays, and not what.
+- **`os_media_control=0` leaves no empty entry.** With the media controls switched off, a player
+  without a title still stood in the system's list, with keys that did nothing.
+- **On Linux, a terminal that takes no output no longer stops the music.** In a remote session
+  that hangs, or a multiplexer that nobody reads, the next track did not start after a while,
+  and plays were counted late or not at all. Now the music goes on, what plays is counted when
+  it plays, and the media keys work. The screen catches up when the terminal is back.
 
 ## [1.7.0-dev.1] - not released
 

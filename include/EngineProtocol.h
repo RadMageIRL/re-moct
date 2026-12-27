@@ -37,8 +37,8 @@ enum class Cmd : int {
     Resume,
     Toggle,
     Stop,
-    Next,          // flag: as the two side panes do it (the queue is skipped, the row goes to the file player as it is)
-    Previous,      // flag: the same
+    Next,          // flag: as the two side panes do it (the queue is skipped). index 1: when nothing plays, the loaded disc's own list is meant
+    Previous,      // the same
     SeekTo,        // number: seconds from the start of the track
     SeekBy,        // number: seconds, signed
     SetVolume,     // number: 0 to 200 (percent; above 100 is the program's boost)
@@ -72,7 +72,7 @@ enum class Cmd : int {
     RecordStop,
     CdOpen,        // text: the drive ("F", "sr0"). Refused when there is no audio disc
     CdClose,       // flag: a track end that is waiting is forgotten too
-    CdQuietReader, // a rip is about to read the drive: playback from it ends, nothing is closed
+    CdQuietReader, // a rip is about to read the drive. text: the drive; what plays from it is stopped, everything else goes on. Without it: the open drive, playback from it ends and nothing is closed
     EpisodeMark,   // text: the file that was just started. text2: the episode's id
     EpisodeChosen, // a place in the episode was chosen by hand: no jump to a remembered one
     BookChosen,    // text: the book. The same for an audiobook
@@ -81,6 +81,14 @@ enum class Cmd : int {
     EpisodeArt,    // text: the address of the episode's picture. text2: where the show's own is kept. flag: it is the show's own
     EpisodeChapters, // text: the address of the episode's chapters
     CdOpenAgain,   // text: the drive of the loaded disc. Open it if it is not; refused when it is busy or empty (a notice says which)
+    // The CD beside the playlist (CdDeck.h). reply.code: how it went, CdOpen or CdStart in CdDisc.h
+    CdLoad,        // text: the drive (empty: the first with a disc in it). Its disc becomes the loaded one, with a list of its own; what plays goes on. flag: the old way, in the place of the playlist. code: CdOpen
+    CdCheck,       // is the loaded disc still in its drive? If not, what is there is taken over and a notice says so. code: CdOpen
+    CdForget,      // text: the drive (empty: the loaded disc's). What plays from it stops, its disc is no longer loaded. Before an eject
+    CdLook,        // text: drives with commas between them (empty: all). Which discs are in them, for the CD tracks of the playlist
+    CdPlayRow,     // index: a row of the disc's own list, from 0. What plays now is remembered (CdResume). code: CdStart
+    CdResume,      // go on with what the disc interrupted. code: CdStart
+    CdAppend,      // text: track numbers with commas between them (empty: the whole disc), to the end of the playlist. flag: in the place of the playlist. code: how many were added
 };
 
 struct Command {
@@ -105,6 +113,7 @@ struct Reply {
     std::string   message;           // empty when Ok
     bool          row_changed = false;   // Next/Previous/Play: the playlist's current row moved
     bool          started = true;        // PlayRow/PlayPath: false when the file could not be opened
+    int           code    = 0;           // what the command says about it (the Cd commands)
 };
 
 struct Status {
@@ -125,6 +134,11 @@ struct Status {
     bool          recording = false;
     std::uint64_t playlist_revision = 0;   // changes when rows are added or removed
     std::uint64_t play_generation   = 0;   // changes when a play instance begins
+    // The CD beside the playlist. A playing CD track has the path cdda:<disc ID>#NN.
+    std::string   disc_drive, disc_id;     // the loaded disc ("": none)
+    int           disc_tracks = 0;         // without a hidden one
+    bool          disc_plays  = false;     // its own list plays, and not the playlist
+    std::string   disc_waits;              // what it interrupted, and CdResume goes on with
 };
 
 // What changes between two statuses that a client has to hear about at once.
@@ -134,7 +148,8 @@ inline bool sameSituation(const Status& a, const Status& b) {
         && a.volume == b.volume && a.shuffle == b.shuffle && a.repeat == b.repeat
         && a.queue_length == b.queue_length && a.playlist_length == b.playlist_length
         && a.playlist_index == b.playlist_index && a.stream == b.stream && a.recording == b.recording
-        && a.playlist_revision == b.playlist_revision && a.play_generation == b.play_generation;
+        && a.playlist_revision == b.playlist_revision && a.play_generation == b.play_generation
+        && a.disc_drive == b.disc_drive && a.disc_id == b.disc_id && a.disc_plays == b.disc_plays && a.disc_waits == b.disc_waits;
 }
 
 namespace detail {
@@ -168,6 +183,26 @@ inline bool textOk(const std::string& t, std::string& why) {
         const unsigned char u = static_cast<unsigned char>(c);
         if (u < 0x20 || u == 0x7F) { why = "the name holds a control character"; return false; }
     }
+    return true;
+}
+// Drives by name ("F", "sr0"), or numbers of tracks: letters and digits, and commas
+// between them where more than one is allowed.
+inline bool drivesOk(const std::string& t, bool several, std::string& why) {
+    if (t.size() > (several ? 512u : 64u)) { why = "that is no drive"; return false; }
+    for (const char ch : t)
+        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || (several && ch == ','))) { why = "that is no drive"; return false; }
+    return true;
+}
+inline bool tracksOk(const std::string& t, std::string& why) {
+    why = "tracks are numbers from 0 to 99 with commas between them";
+    int digits = 0;
+    for (const char ch : t) {
+        if (ch >= '0' && ch <= '9') { if (++digits > 2) return false; }
+        else if (ch == ',' && digits > 0) digits = 0;
+        else return false;
+    }
+    if ((!t.empty() && digits == 0) || t.size() > 600) return false;
+    why.clear();
     return true;
 }
 } // namespace detail
@@ -227,10 +262,15 @@ inline bool validate(const Command& c, std::string& why) {
             if (c.index < 0 || c.index > 4) { why = "the mode is 0 to 4"; return false; }
             return true;
         case Cmd::CdOpen: case Cmd::CdOpenAgain:
-            if (!detail::textOk(c.text, why)) return false;
-            if (c.text.size() > 64) { why = "that is no drive"; return false; }
-            for (const char ch : c.text)
-                if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))) { why = "that is no drive"; return false; }
+            return detail::textOk(c.text, why) && detail::drivesOk(c.text, false, why);
+        case Cmd::CdLoad: case Cmd::CdForget: case Cmd::CdQuietReader:
+            return detail::drivesOk(c.text, false, why);
+        case Cmd::CdLook:
+            return detail::drivesOk(c.text, true, why);
+        case Cmd::CdAppend:
+            return detail::tracksOk(c.text, why);
+        case Cmd::CdPlayRow:
+            if (c.index < 0 || c.index > 1000) { why = "no such track"; return false; }
             return true;
         // A file that already plays, and an id out of a feed: they are compared and
         // kept, never opened, so only their length is a rule.
@@ -246,7 +286,7 @@ inline bool validate(const Command& c, std::string& why) {
             if (c.index < -1 || c.index > 1000000) { why = "no such row"; return false; }
             return true;
         case Cmd::SetReplayGain: case Cmd::EqEnable: case Cmd::EqReset: case Cmd::PreferDigital: case Cmd::ProbeMinted:
-        case Cmd::DeepLog: case Cmd::RecordStop: case Cmd::CdClose: case Cmd::CdQuietReader: case Cmd::EpisodeChosen: case Cmd::CdRipEnds:
+        case Cmd::DeepLog: case Cmd::RecordStop: case Cmd::CdClose: case Cmd::EpisodeChosen: case Cmd::CdRipEnds: case Cmd::CdCheck: case Cmd::CdResume:
         case Cmd::Pause: case Cmd::Resume: case Cmd::Toggle: case Cmd::Stop:
         case Cmd::Next: case Cmd::Previous: case Cmd::SetShuffle: case Cmd::ToggleMute: case Cmd::PlaylistClear:
         case Cmd::QueueClear: case Cmd::GetStatus:

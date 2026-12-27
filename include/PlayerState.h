@@ -45,6 +45,13 @@ struct PlayerState {
     bool          cd_mode = false;
     int           cd_track = CDSource::kNoTrack, cd_duration = 0;
     CdInfo        cd;
+    // The CD beside the playlist (CdDeck.h). The disc and its rows are asked for when
+    // cd_rev moved (CdSheet); this is what changes while it plays.
+    std::uint64_t cd_rev = 0;
+    bool          cd_plays = false, cd_looked = false;
+    std::uint64_t cd_row = 0;
+    CdSession     cd_waits;
+    std::vector<std::string> cd_present, cd_gone;    // disc IDs: in a drive; were in one and are not now
 
     int           sleep_minutes = 0, sleep_left = 0;
     bool          episode = false;

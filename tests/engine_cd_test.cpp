@@ -2,9 +2,11 @@
 // is defined here and nowhere else in this test): opened from an interface in
 // another place, played with nobody there, stopped and opened again, busy, empty,
 // pulled out. What a real drive does (spin-up, read errors, a stuck tray) is not
-// tested by this. Real audio manager on a muted device, both systems.
+// tested by this. Then the CD beside the playlist (CdDeck.h) as an engine owns it and
+// interfaces come and go. Real audio manager on a muted device, both systems.
 // Experimental (detachable engine, step F4). Exit 77: no audio device here.
 
+#include "CdClient.h"
 #include "Engine.h"
 #include "EngineServer.h"
 #include "LocalPlayer.h"
@@ -15,8 +17,12 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <map>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -73,9 +79,139 @@ struct NoStore : services::Store {
     void setEpisodePosition(const std::string&, double) override {} void setEpisodePlayed(const std::string&, bool) override {} void save() override {}
 };
 
+// ── The CD beside the playlist, seen from another process ────────────────────
+// The deck itself is tested in cd_deck_test. Here: that the engine owns it. The disc,
+// its list, whose turn it is and what it interrupted are there with no interface, are
+// the same for everybody, and are found again by the interface that comes back.
+static std::string tone(const std::filesystem::path& dir, const char* name, int seconds) {
+    const std::filesystem::path f = dir / name;
+    std::FILE* o = std::fopen(f.string().c_str(), "wb"); if (!o) return {};
+    const std::uint32_t rate = 44100, n = rate * static_cast<std::uint32_t>(seconds) * 4;
+    auto u32 = [&](std::uint32_t v) { std::fwrite(&v, 4, 1, o); }; auto u16 = [&](std::uint16_t v) { std::fwrite(&v, 2, 1, o); };
+    std::fwrite("RIFF", 1, 4, o); u32(36 + n); std::fwrite("WAVEfmt ", 1, 8, o); u32(16); u16(1); u16(2); u32(rate); u32(rate * 4); u16(4); u16(16); std::fwrite("data", 1, 4, o); u32(n);
+    for (std::uint32_t i = 0; i < n / 4; ++i) { const auto s = static_cast<std::int16_t>(2000 * std::sin(i * 0.03)); std::fwrite(&s, 2, 1, o); std::fwrite(&s, 2, 1, o); }
+    std::fclose(o); return f.string();
+}
+
+static void deck_beside_the_playlist(const std::string& name, const std::filesystem::path& dir) {
+    using engineproto::Result;
+    g_drive.disc = true; g_drive.busy = false; g_drive.second_disc = 0;
+    const std::string f1 = tone(dir, "one.wav", 20), f2 = tone(dir, "two.wav", 20), f3 = tone(dir, "three.wav", 20);
+    NoStore store; AudioManager am; PlaylistManager pl; am.setVolume(0.0f); am.toggleMute();
+    Engine engine(am, pl, MBLookup::computeDiscId); engine.drives = [] { return std::vector<std::string>{ "Y", "Z" }; };      // Y never answers
+    engine.installAdvancePolicy(); engine.services().attachStore(&store);
+    EngineServer server(engine, pl, "test", "remoct-x"); core::ListenResult lr; std::string why; CHECK(server.start(name, lr, why)); engine.startClock();
+    auto attach = [&] { enginelink::Link l; std::unique_ptr<RemotePlayer> r; if (enginelink::open(l, name, "test", "remoct-x", why) == enginelink::Open::Ok) { r = std::make_unique<RemotePlayer>(std::move(l)); if (!r->ready(why)) r.reset(); } return r; };
+    auto held = [&](auto f) { Engine::Guard g(engine); return f(); };
+    auto until = [&](auto p, int ms) { for (int t = 0; t < ms; t += 10) { if (p()) return true; nap(10); } return p(); };
+    auto kinds = [&](RemotePlayer& r) { std::vector<services::Notice> v; for (int i = 0; i < 12; ++i) { r.pump(); nap(10); for (auto& n : r.takeNotices()) v.push_back(n); } return v; };
+    auto count = [](const std::vector<services::Notice>& v, Kind k) { int n = 0; for (const auto& x : v) n += x.kind == k; return n; };
+    auto row = [&](RemotePlayer& r, int i) { engineproto::Command k; k.cmd = Cmd::PlayRow; k.index = i; return r.execute(k); };
+    auto say = [&](RemotePlayer& r, Cmd c, const std::string& t = {}, int index = -1, bool flag = false) { engineproto::Command k; k.cmd = c; k.text = t; k.index = index; k.flag = flag; return r.execute(k); };
+
+    auto r = attach(); CHECK(r != nullptr); if (!r) return; auto c = std::make_unique<CdClient>(*r);
+    for (const std::string& f : { f1, f2, f3 }) CHECK(r->edit().addTrack(f) != std::string::npos);
+    CHECK(row(*r, 1).result == Result::Ok && r->state() == PlaybackState::Playing); r->command(Cmd::SeekTo, 6.0);
+    // 1. A disc is loaded: nothing else happens. What plays goes on, the playlist is as it was.
+    CHECK(!c->disc().loaded() && c->rev() > 0 && !c->hasOwnList()); const std::uint64_t gen = held([&] { return am.playGeneration(); });
+    CHECK(c->load("Y", false) == CdOpen::Busy || c->load("Y", false) == CdOpen::NoDisc);
+    CHECK(c->load("Z", false) == CdOpen::Ready && c->hasOwnList() && c->disc().drive == "Z" && c->disc().tracks.size() == 3 && c->disc().model == "IMITATION DRIVE" && c->disc().leadout_frame == 150 + 675 && c->rows().size() == 3 && c->rows().at(1).path == "Z:CD Track 02");
+    CHECK(c->disc().id.size() == 28 && c->disc().id == held([&] { return engine.deck().disc().id; }) && c->disc().offsets == held([&] { return engine.deck().disc().offsets; }));
+    CHECK(r->playlist().size() == 3 && r->playlist().current() == 1 && r->state() == PlaybackState::Playing && !r->cdMode() && r->currentTrack().path == f2 && held([&] { return am.playGeneration(); }) == gen && !c->discPlays() && !c->session().valid);
+    const std::string id = c->disc().id;
+    // 2. Its words, told by one interface, are everybody's, and no reason to think of another disc.
+    auto r2 = attach(); CHECK(r2 != nullptr); if (!r2) return; CdClient c2(*r2); const std::uint64_t load = r2->cdSheet().load, rev = c2.rev();
+    { std::map<int, nowplaying::DiscTrack> t; for (int i = 1; i <= 3; ++i) t[i] = { "Song " + std::to_string(i), "Band", "Disc" }; r->setDiscTitles(t, false); }
+    CHECK(until([&] { r2->pump(); return c2.rev() != rev; }, 2000)); CHECK(c2.titles().size() == 3 && c2.titles().at(2).title == "Song 2" && c2.rows().at(1).display_title == "Band - Song 2" && r2->cdSheet().load == load && !c2.assumed());
+    // 3. The disc plays. The playlist stands still, and the engine knows what was interrupted.
+    CHECK(c->playDiscRow(1) && c->discPlays() && r->cdMode() && r->cdCurrentTrack() == 2 && r->playlist().current() == 1 && r->playlist().size() == 3); { const CdSession s = c->session(); CHECK(s.valid && s.path == f2 && s.pos >= 5.5 && s.pos < 12.0 && !s.live); }
+    CHECK(until([&] { r2->pump(); return c2.discPlays() && c2.session().valid && c2.rows().current() == 1; }, 2000));
+    CHECK(c->rowStamp() != static_cast<int>(r->playlist().current()));
+    // 4. Everybody leaves. The disc goes on in its own list, and who comes back finds both.
+    c.reset(); r.reset(); r2.reset(); CHECK(until([&] { return server.clients() == 0; }, 3000));
+    CHECK(until([&] { return held([&] { return am.cdCurrentTrack() == 3; }); }, 8000)); CHECK(held([&] { return pl.current() == 1 && pl.size() == 3; }));
+    CHECK(held([&] { const auto n = engine.services().nowPlaying(); return n.kind == nowplaying::Kind::Disc && n.title == "Song 3" && n.artist == "Band" && n.album == "Disc"; }));
+    { const engineproto::Status s = held([&] { return engine.status(); }); CHECK(s.path == cdid::make(id, 3) && s.title == "Song 3" && s.artist == "Band" && s.disc_id == id && s.disc_drive == "Z" && s.disc_tracks == 3 && s.disc_plays && s.disc_waits == f2); }
+    r = attach(); CHECK(r != nullptr); if (!r) return; c = std::make_unique<CdClient>(*r);
+    CHECK(c->discPlays() && c->hasOwnList() && c->disc().id == id && c->rows().current() == 2 && c->titles().size() == 3 && c->rows().at(2).display_title == "Band - Song 3" && c->session().path == f2 && r->playlist().current() == 1);
+    // 5. The end of the disc's list is an end. Then what it interrupted goes on, from its place.
+    CHECK(until([&] { r->pump(); return r->state() == PlaybackState::Stopped; }, 9000)); CHECK(c->session().valid && r->playlist().current() == 1);
+    CHECK(c->resumeSession().result == Result::Ok && r->currentTrack().path == f2 && !c->discPlays() && !c->session().valid); CHECK(until([&] { r->pump(); return r->positionSec() >= 5.5; }, 1500));
+    { const auto x = c->resumeSession(); CHECK(x.result == Result::Refused && x.message == "nothing waits"); }
+    // 6. Next and previous belong to what plays. When nothing does, to what the interface shows.
+    CHECK(c->playDiscRow(0)); say(*r, Cmd::Next); CHECK(r->cdCurrentTrack() == 2 && r->playlist().current() == 1); say(*r, Cmd::Previous); CHECK(r->cdCurrentTrack() == 1 && r->playlist().current() == 1);
+    r->command(Cmd::Stop); say(*r, Cmd::Next, "", 1); CHECK(c->discPlays() && r->cdCurrentTrack() == 2); r->command(Cmd::Stop); { const auto x = say(*r, Cmd::Next); CHECK(x.row_changed); } CHECK(!c->discPlays() && r->currentTrack().path == f3 && r->playlist().current() == 2);
+    // 7. Into the playlist, on purpose, behind what is there. Not twice.
+    const std::uint64_t gen2 = held([&] { return am.playGeneration(); });
+    CHECK(c->append({ 3, 1 }) == 2 && c->append({ 1 }) == 0 && r->playlist().size() == 5 && r->playlist().at(3).path == cdid::make(id, 3) && r->playlist().at(3).display_title == "Band - Song 3" && r->playlist().at(4).path == cdid::make(id, 1));
+    CHECK(held([&] { return am.playGeneration(); }) == gen2 && r->state() == PlaybackState::Playing);
+    // Words that are found later (another release was chosen) are in the playlist too.
+    { std::map<int, nowplaying::DiscTrack> t; for (int i = 1; i <= 3; ++i) t[i] = { "Tune " + std::to_string(i), "Band", "Disc" }; r->setDiscTitles(t, false); }
+    CHECK(until([&] { r->pump(); return r->playlist().at(3).display_title == "Band - Tune 3"; }, 2000)); CHECK(c->rows().at(0).display_title == "Band - Tune 1");
+    { std::map<int, nowplaying::DiscTrack> t; for (int i = 1; i <= 3; ++i) t[i] = { "Song " + std::to_string(i), "Band", "Disc" }; r->setDiscTitles(t, false); }
+    CHECK(row(*r, 4).result == Result::Ok && r->cdCurrentTrack() == 1 && !c->discPlays() && r->playlist().current() == 4);
+    CHECK(until([&] { r->pump(); return r->state() == PlaybackState::Stopped; }, 6000)); CHECK(r->playlist().current() == 4);         // the playlist's last row
+    CHECK(row(*r, 3).result == Result::Ok); CHECK(until([&] { r->pump(); return r->cdCurrentTrack() == 1; }, 6000)); CHECK(r->playlist().current() == 4 && !c->discPlays());       // from entry to entry
+    // 8. In the queue under the disc's name. A disc nobody loaded has no track to queue.
+    CHECK(say(*r, Cmd::QueueAdd, cdid::make(id, 2)).result == Result::Ok && r->playlist().queueSize() == 1 && r->playlist().queueAt(0).display_title == "Band - Song 2"); CHECK(say(*r, Cmd::QueueAdd, "cdda:AAAAAAAAAAAAAAAAAAAAAAAAAAA-#01").result == Result::Refused);
+    say(*r, Cmd::Next); CHECK(r->cdCurrentTrack() == 2 && r->playlist().queueSize() == 0 && r->playlist().current() == 4);
+    // 9. Another disc in the drive. Its tracks are never played for the first one's: the entries wait, and what plays goes on.
+    CHECK(row(*r, 0).result == Result::Ok); (void)kinds(*r); g_drive.second_disc = 1; const std::uint64_t gen3 = held([&] { return am.playGeneration(); });
+    { const auto x = row(*r, 3); CHECK(x.result == Result::Refused && x.code == static_cast<int>(CdStart::OtherDisc) && x.message.find("Disc") != std::string::npos); } CHECK(r->currentTrack().path == f1 && r->playlist().current() == 0 && held([&] { return am.playGeneration(); }) == gen3);
+    { const auto k = kinds(*r); CHECK(count(k, Kind::CdMissing) == 1 && count(k, Kind::CdGone) == 0); for (const auto& n : k) if (n.kind == Kind::CdMissing) CHECK(n.text == "Disc" && n.text2 == cdid::make(id, 3)); } CHECK(c->missing(cdid::make(id, 3)) && !c->missing(f1));
+    const std::uint64_t load9 = r->cdSheet().load; CHECK(!c->check()); CHECK(r->cdSheet().load != load9); CHECK(c->disc().loaded() && c->disc().id != id && c->rows().size() == 3 && c->titles().empty() && c->rows().at(0).display_title.find("Song") == std::string::npos); { const auto k = kinds(*r); CHECK(count(k, Kind::CdSwapped) == 1); }
+    CHECK(r->playlist().size() == 5 && r->currentTrack().path == f1);
+    // The first disc again: found when it is asked for by name, also after somebody has looked into the drives.
+    c->lookInto({ "Y", "Z" }); CHECK(c->missing(cdid::make(id, 3)));
+    g_drive.second_disc = 0; CHECK(row(*r, 3).result == Result::Ok && r->cdCurrentTrack() == 3 && r->playlist().current() == 3); CHECK(!c->missing(cdid::make(id, 3)));
+    // Changed while its rows are on the screen: the row is not played from the new disc, which is shown instead.
+    CHECK(c->load("Z", false) == CdOpen::Ready && c->disc().id == id && row(*r, 0).result == Result::Ok); (void)kinds(*r); g_drive.second_disc = 1; CHECK(!c->playDiscRow(1));
+    CHECK(c->disc().id != id && c->hasOwnList() && !c->discPlays() && r->state() == PlaybackState::Playing && r->currentTrack().path == f1); { const auto k = kinds(*r); CHECK(count(k, Kind::CdSwapped) == 1); }
+    // Taken out: asked, it is gone, and the playlist keeps its entries.
+    g_drive.disc = false; CHECK(!c->check() && !c->disc().loaded() && !c->hasOwnList() && r->playlist().size() == 5 && r->state() == PlaybackState::Playing); { const auto k = kinds(*r); CHECK(count(k, Kind::CdGone) == 1); }
+    g_drive.disc = true; g_drive.second_disc = 0;
+    // 10. A rip takes the drive for itself. Music from elsewhere goes on; the drive is refused, even to a media key.
+    CHECK(c->load("Z", false) == CdOpen::Ready && c->disc().id == id && c->titles().size() >= 2);          // the entries brought their words along
+    CHECK(row(*r, 0).result == Result::Ok); const std::uint64_t gen4 = held([&] { return am.playGeneration(); }); r->quietReader("Z"); CHECK(r->state() == PlaybackState::Playing && r->currentTrack().path == f1 && held([&] { return am.playGeneration(); }) == gen4);
+    { const int reads = g_drive.reads, opens = g_drive.opens; CHECK(!c->playDiscRow(0) && row(*r, 3).code == static_cast<int>(CdStart::Busy) && !c->check() && c->load("Z", false) == CdOpen::Busy); CHECK(g_drive.reads == reads && g_drive.opens == opens); } CHECK(r->state() == PlaybackState::Playing && r->currentTrack().path == f1 && c->disc().id == id);
+    { const auto k = kinds(*r); CHECK(count(k, Kind::CdBusy) >= 2 && count(k, Kind::CdGone) == 0); } r->ripEnds(); CHECK(c->playDiscRow(0) && c->discPlays());
+    r->quietReader("Z"); CHECK(r->state() == PlaybackState::Stopped && c->session().path == f1); r->ripEnds();             // the disc itself played: it stops
+    // 11. Let go before an eject: only what plays from that drive stops.
+    CHECK(c->playDiscRow(0)); c->forgetDrive("Z"); CHECK(r->state() == PlaybackState::Stopped && !c->disc().loaded() && c->rows().empty() && r->playlist().size() == 5 && c->missing(cdid::make(id, 1)));
+    CHECK(row(*r, 0).result == Result::Ok && c->load("", false) == CdOpen::Ready && c->disc().drive == "Z"); c->forgetDrive("Z"); CHECK(r->state() == PlaybackState::Playing);
+    // 12. Pulled out while its list plays, with nobody there. Silence, the entries stay, and the way back is kept.
+    CHECK(c->load("Z", false) == CdOpen::Ready && c->playDiscRow(0)); c.reset(); r.reset(); nap(200); g_drive.disc = false;
+    CHECK(until([&] { return held([&] { return !am.cdMode() && !engine.deck().disc().loaded(); }); }, 12000)); CHECK(held([&] { return pl.size() == 5 && am.state() == PlaybackState::Stopped && engine.deck().session().path == f1; }));
+    r = attach(); CHECK(r != nullptr); if (!r) return; c = std::make_unique<CdClient>(*r); CHECK(c->session().valid && !c->disc().loaded() && c->missing(cdid::make(id, 1)));
+    CHECK(c->load("Z", false) == CdOpen::NoDisc); g_drive.disc = true; CHECK(c->resumeSession().result == Result::Ok && r->currentTrack().path == f1);
+    // A track by its address, in the place of the playlist. Refused, it empties nothing.
+    CHECK(say(*r, Cmd::Play, cdid::make(id, 2), -1, true).result == Result::Refused && r->playlist().size() == 5 && r->state() == PlaybackState::Playing);
+    CHECK(c->load("Z", false) == CdOpen::Ready && say(*r, Cmd::Play, cdid::make(id, 2), -1, true).result == Result::Ok && r->playlist().size() == 1 && r->cdCurrentTrack() == 2 && !c->discPlays());
+    // 13. In the place of the playlist, on purpose: what was in it stops, with one command.
+    CHECK(c->load("Z", false) == CdOpen::Ready && c->append({}, true) == 3 && r->playlist().size() == 3 && r->playlist().at(0).path == cdid::make(id, 1) && r->state() == PlaybackState::Stopped);
+    // A drive that is in use changes nothing.
+    r->quietReader("Z"); CHECK(c->load("Z", true) == CdOpen::Busy && r->playlist().size() == 3); r->ripEnds();
+    // 14. The old way, when somebody has set it: the disc is the playlist, and has no list of its own.
+    CHECK(c->load("Z", true) == CdOpen::Ready && c->disc().in_playlist && !c->hasOwnList() && r->playlist().size() == 3 && r->playlist().at(0).path == "Z:CD Track 01" && c->rows().size() == 3 && !c->playDiscRow(0));
+    CHECK(row(*r, 0).result == Result::Ok && !c->discPlays() && r->cdCurrentTrack() == 1); CHECK(until([&] { r->pump(); return r->playlist().current() == 1 && r->cdCurrentTrack() == 2; }, 6000));
+    // 15. The playlist is emptied: what waited in it is forgotten.
+    r->command(Cmd::Stop); CHECK(c->load("Z", false) == CdOpen::Ready); r->edit().clear(); r->edit().addTrack(f1); CHECK(row(*r, 0).result == Result::Ok && c->playDiscRow(0) && c->session().valid); r->edit().clear(); CHECK(!c->session().valid && c->discPlays());
+    // 16. Repeat-one in the disc's list: the same track again, and the scrobbler is told that it is a new pass.
+    { const auto was = held([&] { pl.setRepeat(RepeatMode::One); return engine.services().replays(); }); CHECK(c->playDiscRow(1)); CHECK(until([&] { return held([&] { return engine.services().replays(); }) > was; }, 6000)); r->pump(); CHECK(r->cdCurrentTrack() == 2 && c->discPlays()); held([&] { pl.setRepeat(RepeatMode::Off); return 0; }); }
+    // A file ends, and a track of the CD waits in the queue: it comes next.
+    { r->edit().clear(); r->edit().addTrack(tone(dir, "short.wav", 2)); r->edit().addTrack(f1); CHECK(say(*r, Cmd::QueueAdd, cdid::make(id, 2)).result == Result::Ok && row(*r, 0).result == Result::Ok && !r->cdMode());
+      CHECK(until([&] { r->pump(); return r->cdCurrentTrack() == 2; }, 6000)); CHECK(r->playlist().queueSize() == 0 && !c->discPlays() && r->playlist().current() == 0);
+      CHECK(c->load("Z", false) == CdOpen::Ready); }
+    // 17. What was interrupted can not be played any more: that is said.
+    { const std::string g = tone(dir, "gone.wav", 5); r->edit().clear(); r->edit().addTrack(g); CHECK(row(*r, 0).result == Result::Ok && c->playDiscRow(0) && c->session().path == g); std::error_code ec; std::filesystem::rename(dir / "gone.wav", dir / "away.wav", ec);
+      if (!ec) { const auto x = c->resumeSession(); CHECK(x.result == Result::Refused && !x.message.empty()); } }
+    std::printf("beside the playlist: plays counted %zu\n", held([&] { return store.plays.size(); }));
+    c.reset(); r.reset(); server.stop(); engine.stopClock(); Engine::Guard g(engine); am.stop();
+}
+
 int main() {
 #ifdef _WIN32
-    const int pid = _getpid();
+    const int pid = _getpid(); const auto dir = std::filesystem::temp_directory_path() / ("remoct_engine_cd_" + std::to_string(pid)); std::filesystem::create_directories(dir);
 #else
     const int pid = static_cast<int>(::getpid());
     const auto dir = std::filesystem::temp_directory_path() / ("remoct_engine_cd_" + std::to_string(pid)); std::filesystem::create_directories(dir); std::filesystem::permissions(dir, std::filesystem::perms::owner_all); ::setenv("XDG_RUNTIME_DIR", dir.string().c_str(), 1);
@@ -136,6 +272,7 @@ int main() {
         std::printf("plays counted: %zu, the drive was opened %d times\n", held([&] { return store.plays.size(); }), g_drive.opens.load());
         r.reset(); server.stop(); engine.stopClock(); Engine::Guard g(engine); am.stop();
     }
+    deck_beside_the_playlist(name + "-b", dir);
 #ifndef _WIN32
     std::error_code ec; std::filesystem::remove_all(dir, ec);
 #endif

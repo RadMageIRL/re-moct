@@ -79,7 +79,7 @@ static void test_commands() {
         Cmd c; CHECK(cmdOf(n.name, c) && c == n.cmd && std::string(nameOf(n.cmd)) == n.name);
         for (const CmdName& m : kCmdNames) CHECK(&n == &m || std::string(n.name) != m.name);
     }
-    CHECK(sizeof(kCmdNames) / sizeof(kCmdNames[0]) == 48);                     // one for every command of the protocol
+    CHECK(sizeof(kCmdNames) / sizeof(kCmdNames[0]) == static_cast<std::size_t>(Cmd::CdAppend));                     // one for every command of the protocol
     { Cmd c; CHECK(!cmdOf("", c) && !cmdOf("Play", c) && !cmdOf("play ", c) && !cmdOf("shutdown", c)); }
     CHECK(std::string(nameOf(static_cast<Cmd>(9999))).empty());
 

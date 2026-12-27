@@ -4,6 +4,7 @@
 
 #include "CuePath.h"
 #include "EngineLink.h"
+#include "PlayerWire.h"
 #include "StringUtils.h"
 
 #include <chrono>
@@ -21,7 +22,7 @@ namespace {
 using engineproto::Cmd; using engineproto::Command; using engineproto::Reply; using engineproto::Result; using engineproto::Status;
 
 const char* const kWords[] = { "status", "play", "pause", "resume", "toggle", "stop", "next", "prev", "previous",
-                               "volume", "seek", "shuffle", "repeat", "queue", "sleep", "mute", "shutdown", "attach" };
+                               "volume", "seek", "shuffle", "repeat", "queue", "sleep", "mute", "cd", "shutdown", "attach" };
 
 void say(const std::string& s)  { std::fwrite(s.data(), 1, s.size(), stdout); std::fputc('\n', stdout); }
 void fail(const std::string& s) { std::fprintf(stderr, "remoct-x: %s\n", s.c_str()); }
@@ -30,7 +31,7 @@ void fail(const std::string& s) { std::fprintf(stderr, "remoct-x: %s\n", s.c_str
 // working folder is not this one, so a path is made whole here. An address
 // stays as it is. A cue track keeps its "#cue=NN".
 std::string whole(const std::string& arg) {
-    if (isStreamPath(arg)) return arg;
+    if (isStreamPath(arg) || cdid::isPath(arg)) return arg;
     std::string file = arg, tail;
     if (cue::isCuePath(arg)) {
         const auto at = arg.rfind("#cue=");
@@ -95,15 +96,16 @@ int open(Link& l, const std::string& endpoint, const std::string& version) {
     return kTimeout;
 }
 
-// One engine command and its reply. The exit code.
-int ask(Link& l, Command c, Reply* out = nullptr) {
+// One engine command and its reply. The exit code. A CD drive may have to wake up
+// first: its commands get more time.
+int ask(Link& l, Command c, Reply* out = nullptr, int wait_ms = 5000) {
     c.id = ++l.next_id;
     std::string why;
     if (!engineproto::validate(c, why)) { fail(why); return kUsage; }       // said here, before the engine has to
     if (dry_run) return kOk;                                                // only the rules were wanted
     if (!l.send(enginewire::encode(c))) { fail("the engine closed the connection"); return kTimeout; }
     for (;;) {
-        const std::string t = l.next(5000);
+        const std::string t = l.next(wait_ms);
         if (t.empty()) { fail(l.ended ? "the engine closed the connection" : "the engine did not answer in time"); return kTimeout; }
         const std::string kind = enginewire::kindOf(t);
         if (kind == "bye") { std::string left; enginewire::decodeBye(t, left, why); fail("the engine ended the connection: " + left); return kRefused; }
@@ -146,6 +148,21 @@ int getList(Link& l, const char* what, std::vector<enginewire::Row>& rows) {
         for (auto& r : part.rows) rows.push_back(std::move(r));
         from += static_cast<int>(part.rows.size());
         if (part.rows.empty() || from >= part.total) return kOk;
+    }
+}
+
+constexpr int kDriveMs = 30000;
+
+// The CD beside the playlist, as the engine has it.
+int getDisc(Link& l, CdSheet& out) {
+    if (dry_run) return kNoEngine;
+    const std::uint64_t id = ++l.next_id;
+    if (!l.send(playerwire::askPlain("cd_sheet", id))) { fail("the engine closed the connection"); return kTimeout; }
+    for (;;) {
+        const std::string t = l.next(5000);
+        if (t.empty()) { fail(l.ended ? "the engine closed the connection" : "the engine did not answer in time"); return kTimeout; }
+        std::uint64_t got = 0; std::string why;
+        if (enginewire::kindOf(t) == "cd" && playerwire::decodeSheet(t, out, got, why) && got == id) return kOk;
     }
 }
 
@@ -199,6 +216,13 @@ const char* usage() {
         "  queue list [--json]          the playlist; > marks the current row\n"
         "  queue remove N               the row numbered N in the list\n"
         "  queue clear                  queue save FILE (.m3u .m3u8 .pls .xspf)\n"
+        "  cd load [DRIVE]              read the disc in a drive (D, sr0). It gets a list of its own; the\n"
+        "                               playlist and what plays stay as they are\n"
+        "  cd list [--json]             its tracks; > marks the one that plays from that list\n"
+        "  cd play [N]                  play the disc, from its track N\n"
+        "  cd add [N...]                add those tracks, or all, to the end of the playlist\n"
+        "  cd resume                    go on with what the disc interrupted\n"
+        "  cd unload                    let the disc go (nothing is ejected)\n"
         "  sleep MINUTES                stop after that long (0: no sleep timer)\n"
         "  mute                         sound off or on again\n"
         "  shutdown                     end the engine in order\n"
@@ -232,7 +256,7 @@ int run(int argc, char** argv, const std::string& endpoint, const std::string& v
     if ((word == "pause" || word == "resume" || word == "toggle" || word == "stop" || word == "next" || word == "prev" ||
          word == "previous" || word == "shutdown" || word == "mute" || word == "status") && a.size() != 1)
         return usageError("'" + word + "' takes no value");
-    if (json && word != "status" && !(word == "queue" && arg(1) == "list")) return usageError("--json goes with status and with queue list");
+    if (json && word != "status" && !((word == "queue" || word == "cd") && arg(1) == "list")) return usageError("--json goes with status, queue list and cd list");
 
     if (word == "status") {
         todo = [json](Link& l) {
@@ -254,6 +278,7 @@ int run(int argc, char** argv, const std::string& endpoint, const std::string& v
             line += "  playlist " + std::to_string(s.playlist_length ? s.playlist_index + 1 : 0) + "/" + std::to_string(s.playlist_length);
             if (s.queue_length) line += "  next up " + std::to_string(s.queue_length);
             if (s.recording) line += "  recording";
+            if (!s.disc_drive.empty()) line += "  CD in " + s.disc_drive + (s.disc_plays ? " (plays from its own list)" : "");
             say(line);
             return static_cast<int>(kOk);
         };
@@ -265,6 +290,7 @@ int run(int argc, char** argv, const std::string& endpoint, const std::string& v
             if (const int rc = getStatus(l, s, clients); rc != kOk) return rc;
             if (s.state == "paused")  return ask(l, { Cmd::Resume, "" });
             if (s.state == "playing") return static_cast<int>(kOk);
+            if (!s.disc_waits.empty()) return ask(l, { Cmd::CdResume, "" }, nullptr, kDriveMs);      // what a CD interrupted
             if (s.playlist_length == 0) { fail("the playlist is empty"); return static_cast<int>(kRefused); }
             Command c{ Cmd::PlayRow, "" }; c.index = s.playlist_index;
             return ask(l, c);
@@ -356,6 +382,86 @@ int run(int argc, char** argv, const std::string& endpoint, const std::string& v
             const std::string file = whole(a[2]);
             todo = [file](Link& l) { return request(l, "queue_save", file); };
         } else return usageError("queue takes add, next, list, remove, clear or save");
+    } else if (word == "cd") {
+        const std::string sub = arg(1);
+        auto drive = [](std::string d) {                      // "D:", "D:\\" and "/dev/sr0" are drives too
+            if (d.rfind("/dev/", 0) == 0) d.erase(0, 5);
+            while (!d.empty() && (d.back() == '\\' || d.back() == '/' || d.back() == ':')) d.pop_back();
+            if (d.size() == 1 && d[0] >= 'a' && d[0] <= 'z') d[0] = static_cast<char>(d[0] - 'a' + 'A');
+            return d;
+        };
+        auto slow = [&](Command c) { todo = [c](Link& l) { return ask(l, c, nullptr, kDriveMs); }; };
+        if (sub == "load") {
+            if (a.size() > 3) return usageError("cd load takes one drive");
+            const std::string d = drive(arg(2));
+            if (a.size() == 3 && d.empty()) return usageError("cd load takes a drive: D, or sr0");
+            const Command c{ Cmd::CdLoad, d };
+            todo = [c](Link& l) {
+                if (const int rc = ask(l, c, nullptr, kDriveMs); rc != kOk || dry_run) return rc;
+                CdSheet s;
+                if (const int rc = getDisc(l, s); rc != kOk) return rc;
+                say("CD in " + s.disc.drive + ": " + std::to_string(s.disc.tracks.size()) + " tracks");
+                return static_cast<int>(kOk);
+            };
+        } else if (sub == "list") {
+            if (a.size() != 2) return usageError("cd list takes no value");
+            todo = [json](Link& l) {
+                CdSheet s; Status st; int clients = -1;
+                if (const int rc = getDisc(l, s); rc != kOk) return rc;
+                if (!s.disc.loaded()) { fail("no CD is loaded"); return static_cast<int>(kRefused); }
+                if (const int rc = getStatus(l, st, clients); rc != kOk) return rc;
+                nlohmann::json out = nlohmann::json::array();
+                auto row = [&](int n, const std::string& title, int secs) {
+                    const std::string path = cdid::make(s.disc.id, n);
+                    const bool cur = st.disc_plays && st.state != "stopped" && st.path == path;
+                    if (json) { out.push_back({ {"n", n}, {"path", path}, {"title", title}, {"duration", secs}, {"current", cur} }); return; }
+                    char head[32]; std::snprintf(head, sizeof head, "%c%3d. ", cur ? '>' : ' ', n);
+                    say(head + title + "  [" + clock(secs) + "]");
+                };
+                auto title = [&](int n) {
+                    const auto it = s.titles.find(n);
+                    if (it == s.titles.end() || it->second.title.empty()) { char b[24]; std::snprintf(b, sizeof b, "CD Track %02d", n); return std::string(b); }
+                    return it->second.artist.empty() ? it->second.title : it->second.artist + " - " + it->second.title;
+                };
+                if (s.disc.hidden_sec > 0) row(0, title(0), s.disc.hidden_sec);
+                for (const auto& t : s.disc.tracks) row(t.number, title(t.number), t.duration_sec);
+                if (json) say(out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+                return static_cast<int>(kOk);
+            };
+        } else if (sub == "play") {
+            long n = -1;
+            if (a.size() > 3 || (a.size() == 3 && (!wholeNumber(a[2], n) || n > 99))) return usageError("cd play takes the number of a track, as cd list shows it");
+            todo = [n](Link& l) {
+                CdSheet s;
+                if (const int rc = getDisc(l, s); rc != kOk) return rc;
+                if (!s.disc.loaded()) { fail("no CD is loaded"); return static_cast<int>(kRefused); }
+                Command c{ Cmd::CdPlayRow, "" };
+                for (std::size_t i = 0; i < s.rows.size() && c.index < 0; ++i)
+                    if (cdTrackNumber(s.rows[i].path) == (n < 0 ? s.disc.tracks.front().number : static_cast<int>(n))) c.index = static_cast<int>(i);
+                if (c.index < 0) { fail(s.rows.empty() ? "this disc was loaded into the playlist; play its rows there" : "no such track on this disc"); return static_cast<int>(kRefused); }
+                return ask(l, c, nullptr, kDriveMs);
+            };
+        } else if (sub == "add") {
+            std::string t;
+            for (std::size_t i = 2; i < a.size(); ++i) {
+                long n = 0;
+                if (!wholeNumber(a[i], n) || n > 99) return usageError("cd add takes numbers of tracks, as cd list shows them");
+                t += (t.empty() ? "" : ",") + std::to_string(n);
+            }
+            const Command c{ Cmd::CdAppend, t };
+            todo = [c](Link& l) {
+                Reply r;
+                if (const int rc = ask(l, c, &r); rc != kOk || dry_run) return rc;
+                say(std::to_string(r.code) + (r.code == 1 ? " track added" : " tracks added"));
+                return static_cast<int>(kOk);
+            };
+        } else if (sub == "resume") {
+            if (a.size() != 2) return usageError("cd resume takes no value");
+            slow({ Cmd::CdResume, "" });
+        } else if (sub == "unload") {
+            if (a.size() != 2) return usageError("cd unload takes no value");
+            slow({ Cmd::CdForget, "" });
+        } else return usageError("cd takes load, list, play, add, resume or unload");
     } else return usageError("unknown command '" + word + "'");
 
     // A value the engine's own rules refuse (a volume of 500) is a wrong call too,

@@ -24,6 +24,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 
@@ -52,7 +53,8 @@ public:
     // Whoever moves the current row for a reason that is no start says so to the
     // play-count trigger; that is done here and not left to the callers.
     void removeAt(std::size_t index) override { ++edits_; pl_.removeAt(index); services_.rowMoved(); }
-    void clear() override                     { ++edits_; pl_.clear(); }
+    void clear() override                     { ++edits_; pl_.clear(); if (on_clear) on_clear(); }
+    std::function<void()> on_clear;           // set by the engine
     // As before, that the current row may shift is not said to the trigger.
     void removeRows(const std::vector<std::size_t>& rows) override {
         ++edits_;
@@ -68,6 +70,13 @@ public:
     void moveDown(std::size_t index) override { ++edits_; pl_.moveDown(index); services_.rowMoved(); }
     void cycleSort() override                 { ++edits_; pl_.cycleSort();     services_.rowMoved(); }
     void setDisplayTitle(std::size_t index, const std::string& title) override { ++edits_; pl_.setDisplayTitle(index, title); }
+
+    bool replacePath(const std::string& path, const std::string& file) override {
+        ++edits_;
+        const bool done = pl_.replacePath(path, file);
+        if (done) audio_.clearNext();         // what was armed may have been the old entry
+        return done;
+    }
 
     // Queued: whatever was armed behind the playing track is dropped, so that a
     // crossfade can not pass the queue by and play the wrong track.

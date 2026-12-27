@@ -41,6 +41,7 @@
 // sleep timer, play counts. Moving those here, one at a time, goes on.
 
 #include "AudioManager.h"
+#include "CdDeck.h"
 #include "EngineProtocol.h"
 #include "Integrations.h"        // Facts and StationCover only: the engine calls it through the three functions below
 #include "PlaybackServices.h"
@@ -60,7 +61,9 @@ class PlaylistManager;
 
 class Engine {
 public:
-    Engine(AudioManager& audio, PlaylistManager& playlist);
+    // disc_id: the disc ID of a table of contents (MBLookup::computeDiscId), handed in
+    // so that a test needs no network code. Without it no disc has an identity.
+    Engine(AudioManager& audio, PlaylistManager& playlist, CdDeck::IdFn disc_id = nullptr);
     ~Engine();                                   // stops the clock
     Engine(const Engine&)            = delete;
     Engine& operator=(const Engine&) = delete;
@@ -99,9 +102,22 @@ public:
     Integrations::Facts facts() const;                      // the caller holds the lock
     // From the integrations' thread: the cover for the recorder's current cut. Takes the lock.
     void recorderArt(const std::string& raw_now_playing, const std::vector<std::uint8_t>& bytes);
-    // The disc of `drive` was closed by a stop: open it for a play, a rip or a
-    // lookup. True: it is open. On false a notice says why, and when the tray is
-    // known to be empty the disc's rows are gone. May take most of a second.
+    // ── The CD beside the playlist (CdDeck.h) ───────────────────────────────
+    // The deck is the engine's: the loaded disc, its list, whose turn it is and what
+    // the disc interrupted are there whether or not an interface is. Interfaces see
+    // it through PlayerPort and change it with the Cd commands.
+    CdDeck&       deck()       { return deck_; }
+    const CdDeck& deck() const { return deck_; }
+    // The machine's optical drives (OpticalDrives.h). Unset: none is ever looked for.
+    std::function<std::vector<std::string>()> drives;
+    // The loaded disc as an interface shows it. Its number moves when any of it does.
+    const CdSheet& cdSheet();
+    std::uint64_t  cdRevision() const { return cd_rev_; }
+    // The words of the loaded disc, found by whoever looked them up: for what is
+    // scrobbled, for the rows of the disc and for its entries in the playlist.
+    void setDiscTitles(std::map<int, nowplaying::DiscTrack> titles, bool assumed);
+    // The disc of `drive` was closed by a stop: open it (Cmd::CdOpenAgain). On false
+    // a notice says why, and when the tray is known to be empty the disc is gone.
     bool openAgain(const std::string& drive);
     // A rip owns the drive (Cmd::CdQuietReader to Cmd::CdRipEnds).
     bool ripActive() const { return rip_active_; }
@@ -172,8 +188,16 @@ public:
 private:
     void onPreloadNext();                        // after a crossfade swap: account for what it consumed
     void onTrackEnd();                           // a track ended: account, or start the next
-    void playPath(const std::string& path);
-    bool startRow(const std::string& path, engineproto::Reply& r);   // a playlist or queue row, CD rows through openAgain
+    // Start what a row of the playlist or the queue names. by_name: somebody chose
+    // just this one, so a CD track whose disc is not known to be anywhere is looked for.
+    void start(const std::string& path, engineproto::Reply& r, bool by_name);
+    void startRow(std::size_t row, engineproto::Reply& r);           // select it and start it
+    cdid::Note discNote(int track) const;                            // what is known of a track of the loaded disc
+    // Why something from a CD does not play: into the reply, and to everybody as a notice.
+    void sayCd(CdDeck::Start s, const std::string& path, engineproto::Reply& r);
+    void afterDiscRow(CdDeck::Start s, engineproto::Reply& r);
+    engineproto::Reply cd(const engineproto::Command& c);            // the Cd commands
+    void onDiscChanged();
     void playNamed(const std::string& text, engineproto::Reply& r, bool start);
     void queueNamed(const std::string& text, engineproto::Reply& r);
     std::mutex                       q_mtx_;          // only for the command queue, never held with work
@@ -189,8 +213,13 @@ private:
     PlaybackServices services_;
     PlaylistEdit     edit_;
     std::vector<AudioManager::DeviceInfo> devices_;    // the last list given
+    CdDeck           deck_;
+    CdSheet          cd_sheet_;
+    std::uint64_t    cd_load_ = 0;
+    std::uint64_t    cd_rev_ = 1;                 // never 0: that is "nothing seen yet"
     bool             rip_active_ = false;
-    void dropDisc(const std::string& drive, bool while_playing);       // its rows, its place in the queue, and word of it
+    std::string      rip_drive_;                  // the drive the rip reads: refused to everybody else
+    void dropDisc(const std::string& drive, bool while_playing);       // it is gone: its list, the rows of a disc loaded the old way, and word of it
     std::chrono::steady_clock::time_point last_services_at_ {};
 
     // UI-thread mirrors no more: the engine owns what is armed (see NextArm.h

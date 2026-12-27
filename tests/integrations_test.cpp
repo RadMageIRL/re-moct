@@ -166,11 +166,21 @@ static void theKeys() {
     while (std::chrono::steady_clock::now() - drag < std::chrono::milliseconds(900)) { r.card.press(C::SeekToAbs, 20.0 + ++moves); r.look(); r.passes(1); }
     std::this_thread::sleep_for(std::chrono::milliseconds(120)); r.look(); r.passes(3);
     { const std::size_t n = r.takePosted().size(); std::printf("a slider dragged for 900 ms: %d moves, %d seeks\n", moves, (int)n); CHECK(n >= 1 && n <= 11 && (moves < 15 || (int)n < moves)); }
-    // While a rip owns the drive the keys do nothing, and nothing is made up for later.
-    r.f.rip_active = true; r.look(); r.passes(2); r.card.press(C::Next); r.passes(3);
+    // While a rip owns a drive the keys work: the engine refuses that drive alone.
+    r.f.rip_active = true; r.look(); r.passes(2); r.card.press(C::Next); r.passes(3); { const auto p = r.takePosted(); CHECK(p.size() == 1 && p[0].cmd == Cmd::Next); }
     r.f.rip_active = false; r.look(); r.passes(3); CHECK(r.takePosted().empty());
     // Switched off: the keys do nothing.
     r.f.media_on = false; r.look(); r.passes(2); r.card.press(C::Next); r.passes(3); CHECK(r.takePosted().empty());
+}
+
+// A source without a title: the title of the one before it is not its own.
+static void withoutATitle() {
+    Rig r; r.f.media_on = true;
+    r.file("/a.flac", "A", "One", "", 1); r.look(); CHECK(until([&] { return r.card.count() == 1; }));
+    r.stationOn(""); r.f.row = 1; r.look(); CHECK(until([&] { return r.card.cleared() == 1; }));
+    r.stationOn("B - Song"); r.look(); CHECK(until([&] { return r.card.count() == 2 && r.card.back().title == "Song"; }));
+    r.stationOn("Advertisement"); r.look(); r.passes(4); CHECK(r.card.cleared() == 1 && r.card.count() == 2);      // between two songs the last one stays
+    r.stationOn(""); r.f.row = 2; r.look(); CHECK(until([&] { return r.card.cleared() == 2; }));                       // another station
 }
 
 static void theStation() {
@@ -267,7 +277,7 @@ static void neverWaits() {
 }
 
 int main() {
-    theCard(); theKeys(); theStation(); discordClock(); discord(); neverWaits();
+    theCard(); withoutATitle(); theKeys(); theStation(); discordClock(); discord(); neverWaits();
     { Integrations::Ways w; FakeCard c; FakePipe p; w.media = &c; w.discord_ipc = &p; w.logo = [] { return Bytes{}; }; Integrations i(std::move(w)); i.stop(); i.start(); i.start(); i.stop(); i.stop(); i.start(); }   // ends in any order
     CHECK(g_real.load() == 0);
     if (g_fail == 0) std::printf("integrations_test: ALL PASS (%d checks)\n", g_checks);

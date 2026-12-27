@@ -33,6 +33,11 @@ done
 chmod 755 "$pkg/bin/remoct"
 find "$pkg" -type f ! -path "$pkg/bin/remoct" -exec chmod 644 {} +
 find "$pkg" -type d -exec chmod 755 {} +
+# A Windows drive under /mnt takes no rights: every file would go out as 777, as in 1.6.5.
+[ -z "$(find "$pkg" ! -type l -perm /022 -print -quit)" ] || {
+  echo "$out does not keep file rights; use a folder of the Linux file system" >&2
+  exit 1
+}
 
 # The packages that own the libraries the program asks for, plus the ones it opens while
 # running: the two sound systems, and the certificates for https.

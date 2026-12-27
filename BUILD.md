@@ -171,8 +171,39 @@ tools/package-linux.sh <output folder>
 
 It configures with `-DCMAKE_BUILD_TYPE=Release -DREMOCT_BUILD_TESTS=OFF`, installs into
 the package folder, adds the licenses and an `INSTALL.txt` with the packages the program
-needs, and writes the archive and its SHA-256. The program uses the system's shared
-libraries, so it runs where those have the same versions as on Debian 13.
+needs, and writes the archive, its SHA-256 and a `.buildinfo` with the compiler and library
+versions. The program uses the system's shared libraries, so it runs where those have the
+same versions as on Debian 13.
+
+The same source and the same package versions produce the same archive, byte for byte. The
+files in it carry the date of the commit. When building from a source tree without git, set
+`SOURCE_DATE_EPOCH`.
+
+### Linux on ARM
+
+The source is the same for every architecture. On an ARM system, the script names the archive
+after it:
+
+| Archive | Debian | Processor |
+|---|---|---|
+| `...-linux-aarch64-debian13.tar.gz` | `arm64` | ARMv8-A, 64-bit |
+| `...-linux-armhf-debian13.tar.gz` | `armhf` | ARMv7 with hardware floating point |
+
+ARMv6 (Raspberry Pi 1 and Zero) is not supported: Debian's `armhf` does not run on it.
+
+To cross-compile on Debian 13 x86_64, add the architecture and install the same packages as
+above for it, with the compiler:
+
+```bash
+sudo dpkg --add-architecture arm64 && sudo apt update
+sudo apt install g++-aarch64-linux-gnu libflac-dev:arm64 ...
+cmake -S . -B build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DREMOCT_BUILD_TESTS=OFF \
+      -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+      -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++
+```
+
+For 32-bit ARM, use `armhf`, `g++-arm-linux-gnueabihf`, `armv7l` and the
+`arm-linux-gnueabihf-` compilers. `.github/workflows/ci.yml` has the full package list.
 
 ### The application icon
 

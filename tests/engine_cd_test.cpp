@@ -42,6 +42,7 @@ static void nap(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(
 // ── The imitation ────────────────────────────────────────────────────────────
 struct Drive {
     std::atomic<bool> busy { false }, disc { true }; std::atomic<int> opens { 0 }, reads { 0 }, busy_for { 0 }; std::atomic<int> second_disc { 0 };
+    std::atomic<std::uint32_t> watched { 0 }; std::atomic<bool> read_there { false };      // did a read begin at this sector?
 } g_drive;
 static void msf(core::CdTocEntry& e, std::uint32_t f) { e.msf[0] = static_cast<std::uint8_t>(f / 4500); e.msf[1] = static_cast<std::uint8_t>(f % 4500 / 75); e.msf[2] = static_cast<std::uint8_t>(f % 75); }
 struct Device : core::ICdDevice {
@@ -55,7 +56,7 @@ struct Device : core::ICdDevice {
     }
     bool lastSessionFirstTrack(std::uint8_t& o) override { o = 1; return true; }
     bool readRaw(std::uint32_t lba, std::uint32_t n, bool, void* out, std::size_t size, std::size_t& got) override {
-        ++g_drive.reads; if (!g_drive.disc) return false;
+        ++g_drive.reads; if (lba == g_drive.watched) g_drive.read_there = true; if (!g_drive.disc) return false;
         auto* p = static_cast<std::int16_t*>(out); for (std::size_t i = 0; i < static_cast<std::size_t>(n) * 1176 && i * 2 < size; ++i) p[i] = static_cast<std::int16_t>(3000 * std::sin(static_cast<double>(lba * 588 + i / 2) * 0.05));
         got = size; return true;
     }
@@ -251,7 +252,10 @@ int main() {
         // 3. A row of the loaded disc, after the stop: opened again, and said so once to each.
         auto r2 = attach(); CHECK(r2 != nullptr); const int before = g_drive.opens;
         CHECK(row(*r, 1).result == engineproto::Result::Ok && r->cdCurrentTrack() == 2 && g_drive.opens == before + 1); CHECK(has(kinds(*r), Kind::CdOpenedAgain) == 1 && has(kinds(*r2), Kind::CdOpenedAgain) == 1);
-        r->command(Cmd::Pause); CHECK(r->state() == PlaybackState::Paused && r->cdSource().paused()); r->command(Cmd::Resume); r->command(Cmd::SeekTo, 2.0); CHECK(until([&] { r->pump(); return r->cdPositionSec() == 2; }, 900));
+        r->command(Cmd::Pause); CHECK(r->state() == PlaybackState::Paused && r->cdSource().paused()); r->command(Cmd::Resume);
+        // A seek. The position tells how far the drive was read, and this one reads the last second at once: 2 or 3. What the drive was
+        // asked for tells where the seek went: track 2 begins at sector 225, two seconds later is 375, where no read of an unbroken run begins.
+        g_drive.watched = 375; r->command(Cmd::SeekTo, 2.0); CHECK(until([&] { r->pump(); return g_drive.read_there && r->cdPositionSec() >= 2; }, 900));
         // A drive that is busy for a moment is waited for.
         r->command(Cmd::Stop); g_drive.busy_for = 2; CHECK(row(*r, 0).result == engineproto::Result::Ok && r->cdCurrentTrack() == 1); (void)kinds(*r);
         // Busy for good: refused, and the rows stay.

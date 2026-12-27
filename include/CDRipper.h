@@ -77,6 +77,11 @@ struct ReadAccount {
     bool     clamp_at_disc_start = false;  // in: allow the LBA 0 clamp
     uint32_t filled  = 0;                  // out: sectors substituted with silence
     uint32_t clamped = 0;                  // out: sectors of correction dropped at LBA 0
+    // out: the track was read and written to its end, and the CRC32 of the samples as they
+    // were written. Computed in every mode. This is what [B] compares: the AccurateRip
+    // checksums are switched off there, so both are zero on every read.
+    bool     complete = false;
+    uint32_t pcm_crc  = 0;
 };
 
 // ─── ReplayGain result ────────────────────────────────────────────────────────

@@ -738,6 +738,61 @@ if(WIN32)
     set_tests_properties(cd_advance_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 endif()
 
+# cd_rip_verify_test: rip mode [B], the REAL CDRipper with an imitation drive: equal and
+# different reads, unreadable and incomplete ones, and what the log says about each.
+# core::cdio() and core::http() are defined in the test.
+add_executable(cd_rip_verify_test
+    cd_rip_verify_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/CDRipper.cpp
+    ${CMAKE_SOURCE_DIR}/src/CoverArt.cpp
+    ${CMAKE_SOURCE_DIR}/src/ar_crc.cpp
+    ${CMAKE_SOURCE_DIR}/src/EncoderFactory.cpp
+    ${CMAKE_SOURCE_DIR}/src/FlacEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/WavEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/WavPackEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/MBLookup.cpp
+    ${CMAKE_SOURCE_DIR}/src/AudioManager.cpp
+    ${CMAKE_SOURCE_DIR}/src/StreamRecorder.cpp
+    ${CMAKE_SOURCE_DIR}/src/MuxWriter.cpp
+    ${CMAKE_SOURCE_DIR}/src/Mp3Encoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/OpusRipEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/M4aEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/LocalFileSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/PluginSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/PluginHostServices.cpp
+    ${CMAKE_SOURCE_DIR}/src/PluginHost.cpp
+    ${PLUGINLOADER_IMPL}
+    ${CMAKE_SOURCE_DIR}/src/CDSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/AacDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/OpusDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/WavPackDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/VorbisDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/CustomBackends.cpp
+    ${CMAKE_SOURCE_DIR}/src/Mp4Chapters.cpp
+    ${CMAKE_SOURCE_DIR}/src/Log.cpp
+)
+target_include_directories(cd_rip_verify_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib
+    ${FDKAAC_INCLUDE} ${OPUS_INCLUDE} ${OPUS_INCLUDE}/opus ${WAVPACK_INCLUDE}
+    ${LAME_INCLUDE} ${FLAC_INCLUDE} ${EBUR128_INCLUDE} ${TAGLIB_INCLUDE_DIRS})
+target_compile_definitions(cd_rip_verify_test PRIVATE UNICODE _UNICODE
+    MA_ENABLE_ONLY_SPECIFIC_BACKENDS MA_ENABLE_NULL)
+target_link_libraries(cd_rip_verify_test PRIVATE
+    ${TAGLIB_LIBRARIES} ${FDKAAC_LIB} ${OPUSENC_LIB} ${OPUSFILE_LIB} ${OPUS_LIB}
+    ${VORBISFILE_LIB} ${VORBIS_LIB} ${LAME_LIB} ${FLAC_LIB} ${OGG_LIB} ${EBUR128_LIB} ${WAVPACK_LIB}
+    ${PLUGINLOADER_LIBS} ${HTTP_LIBS})
+if(WIN32)
+    target_link_libraries(cd_rip_verify_test PRIVATE winmm ole32)
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(cd_rip_verify_test PRIVATE Threads::Threads m)
+endif()
+if(WIN32 AND REMOCT_STATIC_PROBE)
+    target_compile_definitions(cd_rip_verify_test PRIVATE FLAC__NO_DLL)
+endif()
+add_test(NAME cd_rip_verify_test COMMAND cd_rip_verify_test)
+set_tests_properties(cd_rip_verify_test PROPERTIES TIMEOUT 240)
+
 # ── Phase 4 slice (a) - the plugin C-ABI: freeze the contract against a
 # disposable plugin ──────────────────────────────────────────────────────────
 # plugin_sine: a pure-C sine source built as a shared MODULE library. Compiled

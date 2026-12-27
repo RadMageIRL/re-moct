@@ -14,6 +14,7 @@
 
 #include "LibraryIndex.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <string>
@@ -387,25 +388,47 @@ static void test_search_cap_order_and_identity() {
     CHECK(libidx::search(l1, "rk")[0].artist == "Bj\x92rk", "and round-trips byte-exact");
 }
 
+// How much longer f takes on 100,000 records than on 12,500: about 8 when the work is
+// linear, 64 when it is quadratic. A limit in milliseconds would test the computer instead
+// (900 ms was too little for an emulated ARM processor). The shortest of five runs counts,
+// so one interruption does not.
+template <class Make, class F>
+static double growth(Make make, F f, double& ms_big) {
+    const auto shortest = [&](std::size_t n) {
+        auto idx = make(n);
+        double best = 1e300;
+        for (int i = 0; i < 5; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            f(idx);
+            best = std::min(best, std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - t0).count());
+        }
+        return best;
+    };
+    const double ms_small = shortest(12500);
+    ms_big = shortest(100000);
+    return ms_big / ms_small;
+}
+constexpr double kNotQuadratic = 20.0;
+
 static void test_search_scale() {
-    libidx::LibraryIndex big;
-    big.tracks.reserve(100000);
-    for (std::size_t i = 0; i < 100000; ++i)
-        big.tracks.push_back(mk("/m/" + std::to_string(i) + "/love song.flac",
-                                "Artist " + std::to_string(i % 900),
-                                "Album " + std::to_string(i % 300), "Love Song"));
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto make = [](std::size_t n) {
+        libidx::LibraryIndex big;
+        big.tracks.reserve(n);
+        for (std::size_t i = 0; i < n; ++i)
+            big.tracks.push_back(mk("/m/" + std::to_string(i) + "/love song.flac",
+                                    "Artist " + std::to_string(i % 900),
+                                    "Album " + std::to_string(i % 300), "Love Song"));
+        return big;
+    };
     std::size_t total = 0;
-    const auto rows = libidx::search(big, "love", 500, &total);
-    const double ms = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - t0).count();
+    std::vector<libidx::LibraryTrack> rows;
+    double ms = 0;
+    const double g = growth(make, [&](libidx::LibraryIndex& x) { rows = libidx::search(x, "love", 500, &total); }, ms);
     CHECK(total == 100000, "all match, got %zu", total);
     CHECK(rows.size() == 500, "capped to 500, got %zu", rows.size());
-    // Deliberately generous - this is a REGRESSION guard against someone making the
-    // search quadratic, not a benchmark. Measured ~25 ms here; a loaded CI runner gets
-    // an order of magnitude of headroom before this flakes.
-    CHECK(ms < 1500.0, "100k search stayed linear: %.1f ms", ms);
-    std::printf("  [search scale] 100k records, 100k matches, capped 500: %.1f ms\n", ms);
+    CHECK(g < kNotQuadratic, "search stayed linear: eight times the records took %.1f times as long", g);
+    std::printf("  [search scale] 100k records, 100k matches, capped 500: %.1f ms, growth %.1f\n", ms, g);
 }
 
 // ── Slice 8: compilations ───────────────────────────────────────────────────
@@ -548,34 +571,32 @@ static void test_artists_dedup_identical() {
 }
 
 static void test_compilation_scale() {
-    libidx::LibraryIndex big;
-    big.tracks.reserve(100000);
-    for (std::size_t i = 0; i < 100000; ++i) {
-        libidx::LibraryTrack t = mk("/m/" + std::to_string(i) + ".flac",
-                                    "Artist " + std::to_string(i % 900),
-                                    "Album " + std::to_string(i % 300), "T");
-        // album_artist SET, so this is 300 ordinary albums rather than 300 accidental
-        // compilations. Without it every album has ~333 artists and no album-artist, the
-        // rule correctly flags all of them, and artists() returns ONE row - which would
-        // time the wrong thing and read as a bug in the numbers.
-        t.album_artist = "Artist " + std::to_string(i % 900);
-        big.tracks.push_back(std::move(t));
-    }
-    auto t0 = std::chrono::steady_clock::now();
-    libidx::rebuildCompilations(big);
-    const double build_ms = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - t0).count();
-    t0 = std::chrono::steady_clock::now();
-    const auto as = libidx::artists(big);
-    const double art_ms = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - t0).count();
-    // Regression guards, deliberately generous - measured at ~13 ms and ~3 ms. The one
-    // that matters is artists(): before slice 8 it was 59 ms at this size, and it is on
-    // the path INTO the section.
-    CHECK(build_ms < 900.0, "compilation build stayed linear: %.1f ms", build_ms);
-    CHECK(art_ms   < 400.0, "artists() stayed fast: %.1f ms", art_ms);
-    std::printf("  [comp scale] 100k: rebuildCompilations %.1f ms, artists() %.1f ms (%zu rows)\n",
-                build_ms, art_ms, as.size());
+    const auto make = [](std::size_t n) {
+        libidx::LibraryIndex big;
+        big.tracks.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            libidx::LibraryTrack t = mk("/m/" + std::to_string(i) + ".flac",
+                                        "Artist " + std::to_string(i % 900),
+                                        "Album " + std::to_string(i % 300), "T");
+            // album_artist SET, so this is 300 ordinary albums rather than 300 accidental
+            // compilations. Without it every album has ~333 artists and no album-artist, the
+            // rule correctly flags all of them, and artists() returns ONE row - which would
+            // time the wrong thing and read as a bug in the numbers.
+            t.album_artist = "Artist " + std::to_string(i % 900);
+            big.tracks.push_back(std::move(t));
+        }
+        return big;
+    };
+    double build_ms = 0, art_ms = 0;
+    std::size_t rows = 0;
+    const double g1 = growth(make, [](libidx::LibraryIndex& x) { libidx::rebuildCompilations(x); }, build_ms);
+    const double g2 = growth(make, [&](libidx::LibraryIndex& x) { rows = libidx::artists(x).size(); }, art_ms);
+    CHECK(rows == 900, "900 artists, got %zu", rows);
+    // artists() is on the path INTO the section: 59 ms at this size before slice 8, ~3 ms now.
+    CHECK(g1 < kNotQuadratic, "compilation build stayed linear: eight times the records took %.1f times as long", g1);
+    CHECK(g2 < kNotQuadratic, "artists() stayed linear: eight times the records took %.1f times as long", g2);
+    std::printf("  [comp scale] 100k: rebuildCompilations %.1f ms, growth %.1f, artists() %.1f ms, growth %.1f (%zu rows)\n",
+                build_ms, g1, art_ms, g2, rows);
 }
 
 static void test_scale(std::size_t n, const char* label) {

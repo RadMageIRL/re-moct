@@ -197,13 +197,17 @@ int main() {
                 // carries the broadcast bytes verbatim, ID3 never leaks.
                 const auto& seg = fake.seg_audio;
                 size_t probe = got.size() < 256 ? got.size() : 256;
-                size_t off = std::string::npos;
-                for (size_t i = 0; i + probe <= seg.size() && off == std::string::npos; ++i)
-                    if (std::memcmp(seg.data() + i, got.data(), probe) == 0) off = i;
-                CHECK(off != std::string::npos);
-                bool cyclic_ok = off != std::string::npos;
-                for (size_t i = 0; cyclic_ok && i < got.size(); ++i)
-                    cyclic_ok = got[i] == seg[(off + i) % seg.size()];
+                // The tone repeats itself, so the first bytes can fit in several places:
+                // one of them has to carry on to the end.
+                bool found = false, cyclic_ok = false;
+                for (size_t off = 0; off + probe <= seg.size() && !cyclic_ok; ++off) {
+                    if (std::memcmp(seg.data() + off, got.data(), probe) != 0) continue;
+                    found = true;
+                    size_t i = 0;
+                    while (i < got.size() && got[i] == seg[(off + i) % seg.size()]) ++i;
+                    cyclic_ok = i == got.size();
+                }
+                CHECK(found);
                 CHECK(cyclic_ok);
             }
 

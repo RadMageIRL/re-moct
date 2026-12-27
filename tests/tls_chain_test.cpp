@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <dlfcn.h>
 #include <filesystem>
+#include <list>
 #include <map>
 #include <netdb.h>
 #include <poll.h>
@@ -51,10 +52,12 @@ static string der(const Ent& e) { unsigned char* p = nullptr; const int n = i2d_
 
 // ── the two servers, one thread for each connection ──
 struct Listener {
-    int fd = -1, port = 0; atomic<bool> quit{false}; thread th; mutex m; vector<thread> work; set<int> open;
+    int fd = -1, port = 0; atomic<bool> quit{false}; thread th; mutex m; list<pair<thread, shared_ptr<atomic<bool>>>> work; set<int> open;
     Listener() { fd = ::socket(AF_INET, SOCK_STREAM, 0); int one = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); ::bind(fd, (sockaddr*)&a, sizeof a); ::listen(fd, 64); socklen_t n = sizeof a; getsockname(fd, (sockaddr*)&a, &n); port = ntohs(a.sin_port); }
-    void start(function<void(int)> f) { th = thread([this, f] { while (!quit) { const int c = ::accept(fd, nullptr, nullptr); if (c < 0) break; lock_guard<mutex> l(m); open.insert(c); work.emplace_back([this, f, c] { f(c); lock_guard<mutex> l2(m); open.erase(c); ::shutdown(c, SHUT_RDWR); ::close(c); }); } }); }
-    void stop() { quit = true; ::shutdown(fd, SHUT_RDWR); ::close(fd); if (th.joinable()) th.join(); { lock_guard<mutex> l(m); for (int c : open) ::shutdown(c, SHUT_RDWR); } for (auto& t : work) t.join(); work.clear(); }
+    void start(function<void(int)> f) { th = thread([this, f] { while (!quit) { const int c = ::accept(fd, nullptr, nullptr); if (c < 0) break; lock_guard<mutex> l(m); open.insert(c); reap(); auto over = make_shared<atomic<bool>>(false); work.emplace_back(thread([this, f, c, over] { f(c); lock_guard<mutex> l2(m); open.erase(c); ::shutdown(c, SHUT_RDWR); ::close(c); *over = true; }), over); } }); }
+    // Joined as soon as they are over, not all at the end: a thread that is not joined keeps its stack, and a 32-bit system has room for about 500.
+    void reap() { for (auto i = work.begin(); i != work.end();) if (*i->second) { i->first.join(); i = work.erase(i); } else ++i; }
+    void stop() { quit = true; ::shutdown(fd, SHUT_RDWR); ::close(fd); if (th.joinable()) th.join(); { lock_guard<mutex> l(m); for (int c : open) ::shutdown(c, SHUT_RDWR); } for (auto& t : work) t.first.join(); work.clear(); }
 };
 static bool put(int c, const string& s) { size_t i = 0; while (i < s.size()) { const ssize_t n = ::send(c, s.data() + i, s.size() - i, MSG_NOSIGNAL); if (n <= 0) return false; i += (size_t)n; } return true; }
 static string head(int code, size_t n, const string& more = "") { return "HTTP/1.1 " + to_string(code) + " X\r\nConnection: close\r\n" + more + (n == size_t(-1) ? "" : "Content-Length: " + to_string(n) + "\r\n") + "\r\n"; }

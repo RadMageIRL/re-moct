@@ -11,21 +11,17 @@
 #include "StringUtils.h"      // utf8_to_wide
 #include "CueResolve.h"       // a CUE virtual track as a convert source (track export)
 
-#include <taglib/fileref.h>
+#include "TagFile.h"
 #include <taglib/tpropertymap.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <new>
 
 namespace fs = std::filesystem;
 
-#ifdef _WIN32
-#define TL_PATH(p) utf8_to_wide(p).c_str()
-#else
-#define TL_PATH(p) (p).c_str()
-#endif
 
 namespace {
 
@@ -53,11 +49,11 @@ inline int16_t f32_to_s16(float x) {
 // the audio on disk is already valid; a tag failure must not fail the convert.
 void copyTextTags(const std::string& src, const std::string& dst) {
     try {
-        TagLib::FileRef in(TL_PATH(src), false);
+        tagfile::Ref in(src);
         if (in.isNull() || !in.file()) return;
         TagLib::PropertyMap props = in.file()->properties();
-        if (props.isEmpty()) return;
-        TagLib::FileRef out(TL_PATH(dst), false);
+        if (props.isEmpty() || !tagfile::canTag(dst)) return;
+        tagfile::Ref out(dst);
         if (out.isNull() || !out.file()) return;
         out.file()->setProperties(props);
         out.file()->save();
@@ -72,7 +68,7 @@ void writeCueTrackTags(const cue::VirtualTrack& vt, const std::string& dst) {
     try {
         TagLib::PropertyMap props;
         {
-            TagLib::FileRef in(TL_PATH(vt.source), false);
+            tagfile::Ref in(vt.source);
             if (!in.isNull() && in.file()) props = in.file()->properties();
         }
         for (const char* k : { "CUESHEET", "REPLAYGAIN_TRACK_GAIN", "REPLAYGAIN_TRACK_PEAK",
@@ -93,7 +89,8 @@ void writeCueTrackTags(const cue::VirtualTrack& vt, const std::string& dst) {
         std::string tn = std::to_string(vt.number);
         if (vt.track_total > 0) tn += "/" + std::to_string(vt.track_total);
         set("TRACKNUMBER", tn);
-        TagLib::FileRef out(TL_PATH(dst), false);
+        if (!tagfile::canTag(dst)) return;
+        tagfile::Ref out(dst);
         if (out.isNull() || !out.file()) return;
         out.file()->setProperties(props);
         out.file()->save();
@@ -168,7 +165,8 @@ ConvertJob::Result ConvertJob::convertOne(const std::string& src, const std::str
 
     std::vector<float>   f((size_t)4096 * 2);
     std::vector<int16_t> s((size_t)4096 * 2);
-    bool ok = true;
+    bool ok = true, completed = false;
+    try {
     for (;;) {
         uint32_t got = in.readFrames(f.data(), 4096);
         if (got == 0) break;
@@ -179,7 +177,9 @@ ConvertJob::Result ConvertJob::convertOne(const std::string& src, const std::str
         // a long file must not pin the cancel for the whole decode.
         if (cancel && cancel->load(std::memory_order_relaxed)) { ok = false; break; }
     }
-    const bool completed = enc->finalize(ok) && ok;
+    completed = enc->finalize(ok) && ok;
+    } catch (const std::bad_alloc&) { completed = false; }   // M4A is built in memory
+    enc.reset();                             // closes the file, also after the exception
     in.close();
     if (!completed) {
         std::error_code rmec;

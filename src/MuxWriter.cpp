@@ -7,6 +7,7 @@
 // Timescale = the broadcast sample rate; every duration is exact frame math
 // (1024 * frame count), so the round-trip sample count is deterministic.
 #include "MuxWriter.h"
+#include "Mp4Mux.h"         // putTimes
 
 #include "StringUtils.h"   // utf8_to_wide - Windows paths, same as the encoders
 
@@ -146,17 +147,13 @@ bool M4aMuxWriter::finalize(bool keep) {
     if (ok) {
         const uint32_t n        = (uint32_t)sizes_.size();
         const uint64_t duration = 1024ull * n;          // timescale = sample rate
-        const uint32_t dur32    = duration > 0xFFFFFFFFull
-                                  ? 0xFFFFFFFFu : (uint32_t)duration;
         std::vector<uint8_t> m;
         m.reserve(512 + (size_t)n * 4);
 
         size_t moov = boxOpen(m, "moov");
         {
             size_t mvhd = boxOpen(m, "mvhd");
-            be32(m, 0);                                  // version 0 + flags
-            be32(m, 0); be32(m, 0);                      // creation/modification
-            be32(m, sample_rate_); be32(m, dur32);       // timescale, duration
+            mp4mux::detail::putTimes(m, 0, { sample_rate_ }, duration);
             be32(m, 0x00010000); be16(m, 0x0100);        // rate 1.0, volume 1.0
             be16(m, 0); be32(m, 0); be32(m, 0);          // reserved
             be32(m, 0x00010000); be32(m, 0); be32(m, 0); // identity matrix
@@ -169,10 +166,8 @@ bool M4aMuxWriter::finalize(bool keep) {
             size_t trak = boxOpen(m, "trak");
             {
                 size_t tkhd = boxOpen(m, "tkhd");
-                be32(m, 0x00000007);                     // v0, enabled|in-movie|in-preview
-                be32(m, 0); be32(m, 0);                  // creation/modification
-                be32(m, 1); be32(m, 0);                  // track_ID, reserved
-                be32(m, dur32);                          // duration (movie ts == media ts)
+                // enabled|in-movie|in-preview, track_ID, reserved (movie ts == media ts)
+                mp4mux::detail::putTimes(m, 7, { 1, 0 }, duration);
                 be32(m, 0); be32(m, 0);                  // reserved
                 be16(m, 0); be16(m, 0);                  // layer, alternate_group
                 be16(m, 0x0100); be16(m, 0);             // volume 1.0 (audio), reserved
@@ -185,9 +180,7 @@ bool M4aMuxWriter::finalize(bool keep) {
                 size_t mdia = boxOpen(m, "mdia");
                 {
                     size_t mdhd = boxOpen(m, "mdhd");
-                    be32(m, 0);                          // version 0 + flags
-                    be32(m, 0); be32(m, 0);
-                    be32(m, sample_rate_); be32(m, dur32);
+                    mp4mux::detail::putTimes(m, 0, { sample_rate_ }, duration);
                     be16(m, 0x55C4); be16(m, 0);         // language "und"
                     boxClose(m, mdhd);
 

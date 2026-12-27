@@ -1126,6 +1126,55 @@ endif()
 add_test(NAME convert_core_test COMMAND convert_core_test)
 set_tests_properties(convert_core_test PROPERTIES TIMEOUT 120)
 
+# Files over 2 GB and 4 GB, and very long ones: length, positions, tags, conversion. On Linux
+# it is built a second time with the tag stream that 32-bit systems use.
+find_library(VORBISENC_LIB NAMES vorbisenc PATHS "${MSYS2_PREFIX}/lib" REQUIRED)
+set(_large_file_tests large_file_test)
+if(NOT WIN32)
+    list(APPEND _large_file_tests large_file_stream_test)
+endif()
+foreach(_t ${_large_file_tests})
+    add_executable(${_t}
+        large_file_test.cpp
+        ${CMAKE_SOURCE_DIR}/src/ConvertJob.cpp
+        ${CMAKE_SOURCE_DIR}/src/ArtEmbed.cpp
+        ${CMAKE_SOURCE_DIR}/src/EncoderFactory.cpp
+        ${CMAKE_SOURCE_DIR}/src/FlacEncoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/Mp3Encoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/WavEncoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/OpusRipEncoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/WavPackEncoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/M4aEncoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/MuxWriter.cpp
+        ${CMAKE_SOURCE_DIR}/src/LocalFileSource.cpp
+        ${CMAKE_SOURCE_DIR}/src/AacDecoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/OpusDecoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/WavPackDecoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/VorbisDecoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/CustomBackends.cpp
+        ${CMAKE_SOURCE_DIR}/src/Mp4Chapters.cpp
+        ${CMAKE_SOURCE_DIR}/src/Log.cpp
+    )
+    target_include_directories(${_t} PRIVATE
+        ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib
+        ${FLAC_INCLUDE} ${LAME_INCLUDE} ${FDKAAC_INCLUDE}
+        ${OPUS_INCLUDE} ${OPUS_INCLUDE}/opus ${WAVPACK_INCLUDE}
+        ${STREAM_CODEC_INCLUDES} ${TAGLIB_INCLUDE_DIRS})
+    target_link_libraries(${_t} PRIVATE
+        ${TAGLIB_LIBRARIES} ${FLAC_LIB} ${LAME_LIB} ${FDKAAC_LIB}
+        ${OPUSENC_LIB} ${OPUSFILE_LIB} ${OPUS_LIB}
+        ${VORBISFILE_LIB} ${VORBISENC_LIB} ${VORBIS_LIB} ${OGG_LIB} ${WAVPACK_LIB}
+        $<$<PLATFORM_ID:Linux>:dl> $<$<PLATFORM_ID:Linux>:pthread> $<$<PLATFORM_ID:Linux>:m>)
+    if(WIN32 AND REMOCT_STATIC_PROBE)
+        target_compile_definitions(${_t} PRIVATE FLAC__NO_DLL)
+    endif()
+    add_test(NAME ${_t} COMMAND ${_t})
+    set_tests_properties(${_t} PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
+endforeach()
+if(NOT WIN32)
+    target_compile_definitions(large_file_stream_test PRIVATE REMOCT_TAG_STREAM=1)
+endif()
+
 # CUE sheets. cue_sheet_test proves the parser (CueSheet.h) and the virtual
 # track path (CuePath.h) with strings alone: header-only, nothing to link.
 add_executable(cue_sheet_test cue_sheet_test.cpp)
@@ -1598,7 +1647,6 @@ foreach(_t audio_sniff_test ts_audio_test radio_text_test radio_row_test pcm_rin
 endforeach()
 target_link_libraries(pcm_ring_test PRIVATE $<$<PLATFORM_ID:Linux>:pthread>)
 # Radio in FLAC, Ogg, fMP4 and encrypted HLS. audio_fixtures.h makes the audio with the real encoders.
-find_library(VORBISENC_LIB NAMES vorbisenc PATHS "${MSYS2_PREFIX}/lib" REQUIRED)
 set(_radio_tests ogg_flac_test mp4_audio_test stream_formats_test stream_compat_test)
 if(REMOCT_OPENSSL_FOUND)                                     # Linux: incomplete certificate chains
     list(APPEND _radio_tests tls_chain_test)

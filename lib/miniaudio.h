@@ -61710,18 +61710,9 @@ static ma_result ma_default_vfs_seek__stdio(ma_vfs* pVFS, ma_vfs_file file, ma_i
     }
 
 #if defined(_WIN32)
-    #if defined(_MSC_VER) && _MSC_VER > 1200
-        result = _fseeki64((FILE*)file, offset, whence);
-    #else
-        /* No _fseeki64() so restrict to 31 bits. */
-        if (offset > 0x7FFFFFFF) {
-            return MA_OUT_OF_RANGE;
-        }
-
-        result = fseek((FILE*)file, (int)offset, whence);
-    #endif
+    result = _fseeki64((FILE*)file, offset, whence);    /* RE-MOCT patch: 64-bit with MinGW too */
 #else
-    result = fseek((FILE*)file, (long int)offset, whence);
+    result = fseeko((FILE*)file, (off_t)offset, whence);    /* RE-MOCT patch: 64-bit also where long has 32 bits */
 #endif
     if (result != 0) {
         return MA_ERROR;
@@ -61740,13 +61731,9 @@ static ma_result ma_default_vfs_tell__stdio(ma_vfs* pVFS, ma_vfs_file file, ma_i
     (void)pVFS;
 
 #if defined(_WIN32)
-    #if defined(_MSC_VER) && _MSC_VER > 1200
-        result = _ftelli64((FILE*)file);
-    #else
-        result = ftell((FILE*)file);
-    #endif
+    result = _ftelli64((FILE*)file);                /* RE-MOCT patch: 64-bit with MinGW too */
 #else
-    result = ftell((FILE*)file);
+    result = ftello((FILE*)file);                   /* RE-MOCT patch: 64-bit also where long has 32 bits */
 #endif
 
     *pCursor = result;
@@ -82772,13 +82759,9 @@ MA_PRIVATE ma_bool32 ma_dr_wav__on_tell_stdio(void* pUserData, ma_int64* pCursor
     MA_DR_WAV_ASSERT(pFileStdio != NULL);
     MA_DR_WAV_ASSERT(pCursor    != NULL);
 #if defined(_WIN32) && !defined(NXDK)
-    #if defined(_MSC_VER) && _MSC_VER > 1200
-        result = _ftelli64(pFileStdio);
-    #else
-        result = ftell(pFileStdio);
-    #endif
+    result = _ftelli64(pFileStdio);                 /* RE-MOCT patch: 64-bit with MinGW too */
 #else
-    result = ftell(pFileStdio);
+    result = ftello(pFileStdio);                    /* RE-MOCT patch: 64-bit also where long has 32 bits */
 #endif
     *pCursor = result;
     return MA_TRUE;
@@ -90749,13 +90732,9 @@ static ma_bool32 ma_dr_flac__on_tell_stdio(void* pUserData, ma_int64* pCursor)
     MA_DR_FLAC_ASSERT(pFileStdio != NULL);
     MA_DR_FLAC_ASSERT(pCursor    != NULL);
 #if defined(_WIN32) && !defined(NXDK)
-    #if defined(_MSC_VER) && _MSC_VER > 1200
-        result = _ftelli64(pFileStdio);
-    #else
-        result = ftell(pFileStdio);
-    #endif
+    result = _ftelli64(pFileStdio);                 /* RE-MOCT patch: 64-bit with MinGW too */
 #else
-    result = ftell(pFileStdio);
+    result = ftello(pFileStdio);                    /* RE-MOCT patch: 64-bit also where long has 32 bits */
 #endif
     *pCursor = result;
     return MA_TRUE;
@@ -96160,13 +96139,9 @@ static ma_bool32 ma_dr_mp3__on_tell_stdio(void* pUserData, ma_int64* pCursor)
     MA_DR_MP3_ASSERT(pFileStdio != NULL);
     MA_DR_MP3_ASSERT(pCursor    != NULL);
 #if defined(_WIN32) && !defined(NXDK)
-    #if defined(_MSC_VER) && _MSC_VER > 1200
-        result = _ftelli64(pFileStdio);
-    #else
-        result = ftell(pFileStdio);
-    #endif
+    result = _ftelli64(pFileStdio);                 /* RE-MOCT patch: 64-bit with MinGW too */
 #else
-    result = ftell(pFileStdio);
+    result = ftello(pFileStdio);                    /* RE-MOCT patch: 64-bit also where long has 32 bits */
 #endif
     *pCursor = result;
     return MA_TRUE;

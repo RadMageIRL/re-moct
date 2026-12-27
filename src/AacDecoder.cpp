@@ -2,13 +2,13 @@
 // See AacDecoder.h for the contract. Decodes raw ADTS (.aac) and AAC inside an
 // MP4/ISO-BMFF container (.m4a/.mp4). Output is interleaved signed-16 PCM.
 //
-// Design: the whole encoded file is slurped into memory on init (songs are a few
-// MB; this removes a class of streaming-I/O bugs). Both transports are reduced to
+// Design: the encoded file is read through FileBytes.h. Both transports are reduced to
 // a flat "sample table" (file offset + size per access unit): for MP4 from the box
 // tree, for ADTS by walking frame headers. FDK is then fed one access unit per
 // frame from that table, which makes seeking exact and identical for both paths.
 
 #include "AacDecoder.h"
+#include "FileBytes.h"
 
 #include <fdk-aac/aacdecoder_lib.h>
 
@@ -16,23 +16,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <new>
 #include <string>
 #include <vector>
-
-#ifdef _WIN32
-#include <windows.h>
-#endif
-
-// 64-bit file seek/tell so files >2 GB are sized correctly rather than rejected
-// by a 32-bit ftell overflow. Same convention as Mp4Chapters.cpp.
-#ifdef _WIN32
-#  define FSEEK64 _fseeki64
-#  define FTELL64 _ftelli64
-#else
-#  define FSEEK64 fseeko
-#  define FTELL64 ftello
-#endif
 
 namespace {
 
@@ -51,6 +36,7 @@ struct Mp4Aac {
     std::vector<AacSample> samples;    // flat per-access-unit table
     uint32_t timescale = 0;
     uint64_t duration  = 0;            // in timescale units
+    uint64_t file_size = 0;
     bool ok = false;
 
     static uint32_t descLen(const uint8_t*& p, const uint8_t* end) {
@@ -75,7 +61,7 @@ struct Mp4Aac {
         p += 13;
         if (p >= end || *p != 0x05) return;      // DecSpecificInfoTag
         ++p; uint32_t n = descLen(p, end);
-        if (p + n > end) n = (uint32_t)(end - p);
+        if (n > (size_t)(end - p)) n = (uint32_t)(end - p);
         asc.assign(p, p + n);
     }
 
@@ -108,7 +94,7 @@ struct Mp4Aac {
         if (findBox(b, e, "stsz", &sb, &se) && sb + 12 <= se) {
             uint32_t uniform = be32(sb + 4);
             uint32_t count   = be32(sb + 8);
-            if (uniform != 0) sizes.assign(count, uniform);
+            if (uniform != 0) sizes.assign((size_t)std::min<uint64_t>(count, file_size / uniform), uniform);
             else { const uint8_t* q = sb + 12; for (uint32_t i = 0; i < count && q + 4 <= se; ++i, q += 4) sizes.push_back(be32(q)); }
         }
 
@@ -154,10 +140,32 @@ struct Mp4Aac {
         if (!samples.empty() && !asc.empty()) ok = true;
     }
 
-    bool parse(const uint8_t* data, size_t len) {
-        const uint8_t* end = data + len;
-        const uint8_t *mb, *me;
-        if (!findBox(data, end, "moov", &mb, &me)) return false;
+    // The boxes of the file up to moov, which is the only one read. False without one.
+    static bool readMoov(FileBytes& f, std::vector<uint8_t>& out) {
+        for (uint64_t at = 0; at + 8 <= f.size();) {
+            uint8_t h[16];
+            const size_t got = f.readAt(at, h, sizeof(h));
+            if (got < 8) return false;
+            uint64_t sz = be32(h), head = 8;
+            if (sz == 1) { if (got < 16) return false; sz = be64(h + 8); head = 16; }
+            else if (sz == 0) sz = f.size() - at;
+            if (sz < head || sz > f.size() - at) return false;
+            if (std::memcmp(h + 4, "moov", 4) == 0) {
+                if (sz - head > kMostMoov) return false;
+                out.resize((size_t)(sz - head));
+                return f.readAt(at + head, out.data(), out.size()) == out.size();
+            }
+            at += sz;
+        }
+        return false;
+    }
+    static constexpr uint64_t kMostMoov = 512ull << 20;
+
+    bool parse(FileBytes& f) {
+        std::vector<uint8_t> moov;
+        if (!readMoov(f, moov)) return false;
+        file_size = f.size();
+        const uint8_t *mb = moov.data(), *me = mb + moov.size();
         const uint8_t* p = mb;
         const uint8_t *tb, *te;
         while (findBox(p, me, "trak", &tb, &te)) {
@@ -167,7 +175,8 @@ struct Mp4Aac {
                 if (findBox(mdb, mde, "mdhd", &hb, &he) && hb + 4 <= he) {
                     uint8_t ver = hb[0];
                     if (ver == 1 && hb + 28 <= he) { timescale = be32(hb + 20); duration = be64(hb + 24); }
-                    else if (hb + 20 <= he)        { timescale = be32(hb + 12); duration = be32(hb + 16); }
+                    else if (hb + 20 <= he)        { timescale = be32(hb + 12); duration = be32(hb + 16); if (duration == 0xFFFFFFFFu) duration = 0; }
+                    if (duration == UINT64_MAX) duration = 0;      // all ones: not known here, stts tells
                 }
                 const uint8_t *nb, *ne;
                 if (findBox(mdb, mde, "minf", &nb, &ne)) {
@@ -183,13 +192,13 @@ struct Mp4Aac {
 };
 
 // Walk ADTS frame headers, building a sample table (each frame carries its length).
-void buildAdts(const std::vector<uint8_t>& f, std::vector<AacSample>& out) {
-    size_t i = 0;
-    while (i + 7 <= f.size()) {
-        if (!(f[i] == 0xFF && (f[i + 1] & 0xF6) == 0xF0)) { ++i; continue; }   // resync
-        uint32_t len = (((uint32_t)(f[i + 3] & 0x03)) << 11) | ((uint32_t)f[i + 4] << 3) | (f[i + 5] >> 5);
-        if (len < 7 || i + len > f.size()) break;
-        out.push_back({ (uint64_t)i, len });
+void buildAdts(FileBytes& f, std::vector<AacSample>& out) {
+    uint64_t i = 0;
+    while (const uint8_t* h = f.view(i, 7)) {
+        if (!(h[0] == 0xFF && (h[1] & 0xF6) == 0xF0)) { ++i; continue; }   // resync
+        uint32_t len = (((uint32_t)(h[3] & 0x03)) << 11) | ((uint32_t)h[4] << 3) | (h[5] >> 5);
+        if (len < 7 || len > f.size() - i) break;
+        out.push_back({ i, len });
         i += len;
     }
 }
@@ -200,7 +209,7 @@ enum class AacMode { Adts, Mp4 };
 struct AacBackend {
     ma_data_source_base ds;            // MUST be first
 
-    std::vector<uint8_t>   file;
+    FileBytes              file;
     std::vector<AacSample> samples;    // shared by both modes
     std::vector<uint8_t>   asc;        // MP4 only
     AacMode mode = AacMode::Adts;
@@ -236,8 +245,9 @@ bool decodeNext(AacBackend* b) {
     INT_PCM out[OUT_MAX];
     while (b->cur_sample < b->samples.size()) {
         const AacSample& s = b->samples[b->cur_sample++];
-        if (s.offset > b->file.size() || s.size > b->file.size() - s.offset) return false;  // overflow-safe bounds check
-        UCHAR* inBuf = b->file.data() + s.offset;
+        const uint8_t* au = b->file.view(s.offset, s.size);
+        if (!au) return false;                               // past the end, or not readable
+        UCHAR* inBuf = const_cast<UCHAR*>(au);
         UINT   inSize = s.size, valid = s.size;
         aacDecoder_Fill(b->dec, &inBuf, &inSize, &valid);
         AAC_DECODER_ERROR e = aacDecoder_DecodeFrame(b->dec, out, OUT_MAX, 0);
@@ -329,6 +339,7 @@ ma_data_source_vtable g_aac_ds_vtable = {
 // ── sniff + construct ─────────────────────────────────────────────────────────
 bool looksAdts(const uint8_t* d, size_t n) { return n >= 2 && d[0] == 0xFF && (d[1] & 0xF6) == 0xF0; }
 bool looksMp4 (const uint8_t* d, size_t n) { return n >= 12 && std::memcmp(d + 4, "ftyp", 4) == 0; }
+bool looksAac (const uint8_t* d, size_t n) { return looksAdts(d, n) || looksMp4(d, n); }
 
 ma_result aac_construct(AacBackend* b) {
     ma_data_source_config dsc = ma_data_source_config_init();
@@ -336,126 +347,34 @@ ma_result aac_construct(AacBackend* b) {
     ma_result r = ma_data_source_init(&dsc, &b->ds);
     if (r != MA_SUCCESS) return r;
 
-    if (looksMp4(b->file.data(), b->file.size())) {
+    uint8_t head[12];
+    if (looksMp4(head, b->file.readAt(0, head, sizeof(head)))) {
         Mp4Aac mp4;
-        if (!mp4.parse(b->file.data(), b->file.size())) { ma_data_source_uninit(&b->ds); return MA_NO_BACKEND; }
+        if (!mp4.parse(b->file)) return MA_NO_BACKEND;
         b->mode = AacMode::Mp4;
         b->samples       = std::move(mp4.samples);
         b->asc           = std::move(mp4.asc);
         b->mp4_timescale = mp4.timescale;
         b->mp4_duration  = mp4.duration;
-    } else if (looksAdts(b->file.data(), b->file.size())) {
+    } else {
         b->mode = AacMode::Adts;
         buildAdts(b->file, b->samples);
-        if (b->samples.empty()) { ma_data_source_uninit(&b->ds); return MA_NO_BACKEND; }
-    } else {
-        ma_data_source_uninit(&b->ds); return MA_NO_BACKEND;
+        if (b->samples.empty()) return MA_NO_BACKEND;
     }
 
-    if (!openFdk(b)) { ma_data_source_uninit(&b->ds); return MA_NO_BACKEND; }
-    if (!decodeNext(b)) { if (b->dec) aacDecoder_Close(b->dec); b->dec = nullptr; ma_data_source_uninit(&b->ds); return MA_NO_BACKEND; }
+    if (!openFdk(b) || !decodeNext(b)) return MA_NO_BACKEND;
     return MA_SUCCESS;   // first frame primed in b->pcm with pcm_pos = 0
 }
 
-#ifdef _WIN32
-bool slurpW(const wchar_t* path, std::vector<uint8_t>& out) {
-    FILE* f = _wfopen(path, L"rb");
-    if (!f) return false;
-    unsigned char hdr[12]; size_t got = fread(hdr, 1, sizeof(hdr), f);
-    if (!looksAdts(hdr, got) && !looksMp4(hdr, got)) { fclose(f); return false; }
-    FSEEK64(f, 0, SEEK_END); long long sz = FTELL64(f); FSEEK64(f, 0, SEEK_SET);
-    if (sz <= 0) { fclose(f); return false; }
-    out.resize((size_t)sz);
-    size_t rd = fread(out.data(), 1, (size_t)sz, f);
-    fclose(f);
-    return rd == (size_t)sz;
-}
-#endif
-bool slurpA(const char* path, std::vector<uint8_t>& out) {
-    FILE* f = fopen(path, "rb");
-    if (!f) return false;
-    unsigned char hdr[12]; size_t got = fread(hdr, 1, sizeof(hdr), f);
-    if (!looksAdts(hdr, got) && !looksMp4(hdr, got)) { fclose(f); return false; }
-    FSEEK64(f, 0, SEEK_END); long long sz = FTELL64(f); FSEEK64(f, 0, SEEK_SET);
-    if (sz <= 0) { fclose(f); return false; }
-    out.resize((size_t)sz);
-    size_t rd = fread(out.data(), 1, (size_t)sz, f);
-    fclose(f);
-    return rd == (size_t)sz;
-}
-
-// ── ma_decoding_backend vtable ────────────────────────────────────────────────
-ma_result be_init_memory(void* pUserData, const void* pData, size_t dataSize,
-                         const ma_decoding_backend_config* pConfig,
-                         const ma_allocation_callbacks* pAlloc, ma_data_source** ppBackend) {
-    (void)pUserData; (void)pConfig; (void)pAlloc;
-    AacBackend* b = new (std::nothrow) AacBackend();
-    if (!b) return MA_OUT_OF_MEMORY;
-    b->file.assign((const uint8_t*)pData, (const uint8_t*)pData + dataSize);
-    ma_result r = aac_construct(b);
-    if (r != MA_SUCCESS) { delete b; return r; }
-    *ppBackend = &b->ds;
-    return MA_SUCCESS;
-}
-
-ma_result be_init(void* pUserData, ma_read_proc onRead, ma_seek_proc onSeek, ma_tell_proc onTell,
-                  void* pRST, const ma_decoding_backend_config* pConfig,
-                  const ma_allocation_callbacks* pAlloc, ma_data_source** ppBackend) {
-    (void)onTell;
-    std::vector<uint8_t> buf;
-    unsigned char tmp[16384];
-    if (onSeek) onSeek(pRST, 0, ma_seek_origin_start);
-    for (;;) {
-        size_t got = 0;
-        ma_result r = onRead(pRST, tmp, sizeof(tmp), &got);
-        if (got > 0) buf.insert(buf.end(), tmp, tmp + got);
-        if (r != MA_SUCCESS || got == 0) break;
-    }
-    if (!looksAdts(buf.data(), buf.size()) && !looksMp4(buf.data(), buf.size())) return MA_NO_BACKEND;
-    return be_init_memory(pUserData, buf.data(), buf.size(), pConfig, pAlloc, ppBackend);
-}
-
-ma_result be_init_file(void* pUserData, const char* pFilePath,
-                       const ma_decoding_backend_config* pConfig,
-                       const ma_allocation_callbacks* pAlloc, ma_data_source** ppBackend) {
-    std::vector<uint8_t> buf;
-    if (!slurpA(pFilePath, buf)) return MA_NO_BACKEND;
-    return be_init_memory(pUserData, buf.data(), buf.size(), pConfig, pAlloc, ppBackend);
-}
-
-#ifdef _WIN32
-ma_result be_init_file_w(void* pUserData, const wchar_t* pFilePath,
-                         const ma_decoding_backend_config* pConfig,
-                         const ma_allocation_callbacks* pAlloc, ma_data_source** ppBackend) {
-    std::vector<uint8_t> buf;
-    if (!slurpW(pFilePath, buf)) return MA_NO_BACKEND;
-    return be_init_memory(pUserData, buf.data(), buf.size(), pConfig, pAlloc, ppBackend);
-}
-#endif
-
-void be_uninit(void* pUserData, ma_data_source* pBackend, const ma_allocation_callbacks* pAlloc) {
-    (void)pUserData; (void)pAlloc;
-    if (!pBackend) return;
-    AacBackend* b = (AacBackend*)pBackend;
+void aac_dispose(AacBackend* b) {
     if (b->dec) aacDecoder_Close(b->dec);
     ma_data_source_uninit(&b->ds);
-    delete b;
 }
 
-ma_decoding_backend_vtable g_aac_backend_vtable = {
-    be_init,
-    be_init_file,
-#ifdef _WIN32
-    be_init_file_w,
-#else
-    nullptr,
-#endif
-    be_init_memory,
-    be_uninit
-};
+using Open = BackendOpen<AacBackend, aac_construct, aac_dispose, looksAac>;
 
 } // namespace
 
 extern "C" ma_decoding_backend_vtable* ma_aac_backend_vtable(void) {
-    return &g_aac_backend_vtable;
+    return Open::vtable();
 }

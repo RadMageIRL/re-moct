@@ -305,6 +305,13 @@ void CdDeck::remember() {
 CdDeck::Open CdDeck::ensureOpen(const std::string& drive, const std::string& expect) {
     if (drive.empty()) return Open::NoDisc;
     if (inUse(drive)) return Open::Busy;
+    if (!openHere(drive) && (audio_.streamMode() || audio_.cdMode() || audio_.state() != PlaybackState::Stopped)) {
+        // To open a drive for playback ends what plays. A disc that is not there is no
+        // reason for that, so something that plays is only given up once the disc is seen.
+        Disc d;
+        if (const Open o = probe(drive, d, 3); o != Open::Ready) return o;
+        if (!expect.empty() && d.id != expect) return Open::OtherDisc;
+    }
     if (!openHere(drive)) {
         if (audio_.cdMode()) audio_.closeCD();
         CDSource::OpenFail fail = CDSource::OpenFail::None;

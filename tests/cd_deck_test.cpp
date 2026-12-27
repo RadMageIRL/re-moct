@@ -396,6 +396,32 @@ int main() {
         t.audio.stop();
     }
 
+    // ── A CD track that can not be played ends nothing ───────────────────────────
+    {
+        // The deck has seen the disc and does not know yet that it is gone.
+        Bench t(dir);
+        g_drives = { { "F", &DISC_A }, { "G", &DISC_B } };
+        CHECK(t.deck.load("F", false) == CdDeck::Open::Ready && t.deck.append({ 1, 2 }, named) == 2);
+        const std::string e = t.list.at(3).path;
+        CHECK(t.deck.startPath(t.a) == CdDeck::Start::Started && t.plays(t.a));
+        const auto gen = t.audio.playGeneration();
+        g_drives["F"] = &DISC_B;
+        CHECK(t.deck.startPath(e) == CdDeck::Start::OtherDisc && t.plays(t.a) && t.audio.playGeneration() == gen);
+        CHECK(t.deck.playDiscRow(0) == CdDeck::Start::OtherDisc && t.plays(t.a) && !t.deck.discPlays() && !t.deck.session().valid);
+        g_drives["F"] = &DISC_A; t.deck.lookInto({ "F" }); CHECK(t.deck.available(e));
+        g_drives["F"] = nullptr;
+        CHECK(t.deck.startPath(e) == CdDeck::Start::NoDisc && t.plays(t.a) && t.audio.playGeneration() == gen);
+        g_drives["F"] = &DISC_A; t.deck.lookInto({ "F" }); g_busy["F"] = true;
+        CHECK(t.deck.startPath(e) == CdDeck::Start::Busy && t.plays(t.a) && t.audio.playGeneration() == gen);
+        g_busy["F"] = false;
+        // The same while a CD plays from another drive.
+        CHECK(t.deck.load("G", false) == CdDeck::Open::Ready && t.deck.playDiscRow(1) == CdDeck::Start::Started && t.cd() == 2);
+        g_drives["F"] = nullptr;
+        CHECK(t.deck.startPath(e) == CdDeck::Start::NoDisc && t.cd() == 2 && t.deck.discPlays() && t.audio.cdSource().driveLetter() == "G");
+        g_drives["F"] = &DISC_A; t.deck.lookInto({ "F" });
+        CHECK(t.deck.startPath(e) == CdDeck::Start::Started && t.cd() == 1 && t.audio.cdSource().driveLetter() == "F");
+    }
+
     // ── A file takes the place of an entry ───────────────────────────────────────
     {
         Bench t(dir);

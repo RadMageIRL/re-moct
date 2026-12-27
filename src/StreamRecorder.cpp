@@ -22,6 +22,7 @@
 #include <taglib/textidentificationframe.h>
 #include <taglib/attachedpictureframe.h>   // rec-cover-art: MP3 APIC
 #include <taglib/flacpicture.h>            // rec-cover-art: Opus picture block
+#include "TagFile.h"
 #include <taglib/mpegfile.h>
 #include <taglib/xiphcomment.h>
 #include <taglib/opusfile.h>   // TagLib's own (collision-safe: taglib/ prefixed)
@@ -270,18 +271,13 @@ void tagCut(const std::string& path, RipFormat fmt,
             bool rg_valid, double rg_gain, double rg_peak,
             const std::vector<uint8_t>& art, const char* art_mime) {
     try {
-#ifdef _WIN32
-        auto wp = utf8_to_wide(path);        // TagLib::FileName is wide on Windows
-#else
-        const std::string& wp = path;        // and UTF-8 bytes elsewhere
-#endif
         // Best available title: the parsed one, else the raw StreamTitle -
         // metadata is never silently dropped just because it didn't parse.
         const std::string& title_str = !title.empty() ? title : raw;
         const std::string  comment   = "Recorded from " + station + " by RE-MOCT";
 
         if (fmt == RipFormat::Mp3) {
-            TagLib::MPEG::File f(wp.c_str(), false);
+            tagfile::File<TagLib::MPEG::File> f(path);
             auto* tag = f.ID3v2Tag(true); if (!tag) return;
             if (!title_str.empty())
                 tag->setTitle(TagLib::String(title_str, TagLib::String::UTF8));
@@ -320,7 +316,7 @@ void tagCut(const std::string& path, RipFormat fmt,
             }
             f.save(TagLib::MPEG::File::ID3v2, TagLib::File::StripNone, TagLib::ID3v2::v4);
         } else if (fmt == RipFormat::Opus) {
-            TagLib::Ogg::Opus::File f(wp.c_str(), false);
+            tagfile::File<TagLib::Ogg::Opus::File> f(path);
             auto* tag = f.tag(); if (!tag) return;
             if (!title_str.empty())
                 tag->setTitle(TagLib::String(title_str, TagLib::String::UTF8));
@@ -350,7 +346,7 @@ void tagCut(const std::string& path, RipFormat fmt,
             // (no album on a live cut), as the PLAIN ReplayGain (----) dialect
             // TagLib surfaces through PropertyMap. Distinct from the copy path's
             // tagCutM4a (which carries the broadcast untouched, so no RG).
-            TagLib::MP4::File f(wp.c_str(), false);
+            tagfile::File<TagLib::MP4::File> f(path);
             auto* tag = f.tag(); if (!tag) return;
             if (!title_str.empty())
                 tag->setTitle(TagLib::String(title_str, TagLib::String::UTF8));
@@ -394,12 +390,7 @@ void tagCutM4a(const std::string& path,
                const std::string& raw, const std::string& station,
                const std::vector<uint8_t>& art, const char* art_mime) {
     try {
-#ifdef _WIN32
-        auto wp = utf8_to_wide(path);
-#else
-        const std::string& wp = path;
-#endif
-        TagLib::MP4::File f(wp.c_str(), false);
+        tagfile::File<TagLib::MP4::File> f(path);
         auto* tag = f.tag(); if (!tag) return;
         const std::string& title_str = !title.empty() ? title : raw;
         if (!title_str.empty())

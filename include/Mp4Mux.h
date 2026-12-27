@@ -40,6 +40,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -50,7 +51,9 @@ struct Track {
     uint32_t                          sampleRate  = 44100;
     uint32_t                          channels    = 2;
     uint32_t                          frameLength = 1024;  // AAC-LC = 1024 samples/AU
-    std::vector<std::vector<uint8_t>> aus;          // one raw AAC access unit per frame
+    std::vector<uint32_t>             sizes;        // of the access units, one per frame
+    uint64_t                          bytes       = 0;     // all of them together
+    uint64_t duration() const { return (uint64_t)sizes.size() * frameLength; }
     uint32_t                          avgBitrate  = 128000; // esds hint only
 };
 
@@ -62,6 +65,17 @@ inline void put16(std::vector<uint8_t>& v, uint16_t x) {
 inline void put32(std::vector<uint8_t>& v, uint32_t x) {
     v.push_back((uint8_t)(x >> 24)); v.push_back((uint8_t)(x >> 16));
     v.push_back((uint8_t)(x >> 8));  v.push_back((uint8_t)x);
+}
+// The start of a movie, track or media header: version and flags, creation, modification,
+// what stands between them and the duration, and the duration in 32 bits, or in 64 (version
+// 1) when it needs them: from 27 hours on at 44.1 kHz.
+inline void putTimes(std::vector<uint8_t>& v, uint32_t flags, std::initializer_list<uint32_t> between, uint64_t duration) {
+    const bool wide = duration > 0xFFFFFFFEull;              // all ones would mean unknown
+    put32(v, flags | (wide ? 1u << 24 : 0u));
+    for (int i = wide ? 4 : 2; i > 0; --i) put32(v, 0);
+    for (uint32_t x : between) put32(v, x);
+    if (wide) put32(v, (uint32_t)(duration >> 32));
+    put32(v, (uint32_t)duration);
 }
 inline void putStr(std::vector<uint8_t>& v, const char* s) {
     v.insert(v.end(), s, s + std::strlen(s));
@@ -147,7 +161,7 @@ inline std::vector<uint8_t> stts(const Track& t) {
     std::vector<uint8_t> body;
     put32(body, 0);
     put32(body, 1);                                  // one entry
-    put32(body, (uint32_t)t.aus.size());             // sample_count
+    put32(body, (uint32_t)t.sizes.size());             // sample_count
     put32(body, t.frameLength);                      // sample_delta
     return box("stts", body);
 }
@@ -156,7 +170,7 @@ inline std::vector<uint8_t> stsc(const Track& t) {
     put32(body, 0);
     put32(body, 1);                                  // one entry
     put32(body, 1);                                  // first_chunk
-    put32(body, (uint32_t)t.aus.size());             // samples_per_chunk (all in chunk 1)
+    put32(body, (uint32_t)t.sizes.size());             // samples_per_chunk (all in chunk 1)
     put32(body, 1);                                  // sample_description_index
     return box("stsc", body);
 }
@@ -164,8 +178,8 @@ inline std::vector<uint8_t> stsz(const Track& t) {
     std::vector<uint8_t> body;
     put32(body, 0);
     put32(body, 0);                                  // sample_size 0 -> table follows
-    put32(body, (uint32_t)t.aus.size());
-    for (auto& au : t.aus) put32(body, (uint32_t)au.size());
+    put32(body, (uint32_t)t.sizes.size());
+    for (uint32_t s : t.sizes) put32(body, s);
     return box("stsz", body);
 }
 inline std::vector<uint8_t> stco_placeholder() {
@@ -209,10 +223,7 @@ inline std::vector<uint8_t> hdlr() {
 }
 inline std::vector<uint8_t> mdhd(const Track& t) {
     std::vector<uint8_t> body;
-    put32(body, 0);                                  // version 0 + flags
-    put32(body, 0); put32(body, 0);                  // creation, modification
-    put32(body, t.sampleRate);                       // timescale
-    put32(body, (uint32_t)t.aus.size() * t.frameLength); // duration
+    putTimes(body, 0, { t.sampleRate }, t.duration());   // timescale
     put16(body, 0x55c4);                             // language 'und'
     put16(body, 0);                                  // pre_defined
     return box("mdhd", body);
@@ -224,11 +235,8 @@ inline std::vector<uint8_t> mdia(const Track& t) {
 }
 inline std::vector<uint8_t> tkhd(const Track& t) {
     std::vector<uint8_t> body;
-    put32(body, 0x00000007);                         // version 0, flags = enabled|inMovie|inPreview
-    put32(body, 0); put32(body, 0);                  // creation, modification
-    put32(body, 1);                                  // track_ID
-    put32(body, 0);                                  // reserved
-    put32(body, (uint32_t)t.aus.size() * t.frameLength); // duration (movie timescale = sampleRate below)
+    // flags = enabled|inMovie|inPreview, track_ID, reserved; movie timescale = sampleRate below
+    putTimes(body, 7, { 1, 0 }, t.duration());
     put32(body, 0); put32(body, 0);                  // reserved[2]
     put16(body, 0); put16(body, 0);                  // layer, alternate_group
     put16(body, 0x0100);                             // volume 1.0
@@ -241,10 +249,7 @@ inline std::vector<uint8_t> tkhd(const Track& t) {
 }
 inline std::vector<uint8_t> mvhd(const Track& t) {
     std::vector<uint8_t> body;
-    put32(body, 0);                                  // version 0 + flags
-    put32(body, 0); put32(body, 0);                  // creation, modification
-    put32(body, t.sampleRate);                       // timescale
-    put32(body, (uint32_t)t.aus.size() * t.frameLength); // duration
+    putTimes(body, 0, { t.sampleRate }, t.duration());   // timescale
     put32(body, 0x00010000);                         // rate 1.0
     put16(body, 0x0100);                             // volume 1.0
     put16(body, 0); put32(body, 0); put32(body, 0);  // reserved
@@ -264,10 +269,11 @@ inline std::vector<uint8_t> ftyp() {
 
 } // namespace detail
 
-// Assemble a complete single-track AAC .m4a. Empty return = invalid input.
-inline std::vector<uint8_t> muxM4a(const Track& t) {
+// Everything of a single-track AAC .m4a that stands before its access units, which follow
+// one after the other. Empty: no input, or more than 4 GB, which this layout can not state.
+inline std::vector<uint8_t> headM4a(const Track& t) {
     using namespace detail;
-    if (t.asc.empty() || t.aus.empty()) return {};
+    if (t.asc.empty() || t.sizes.empty() || t.bytes > 0xFFFFFFFFull - 8) return {};
 
     std::vector<uint8_t> moovBody;
     putBytes(moovBody, mvhd(t));
@@ -286,7 +292,7 @@ inline std::vector<uint8_t> muxM4a(const Track& t) {
         if (std::memcmp(&moov[i], "stco", 4) == 0) { stcoTag = i; break; }
     }
     size_t offField = stcoTag + 4 + 4 + 4;           // within moov
-    uint32_t mdatPayload = (uint32_t)(ft.size() + moov.size() + 8);
+    const uint32_t mdatPayload = (uint32_t)(ft.size() + moov.size() + 8);
     moov[offField + 0] = (uint8_t)(mdatPayload >> 24);
     moov[offField + 1] = (uint8_t)(mdatPayload >> 16);
     moov[offField + 2] = (uint8_t)(mdatPayload >> 8);
@@ -295,10 +301,8 @@ inline std::vector<uint8_t> muxM4a(const Track& t) {
     std::vector<uint8_t> out;
     putBytes(out, ft);
     putBytes(out, moov);
-    // mdat
-    std::vector<uint8_t> mdatBody;
-    for (auto& au : t.aus) putBytes(mdatBody, au);
-    putBytes(out, box("mdat", mdatBody));
+    put32(out, (uint32_t)(8 + t.bytes));
+    putStr(out, "mdat");
     return out;
 }
 

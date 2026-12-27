@@ -2,7 +2,7 @@
 //
 // The encode loop is the aac-m4a-phase0-probe's encoder, transliterated: FDK in
 // TT_MP4_RAW, fed whole 1024-sample frames, each emitted access unit collected;
-// finalize flushes the tail and hands the AU list + ASC to Mp4Mux::muxM4a.
+// finalize flushes the tail and hands the AU list + ASC to Mp4Mux::headM4a.
 #include "M4aEncoder.h"
 
 #include "Mp4Mux.h"
@@ -47,8 +47,7 @@ bool M4aEncoder::open(const std::string& path, uint64_t /*total_frames*/) {
 // One FDK encode call. numInSamples < 0 signals EOF (drain). Collects an AU when
 // FDK emits bytes. Returns false on a real error (or a completed drain).
 static bool encodeCall(AACENCODER* enc, INT numInSamples, void* inPtr,
-                       std::vector<uint8_t>& obuf,
-                       std::vector<std::vector<uint8_t>>& aus, uint64_t& total_bytes) {
+                       std::vector<uint8_t>& obuf, M4aEncoder::Units& aus) {
     INT   inId = IN_AUDIO_DATA;
     INT   inSize = numInSamples > 0 ? numInSamples * (INT)sizeof(INT_PCM) : 0;
     INT   inEl = sizeof(INT_PCM);
@@ -66,8 +65,7 @@ static bool encodeCall(AACENCODER* enc, INT numInSamples, void* inPtr,
     if (numInSamples < 0 && r == AACENC_ENCODE_EOF && outArgs.numOutBytes == 0) return false; // drained
     if (r != AACENC_OK && r != AACENC_ENCODE_EOF) return false;
     if (outArgs.numOutBytes > 0) {
-        aus.emplace_back(obuf.data(), obuf.data() + outArgs.numOutBytes);
-        total_bytes += (uint64_t)outArgs.numOutBytes;
+        aus.add(obuf.data(), (size_t)outArgs.numOutBytes);
     }
     return true;
 }
@@ -78,7 +76,7 @@ bool M4aEncoder::feedFrame(const int16_t* interleaved, int frames) {
     // INT_PCM is int16_t on this build (no HI_RES); the interleaved s16 buffer is
     // FDK's input format directly.
     return encodeCall(enc_, (INT)(frames * (int)kChannels),
-                      (void*)interleaved, obuf, aus_, total_bytes_);
+                      (void*)interleaved, obuf, aus_);
 }
 
 bool M4aEncoder::writeFrames(const int16_t* interleaved, size_t frames) {
@@ -104,11 +102,11 @@ bool M4aEncoder::drainTail() {
     if (!residual_.empty()) {
         int rem = (int)(residual_.size() / kChannels);
         if (rem > 0) encodeCall(enc_, (INT)(rem * (int)kChannels),
-                                residual_.data(), obuf, aus_, total_bytes_);
+                                residual_.data(), obuf, aus_);
         residual_.clear();
     }
     for (int guard = 0; guard < 64; ++guard)
-        if (!encodeCall(enc_, -1, nullptr, obuf, aus_, total_bytes_)) break;
+        if (!encodeCall(enc_, -1, nullptr, obuf, aus_)) break;
     return true;
 }
 
@@ -122,25 +120,27 @@ bool M4aEncoder::finalize(bool ok) {
         t.sampleRate  = kSampleRate;
         t.channels    = kChannels;
         t.frameLength = frame_length_;
-        t.aus         = std::move(aus_);
-        double secs   = t.aus.empty() ? 0.0
-                        : (double)t.aus.size() * frame_length_ / (double)kSampleRate;
-        t.avgBitrate  = secs > 0 ? (uint32_t)(total_bytes_ * 8 / secs) : kAacDefaultBitrate;
+        t.sizes       = std::move(aus_.sizes);
+        t.bytes       = aus_.bytes;
+        double secs   = (double)t.duration() / (double)kSampleRate;
+        t.avgBitrate  = secs > 0 ? (uint32_t)(t.bytes * 8 / secs) : kAacDefaultBitrate;
 
-        std::vector<uint8_t> bytes = mp4mux::muxM4a(t);
-        if (!bytes.empty()) {
+        const std::vector<uint8_t> head = mp4mux::headM4a(t);
+        if (!head.empty()) {
             if (FILE* f = port::fopenUtf8(path_, "wb")) {
-                size_t w = std::fwrite(bytes.data(), 1, bytes.size(), f);
+                bool all = std::fwrite(head.data(), 1, head.size(), f) == head.size();
+                for (const auto& b : aus_.blocks)
+                    all = all && std::fwrite(b.data(), 1, b.size(), f) == b.size();
                 // fflush before close so a full-disk short write is seen HERE, not
                 // swallowed by a failing close (the ENOSPC-laundering lesson).
                 bool flush_ok = (std::fflush(f) == 0);
                 bool close_ok = (std::fclose(f) == 0);
-                wrote = (w == bytes.size()) && flush_ok && close_ok;
+                wrote = all && flush_ok && close_ok;
             }
         }
     }
     if (enc_) { aacEncClose(&enc_); enc_ = nullptr; }
-    aus_.clear(); aus_.shrink_to_fit();
+    aus_ = {};
     residual_.clear();
     opened_ = false;
     return wrote;

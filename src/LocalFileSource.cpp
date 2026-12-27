@@ -4,13 +4,14 @@
 // auditable-move discipline); the class methods are thin adapters over them plus
 // the seek-prime and cursor logic moved from AudioManager::seekTo/positionSec.
 #include "LocalFileSource.h"
+#include "PortUtil.h"
 #include "StringUtils.h"
 #include "CustomBackends.h" // the shared AAC/Opus/WavPack backend array
 #include "R128Gain.h"       // dbFromR128 - the one home for the R128<->RG dialect
 #include "Mp4Chapters.h"    // mp4AacChannelCount: true ASC channel count
 #include "CueResolve.h"     // cue::resolve: a virtual track path to its file and region
 
-#include <taglib/fileref.h>
+#include "TagFile.h"
 #include <taglib/tag.h>
 #include <taglib/audioproperties.h>
 #include <taglib/tpropertymap.h>
@@ -21,6 +22,7 @@
 #include <taglib/textidentificationframe.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstring>
 #include <filesystem>
 
@@ -31,12 +33,12 @@ static void populate_track_info(TrackInfo& info, const std::string& path) {
     info = {};
     info.path  = path;
     info.title = fs::path(path).stem().string();
-#ifdef _WIN32
-    auto wpath = utf8_to_wide(path);
-    TagLib::FileRef ref(wpath.c_str(), true, TagLib::AudioProperties::Fast);
-#else
-    TagLib::FileRef ref(path.c_str(), true, TagLib::AudioProperties::Fast);
-#endif
+    tagfile::Ref ref(path, true, TagLib::AudioProperties::Fast);
+    const tagfile::Audio audio = tagfile::audio(ref, path);
+    info.duration_sec = audio.seconds();
+    info.bitrate_kbps = audio.kbps;
+    info.sample_rate  = audio.rate;
+    info.channels     = audio.channels;
     if (ref.isNull()) return;
 
     // TagLib string -> UTF-8 via to8Bit(true), stored RAW.
@@ -144,18 +146,21 @@ static void populate_track_info(TrackInfo& info, const std::string& path) {
         }
         info.replaygain_db = rg_db;
     }
-    if (auto* ap = ref.audioProperties(); ap) {
-        info.duration_sec = ap->lengthInSeconds();
-        info.bitrate_kbps = ap->bitrate();
-        info.sample_rate  = ap->sampleRate();
-        info.channels     = ap->channels();
-    }
     // TagLib reports the legacy stsd channelcount for AAC (often hardcoded to 2
     // even for mono); prefer the true count from the AudioSpecificConfig.
     if (int real = mp4AacChannelCount(path); real > 0)
         info.channels = real;
     // File size for live VBR bitrate calculation
     try { info.file_size_bytes = fs::file_size(path); } catch (...) {}
+}
+
+// Ogg, MP4 or WavPack by its first bytes. When no decoder for these takes such a file,
+// miniaudio would look for MP3 frames in all of it and may play noise. (Ogg can hold FLAC,
+// which miniaudio decodes itself.)
+static bool own_container(const std::string& path) {
+    char h[8] = {};
+    if (FILE* f = port::fopenUtf8(path, "rb")) { (void)!std::fread(h, 1, sizeof(h), f); std::fclose(f); }
+    return !std::memcmp(h, "OggS", 4) || !std::memcmp(h, "wvpk", 4) || !std::memcmp(h + 4, "ftyp", 4);
 }
 
 static bool open_decoder(const std::string& path, ma_decoder& dec,
@@ -176,6 +181,8 @@ static bool open_decoder(const std::string& path, ma_decoder& dec,
     cfg.ppCustomBackendVTables = remoct_custom_backends(&nbackends);
     cfg.customBackendCount     = (ma_uint32)nbackends;
     cfg.pCustomBackendUserData = nullptr;
+    // A named format is tried first, then the custom backends, and nothing after them.
+    if (own_container(path)) cfg.encodingFormat = ma_encoding_format_flac;
 #ifdef _WIN32
     auto wpath = utf8_to_wide(path);
     return ma_decoder_init_file_w(wpath.c_str(), &cfg, &dec) == MA_SUCCESS;
@@ -236,6 +243,13 @@ bool LocalFileSource::open(const std::string& path) {
     if (core->dec.outputChannels == 0 || core->dec.outputSampleRate == 0) return false;
     prime_decoder(core->dec);
     populate_track_info(info_, phys);
+    // A length the tag reader does not know, the decoder may. Not of an MP3 file: it would be
+    // decoded to its end for that.
+    if (info_.duration_sec == 0 && fs::path(phys).extension() != ".mp3") {
+        ma_uint64 frames = 0;
+        if (ma_decoder_get_length_in_pcm_frames(&core->dec, &frames) == MA_SUCCESS)
+            info_.duration_sec = (int)std::min<ma_uint64>(frames / core->dec.outputSampleRate, INT_MAX);
+    }
     file_info_ = info_;
     core_  = std::move(core);
     path_  = path;

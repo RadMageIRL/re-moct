@@ -2,14 +2,10 @@
 // libvorbisfile. See VorbisDecoder.h for the contract. Decodes Ogg Vorbis
 // (.ogg). Output is interleaved 32-bit float PCM at the file's native rate.
 //
-// Design: the whole encoded file is slurped into memory on init (the
-// AacDecoder.cpp pattern) and served to libvorbisfile through ov_open_callbacks
-// over that buffer - vorbisfile has no op_open_memory equivalent, so the
-// fread-shaped callbacks are hand-written. Like op_open_memory, the callbacks
-// read lazily for the life of the OggVorbis_File: the slurped buffer is
-// pinned in the backend struct, never resized after open, and ov_clear runs
-// BEFORE the struct (and buffer) are deleted - a freed-buffer read would be a
-// use-after-free that only surfaces on seek or near EOF.
+// Design: the encoded file (FileBytes.h) is served to libvorbisfile through
+// ov_open_callbacks. The callbacks read lazily for the life of the
+// OggVorbis_File, so ov_clear runs BEFORE the backend struct, which holds the
+// file, is deleted.
 //
 // ov_read_float is PLANAR (float** per channel, pointing into decoder-internal
 // buffers), unlike op_read_float's interleaved output - the interleave loop
@@ -20,6 +16,7 @@
 // grep gate forbids the bare form.
 
 #include "VorbisDecoder.h"
+#include "FileBytes.h"
 
 #include <vorbis/vorbisfile.h>
 
@@ -27,62 +24,28 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <new>
+#include <limits>
 #include <vector>
-
-// 64-bit file seek/tell so files >2 GB are sized correctly rather than rejected
-// by a 32-bit ftell overflow. Same convention as AacDecoder.cpp/Mp4Chapters.cpp.
-#ifdef _WIN32
-#  define FSEEK64 _fseeki64
-#  define FTELL64 _ftelli64
-#else
-#  define FSEEK64 fseeko
-#  define FTELL64 ftello
-#endif
 
 namespace {
 
-// ── ov_callbacks over an in-memory buffer ─────────────────────────────────────
-struct MemStream {
-    const uint8_t* data = nullptr;
-    size_t size = 0;
-    size_t pos  = 0;       // may run past size (fseek-past-EOF semantics); reads then return 0
-};
-
+// ── ov_callbacks over the file ────────────────────────────────────────────────
 size_t vs_read(void* ptr, size_t size, size_t nmemb, void* ds) {
-    MemStream* m = (MemStream*)ds;
-    if (size == 0 || nmemb == 0 || m->pos >= m->size) return 0;
-    size_t items = std::min(nmemb, (m->size - m->pos) / size);
-    if (items == 0) return 0;                     // less than one whole item left
-    std::memcpy(ptr, m->data + m->pos, items * size);
-    m->pos += items * size;
-    return items;
+    return size == 0 ? 0 : ((FileCursor*)ds)->read(ptr, size * nmemb) / size;      // size is always 1
 }
-int vs_seek(void* ds, ogg_int64_t offset, int whence) {
-    MemStream* m = (MemStream*)ds;
-    ogg_int64_t base = (whence == SEEK_CUR) ? (ogg_int64_t)m->pos
-                     : (whence == SEEK_END) ? (ogg_int64_t)m->size : 0;
-    ogg_int64_t np = base + offset;
-    if (np < 0) return -1;
-    m->pos = (size_t)np;
-    return 0;
-}
-// NOTE: the ov_callbacks tell signature returns long - 32-bit on 64-bit
-// Windows, so a >2 GB .ogg would misreport there. A vorbisfile API limit,
-// not ours; multi-GB Vorbis files are effectively nonexistent.
-long vs_tell(void* ds) { return (long)((MemStream*)ds)->pos; }
+int vs_seek(void* ds, ogg_int64_t offset, int whence) { return ((FileCursor*)ds)->seek(offset, whence) ? 0 : -1; }
+// libvorbisfile takes the position as a long, which has 32 bits on Windows and on 32-bit
+// Linux. It asks for it only to learn the size of the file: see vorbis_construct.
+long vs_tell(void* ds) { return (long)((FileCursor*)ds)->pos; }
 
-const ov_callbacks g_mem_callbacks = {
-    vs_read, vs_seek, nullptr /* close: buffer owned by the backend */, vs_tell
-};
+const ov_callbacks g_callbacks = { vs_read, vs_seek, nullptr /* close: the backend's */, vs_tell };
 
 // ── the backend data source ──────────────────────────────────────────────────
 struct VorbisBackend {
     ma_data_source_base ds;        // MUST be first
 
-    std::vector<uint8_t> file;     // the callbacks read from this in place -
-                                   // it must outlive vf and never reallocate
-    MemStream mem;
+    FileBytes  file;
+    FileCursor at;
     OggVorbis_File vf {};
     bool opened = false;           // ov_clear only on a successful open
 
@@ -164,128 +127,32 @@ ma_result vorbis_construct(VorbisBackend* b) {
     ma_result r = ma_data_source_init(&dsc, &b->ds);
     if (r != MA_SUCCESS) return r;
 
-    if (!looksOgg(b->file.data(), b->file.size())) { ma_data_source_uninit(&b->ds); return MA_NO_BACKEND; }
+    // Refused rather than played up to some point before its end.
+    if (b->file.size() > (uint64_t)std::numeric_limits<long>::max()) return MA_TOO_BIG;
 
     // libvorbisfile's own parser is the Vorbis-vs-Opus discriminator: an Opus
     // (or FLAC/Theora/...) Ogg fails here with OV_ENOTVORBIS -> MA_NO_BACKEND.
     // On failure vf must NOT be ov_clear'd (vorbisfile contract).
-    b->mem = { b->file.data(), b->file.size(), 0 };
-    if (ov_open_callbacks(&b->mem, &b->vf, nullptr, 0, g_mem_callbacks) != 0) {
-        ma_data_source_uninit(&b->ds);
-        return MA_NO_BACKEND;
-    }
+    b->at.file = &b->file;
+    if (ov_open_callbacks(&b->at, &b->vf, nullptr, 0, g_callbacks) != 0) return MA_NO_BACKEND;
     b->opened = true;
 
     vorbis_info* vi = ov_info(&b->vf, -1);
-    if (!vi || vi->channels <= 0 || vi->rate <= 0) {
-        ov_clear(&b->vf); b->opened = false;
-        ma_data_source_uninit(&b->ds);
-        return MA_NO_BACKEND;
-    }
+    if (!vi || vi->channels <= 0 || vi->rate <= 0) return MA_NO_BACKEND;
     b->channels = (uint32_t)vi->channels;
     b->rate     = (uint32_t)vi->rate;
     return MA_SUCCESS;
 }
 
-#ifdef _WIN32
-bool slurpW(const wchar_t* path, std::vector<uint8_t>& out) {
-    FILE* f = _wfopen(path, L"rb");
-    if (!f) return false;
-    unsigned char hdr[4]; size_t got = fread(hdr, 1, sizeof(hdr), f);
-    if (!looksOgg(hdr, got)) { fclose(f); return false; }
-    FSEEK64(f, 0, SEEK_END); long long sz = FTELL64(f); FSEEK64(f, 0, SEEK_SET);
-    if (sz <= 0) { fclose(f); return false; }
-    out.resize((size_t)sz);
-    size_t rd = fread(out.data(), 1, (size_t)sz, f);
-    fclose(f);
-    return rd == (size_t)sz;
-}
-#endif
-bool slurpA(const char* path, std::vector<uint8_t>& out) {
-    FILE* f = fopen(path, "rb");
-    if (!f) return false;
-    unsigned char hdr[4]; size_t got = fread(hdr, 1, sizeof(hdr), f);
-    if (!looksOgg(hdr, got)) { fclose(f); return false; }
-    FSEEK64(f, 0, SEEK_END); long long sz = FTELL64(f); FSEEK64(f, 0, SEEK_SET);
-    if (sz <= 0) { fclose(f); return false; }
-    out.resize((size_t)sz);
-    size_t rd = fread(out.data(), 1, (size_t)sz, f);
-    fclose(f);
-    return rd == (size_t)sz;
-}
-
-// ── ma_decoding_backend vtable ────────────────────────────────────────────────
-ma_result be_init_memory(void* pUserData, const void* pData, size_t dataSize,
-                         const ma_decoding_backend_config* pConfig,
-                         const ma_allocation_callbacks* pAlloc, ma_data_source** ppBackend) {
-    (void)pUserData; (void)pConfig; (void)pAlloc;
-    VorbisBackend* b = new (std::nothrow) VorbisBackend();
-    if (!b) return MA_OUT_OF_MEMORY;
-    b->file.assign((const uint8_t*)pData, (const uint8_t*)pData + dataSize);
-    ma_result r = vorbis_construct(b);
-    if (r != MA_SUCCESS) { delete b; return r; }
-    *ppBackend = &b->ds;
-    return MA_SUCCESS;
-}
-
-ma_result be_init(void* pUserData, ma_read_proc onRead, ma_seek_proc onSeek, ma_tell_proc onTell,
-                  void* pRST, const ma_decoding_backend_config* pConfig,
-                  const ma_allocation_callbacks* pAlloc, ma_data_source** ppBackend) {
-    (void)onTell;
-    std::vector<uint8_t> buf;
-    unsigned char tmp[16384];
-    if (onSeek) onSeek(pRST, 0, ma_seek_origin_start);
-    for (;;) {
-        size_t got = 0;
-        ma_result r = onRead(pRST, tmp, sizeof(tmp), &got);
-        if (got > 0) buf.insert(buf.end(), tmp, tmp + got);
-        if (r != MA_SUCCESS || got == 0) break;
-    }
-    if (!looksOgg(buf.data(), buf.size())) return MA_NO_BACKEND;
-    return be_init_memory(pUserData, buf.data(), buf.size(), pConfig, pAlloc, ppBackend);
-}
-
-ma_result be_init_file(void* pUserData, const char* pFilePath,
-                       const ma_decoding_backend_config* pConfig,
-                       const ma_allocation_callbacks* pAlloc, ma_data_source** ppBackend) {
-    std::vector<uint8_t> buf;
-    if (!slurpA(pFilePath, buf)) return MA_NO_BACKEND;
-    return be_init_memory(pUserData, buf.data(), buf.size(), pConfig, pAlloc, ppBackend);
-}
-
-#ifdef _WIN32
-ma_result be_init_file_w(void* pUserData, const wchar_t* pFilePath,
-                         const ma_decoding_backend_config* pConfig,
-                         const ma_allocation_callbacks* pAlloc, ma_data_source** ppBackend) {
-    std::vector<uint8_t> buf;
-    if (!slurpW(pFilePath, buf)) return MA_NO_BACKEND;
-    return be_init_memory(pUserData, buf.data(), buf.size(), pConfig, pAlloc, ppBackend);
-}
-#endif
-
-void be_uninit(void* pUserData, ma_data_source* pBackend, const ma_allocation_callbacks* pAlloc) {
-    (void)pUserData; (void)pAlloc;
-    if (!pBackend) return;
-    VorbisBackend* b = (VorbisBackend*)pBackend;
-    if (b->opened) ov_clear(&b->vf);   // BEFORE delete: vf reads b->file via the callbacks
+void vorbis_dispose(VorbisBackend* b) {
+    if (b->opened) ov_clear(&b->vf);
     ma_data_source_uninit(&b->ds);
-    delete b;
 }
 
-ma_decoding_backend_vtable g_vorbis_backend_vtable = {
-    be_init,
-    be_init_file,
-#ifdef _WIN32
-    be_init_file_w,
-#else
-    nullptr,
-#endif
-    be_init_memory,
-    be_uninit
-};
+using Open = BackendOpen<VorbisBackend, vorbis_construct, vorbis_dispose, looksOgg>;
 
 } // namespace
 
 extern "C" ma_decoding_backend_vtable* ma_vorbis_backend_vtable(void) {
-    return &g_vorbis_backend_vtable;
+    return Open::vtable();
 }

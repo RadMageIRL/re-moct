@@ -4,7 +4,7 @@
 #include "LibraryIndex.h" // slice 15: foldPathKey, THE path-identity rule (pure, std-only header)
 #include "CueResolve.h"   // cue::resolve: what a CUE virtual track path means
 
-#include <taglib/fileref.h>
+#include "TagFile.h"
 #include <taglib/tag.h>
 #include <taglib/audioproperties.h>
 
@@ -102,19 +102,13 @@ void PlaylistManager::populateMetadata(PlaylistEntry& entry) {
         return;
     }
     entry.display_title = path_stem(entry.path);
-#ifdef _WIN32
-    TagLib::FileRef ref(utf8_to_wide(entry.path).c_str(), true,
-                        TagLib::AudioProperties::Fast);
-#else
-    TagLib::FileRef ref(entry.path.c_str(), true, TagLib::AudioProperties::Fast);
-#endif
+    tagfile::Ref ref(entry.path, true, TagLib::AudioProperties::Fast);
     if (ref.isNull()) return;
     if (auto* tag = ref.tag(); tag)
         entry.display_title = displayTitleFor(entry.path,
                                               tag->artist().to8Bit(true),
                                               tag->title().to8Bit(true));
-    if (auto* ap = ref.audioProperties(); ap)
-        entry.duration_sec = ap->lengthInSeconds();
+    entry.duration_sec = tagfile::audio(ref, entry.path).seconds();
 }
 
 // THE membership test. See the header for why it folds and why it must never split a

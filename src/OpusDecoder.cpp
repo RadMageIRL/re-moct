@@ -3,18 +3,17 @@
 // interleaved 32-bit float PCM at 48 kHz (native-float lossy decode, like
 // the Vorbis backend - op_read_float, one hop, no s16 quantize round trip).
 //
-// Design: the whole encoded file is slurped into memory on init (the
-// AacDecoder.cpp pattern - songs are a few MB; this removes a class of
-// streaming-I/O bugs) and handed to op_open_memory, so libopusfile never sees
-// a file path and Windows wide paths need nothing beyond the slurp itself.
-// libopusfile owns demux, seek, and decode; op_pcm_seek is sample-exact, so
-// there is no AacDecoder-style sample-table machinery here.
+// Design: the encoded file (FileBytes.h) is served to libopusfile through
+// callbacks, so libopusfile never sees a file path. It owns demux, seek, and
+// decode; op_pcm_seek is sample-exact, so there is no AacDecoder-style
+// sample-table machinery here.
 //
 // The include below MUST keep the explicit opus/ prefix: TagLib ships its own
 // (unrelated C++) opusfile.h and its include directory is on this target's
 // include path - a bare <opusfile.h> can resolve to the wrong header.
 
 #include "OpusDecoder.h"
+#include "FileBytes.h"
 
 #include <opus/opusfile.h>
 
@@ -22,27 +21,23 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <new>
 #include <vector>
 
-// 64-bit file seek/tell so files >2 GB are sized correctly rather than rejected
-// by a 32-bit ftell overflow. Same convention as AacDecoder.cpp/Mp4Chapters.cpp.
-#ifdef _WIN32
-#  define FSEEK64 _fseeki64
-#  define FTELL64 _ftelli64
-#else
-#  define FSEEK64 fseeko
-#  define FTELL64 ftello
-#endif
-
 namespace {
+
+// ── OpusFileCallbacks over the file ───────────────────────────────────────────
+int os_read(void* ds, unsigned char* dst, int n) { return n <= 0 ? 0 : (int)((FileCursor*)ds)->read(dst, (size_t)n); }
+int os_seek(void* ds, opus_int64 offset, int whence) { return ((FileCursor*)ds)->seek(offset, whence) ? 0 : -1; }
+opus_int64 os_tell(void* ds) { return (opus_int64)((FileCursor*)ds)->pos; }
+
+const OpusFileCallbacks g_callbacks = { os_read, os_seek, os_tell, nullptr /* close: the backend's */ };
 
 // ── the backend data source ──────────────────────────────────────────────────
 struct OpusBackend {
     ma_data_source_base ds;        // MUST be first
 
-    std::vector<uint8_t> file;     // op_open_memory reads from this in place -
-                                   // it must outlive `of` and never reallocate
+    FileBytes  file;
+    FileCursor at;
     OggOpusFile* of = nullptr;
 
     uint32_t channels = 0;
@@ -115,118 +110,27 @@ ma_result opus_construct(OpusBackend* b) {
     ma_result r = ma_data_source_init(&dsc, &b->ds);
     if (r != MA_SUCCESS) return r;
 
-    if (!looksOgg(b->file.data(), b->file.size())) { ma_data_source_uninit(&b->ds); return MA_NO_BACKEND; }
-
     // libopusfile's own parser is the Opus-vs-Vorbis discriminator: a Vorbis
     // (or FLAC/Theora/...) Ogg fails here with OP_ENOTFORMAT → MA_NO_BACKEND.
     int err = 0;
-    b->of = op_open_memory(b->file.data(), b->file.size(), &err);
-    if (!b->of) { ma_data_source_uninit(&b->ds); return MA_NO_BACKEND; }
+    b->at.file = &b->file;
+    b->of = op_open_callbacks(&b->at, &g_callbacks, nullptr, 0, &err);
+    if (!b->of) return MA_NO_BACKEND;
 
     int ch = op_channel_count(b->of, -1);
     b->channels = (ch > 0) ? (uint32_t)ch : 2;
     return MA_SUCCESS;
 }
 
-#ifdef _WIN32
-bool slurpW(const wchar_t* path, std::vector<uint8_t>& out) {
-    FILE* f = _wfopen(path, L"rb");
-    if (!f) return false;
-    unsigned char hdr[4]; size_t got = fread(hdr, 1, sizeof(hdr), f);
-    if (!looksOgg(hdr, got)) { fclose(f); return false; }
-    FSEEK64(f, 0, SEEK_END); long long sz = FTELL64(f); FSEEK64(f, 0, SEEK_SET);
-    if (sz <= 0) { fclose(f); return false; }
-    out.resize((size_t)sz);
-    size_t rd = fread(out.data(), 1, (size_t)sz, f);
-    fclose(f);
-    return rd == (size_t)sz;
-}
-#endif
-bool slurpA(const char* path, std::vector<uint8_t>& out) {
-    FILE* f = fopen(path, "rb");
-    if (!f) return false;
-    unsigned char hdr[4]; size_t got = fread(hdr, 1, sizeof(hdr), f);
-    if (!looksOgg(hdr, got)) { fclose(f); return false; }
-    FSEEK64(f, 0, SEEK_END); long long sz = FTELL64(f); FSEEK64(f, 0, SEEK_SET);
-    if (sz <= 0) { fclose(f); return false; }
-    out.resize((size_t)sz);
-    size_t rd = fread(out.data(), 1, (size_t)sz, f);
-    fclose(f);
-    return rd == (size_t)sz;
-}
-
-// ── ma_decoding_backend vtable ────────────────────────────────────────────────
-ma_result be_init_memory(void* pUserData, const void* pData, size_t dataSize,
-                         const ma_decoding_backend_config* pConfig,
-                         const ma_allocation_callbacks* pAlloc, ma_data_source** ppBackend) {
-    (void)pUserData; (void)pConfig; (void)pAlloc;
-    OpusBackend* b = new (std::nothrow) OpusBackend();
-    if (!b) return MA_OUT_OF_MEMORY;
-    b->file.assign((const uint8_t*)pData, (const uint8_t*)pData + dataSize);
-    ma_result r = opus_construct(b);
-    if (r != MA_SUCCESS) { delete b; return r; }
-    *ppBackend = &b->ds;
-    return MA_SUCCESS;
-}
-
-ma_result be_init(void* pUserData, ma_read_proc onRead, ma_seek_proc onSeek, ma_tell_proc onTell,
-                  void* pRST, const ma_decoding_backend_config* pConfig,
-                  const ma_allocation_callbacks* pAlloc, ma_data_source** ppBackend) {
-    (void)onTell;
-    std::vector<uint8_t> buf;
-    unsigned char tmp[16384];
-    if (onSeek) onSeek(pRST, 0, ma_seek_origin_start);
-    for (;;) {
-        size_t got = 0;
-        ma_result r = onRead(pRST, tmp, sizeof(tmp), &got);
-        if (got > 0) buf.insert(buf.end(), tmp, tmp + got);
-        if (r != MA_SUCCESS || got == 0) break;
-    }
-    if (!looksOgg(buf.data(), buf.size())) return MA_NO_BACKEND;
-    return be_init_memory(pUserData, buf.data(), buf.size(), pConfig, pAlloc, ppBackend);
-}
-
-ma_result be_init_file(void* pUserData, const char* pFilePath,
-                       const ma_decoding_backend_config* pConfig,
-                       const ma_allocation_callbacks* pAlloc, ma_data_source** ppBackend) {
-    std::vector<uint8_t> buf;
-    if (!slurpA(pFilePath, buf)) return MA_NO_BACKEND;
-    return be_init_memory(pUserData, buf.data(), buf.size(), pConfig, pAlloc, ppBackend);
-}
-
-#ifdef _WIN32
-ma_result be_init_file_w(void* pUserData, const wchar_t* pFilePath,
-                         const ma_decoding_backend_config* pConfig,
-                         const ma_allocation_callbacks* pAlloc, ma_data_source** ppBackend) {
-    std::vector<uint8_t> buf;
-    if (!slurpW(pFilePath, buf)) return MA_NO_BACKEND;
-    return be_init_memory(pUserData, buf.data(), buf.size(), pConfig, pAlloc, ppBackend);
-}
-#endif
-
-void be_uninit(void* pUserData, ma_data_source* pBackend, const ma_allocation_callbacks* pAlloc) {
-    (void)pUserData; (void)pAlloc;
-    if (!pBackend) return;
-    OpusBackend* b = (OpusBackend*)pBackend;
+void opus_dispose(OpusBackend* b) {
     if (b->of) op_free(b->of);
     ma_data_source_uninit(&b->ds);
-    delete b;
 }
 
-ma_decoding_backend_vtable g_opus_backend_vtable = {
-    be_init,
-    be_init_file,
-#ifdef _WIN32
-    be_init_file_w,
-#else
-    nullptr,
-#endif
-    be_init_memory,
-    be_uninit
-};
+using Open = BackendOpen<OpusBackend, opus_construct, opus_dispose, looksOgg>;
 
 } // namespace
 
 extern "C" ma_decoding_backend_vtable* ma_opus_backend_vtable(void) {
-    return &g_opus_backend_vtable;
+    return Open::vtable();
 }

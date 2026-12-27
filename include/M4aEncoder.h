@@ -18,6 +18,7 @@
 
 #include "IEncoder.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -44,6 +45,21 @@ public:
     bool writeFrames(const int16_t* interleaved, size_t frames) override;
     bool finalize(bool ok) override;
 
+    // The encoded access units until the file is written: blocks of 1 MB, since a single one
+    // would need three times the memory while it grows.
+    struct Units {
+        std::vector<std::vector<uint8_t>> blocks;
+        std::vector<uint32_t>             sizes;        // one raw AAC AU per frame
+        uint64_t                          bytes = 0;    // also for the esds bitrate hint
+        void add(const uint8_t* p, size_t n) {
+            constexpr size_t kBlock = 1u << 20;
+            if (blocks.empty() || blocks.back().size() + n > kBlock) { blocks.emplace_back(); blocks.back().reserve(std::max(n, kBlock)); }
+            blocks.back().insert(blocks.back().end(), p, p + n);
+            sizes.push_back((uint32_t)n);
+            bytes += n;
+        }
+    };
+
 private:
     bool feedFrame(const int16_t* interleaved, int frames);   // whole-frame push to FDK
     bool drainTail();                                         // flush FDK at EOF
@@ -61,7 +77,6 @@ private:
     uint32_t    frame_length_ = 1024;              // AAC-LC; set from aacEncInfo
 
     std::vector<uint8_t>              asc_;         // AudioSpecificConfig (esds)
-    std::vector<std::vector<uint8_t>> aus_;         // one raw AAC AU per frame
+    Units                             aus_;
     std::vector<int16_t>              residual_;    // <1 frame of staged PCM
-    uint64_t                          total_bytes_ = 0;  // for the esds bitrate hint
 };

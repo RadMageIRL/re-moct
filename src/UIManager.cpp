@@ -99,7 +99,7 @@ static void sclog(const char* fmt, ...) {
 #include <cstdio>
 #include <chrono>
 
-#include <taglib/fileref.h>
+#include "TagFile.h"
 #include <taglib/tag.h>
 #include <taglib/audioproperties.h>
 #include <taglib/tvariant.h>      // complexProperties("PICTURE") -> embedded cover
@@ -5700,12 +5700,7 @@ void UIManager::drawTrackInfo() {
                 const std::string tag_path = is_cue ? (cue_ok ? cue_vt.source : std::string()) : path;
                 if (!isCDTrackPath(path) && !tag_path.empty()) {
                     try {
-#ifdef _WIN32
-                        auto wp = utf8_to_wide(tag_path);
-                        TagLib::FileRef ref(wp.c_str(), true, TagLib::AudioProperties::Fast);
-#else
-                        TagLib::FileRef ref(tag_path.c_str(), true, TagLib::AudioProperties::Fast);
-#endif
+                        tagfile::Ref ref(tag_path, true, TagLib::AudioProperties::Fast);
                         if (!ref.isNull()) {
                             if (auto* tag = ref.tag(); tag) {
                                 // RAW, matching LocalFileSource: this cache is also
@@ -7846,12 +7841,7 @@ void UIManager::handleInput(int ch) {
                     tag_edit_values_[4] = ct.year > 0 ? std::to_string(ct.year) : "";
                     if (ct.title.empty()) {
                         try {
-#ifdef _WIN32
-                            auto wp = utf8_to_wide(path);
-                            TagLib::FileRef ref(wp.c_str(),true,TagLib::AudioProperties::Fast);
-#else
-                            TagLib::FileRef ref(path.c_str(),true,TagLib::AudioProperties::Fast);
-#endif
+                            tagfile::Ref ref(path, true, TagLib::AudioProperties::Fast);
                             if (!ref.isNull() && ref.tag()) {
                                 auto* t = ref.tag();
                                 if (!t->title().isEmpty())  tag_edit_values_[0] = t->title().to8Bit(true);
@@ -8427,12 +8417,7 @@ void UIManager::handleInput(int ch) {
                     qe.display_title = foldForDisplay(fs::path(p).stem().string());
                     qe.duration_sec  = 0;
                     try {
-#ifdef _WIN32
-                        auto wp = utf8_to_wide(p);
-                        TagLib::FileRef ref(wp.c_str(), true, TagLib::AudioProperties::Average);
-#else
-                        TagLib::FileRef ref(p.c_str(), true, TagLib::AudioProperties::Average);
-#endif
+                        tagfile::Ref ref(p, true, TagLib::AudioProperties::Average);
                         if (!ref.isNull()) {
                             if (auto* tag = ref.tag()) {
                                 std::string t = foldForDisplay(tag->title().to8Bit(true));
@@ -8440,8 +8425,7 @@ void UIManager::handleInput(int ch) {
                                 if (!t.empty())
                                     qe.display_title = a.empty() ? t : a + " - " + t;
                             }
-                            if (auto* ap = ref.audioProperties())
-                                qe.duration_sec = ap->lengthInSeconds();
+                            qe.duration_sec = tagfile::audio(ref, p).seconds();
                         }
                     } catch (...) {}
                 }
@@ -12830,12 +12814,8 @@ void UIManager::drawConvertConfirm() {
         try {
             // A cue track: the rate that matters is the audio file's.
             const std::string probe = cue::sourceOf(convert_single_);
-#ifdef _WIN32
-            TagLib::FileRef f(utf8_to_wide(probe).c_str(), true);
-#else
-            TagLib::FileRef f(probe.c_str(), true);
-#endif
-            if (!f.isNull() && f.audioProperties()) sr = f.audioProperties()->sampleRate();
+            tagfile::Ref f(probe, true);
+            sr = tagfile::audio(f, probe).rate;
         } catch (...) {}
         if (sr > 44100) {
             wattron(w, COLOR_PAIR(CP_STATUS_ERR) | A_BOLD);

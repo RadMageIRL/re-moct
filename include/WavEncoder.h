@@ -1,5 +1,5 @@
 // WavEncoder.h - IEncoder for WAV rip output (rip-wav-encoder slice).
-// Canonical RIFF/WAVE header + raw interleaved s16 PCM. No library - the one
+// Canonical RIFF/WAVE header (RF64 above 4 GB) + raw interleaved s16 PCM. No library - the one
 // encoder that is a near-verbatim dump of the CD read buffer. Untagged by
 // format: the tag/R128 pass skips it via the taggable row property.
 //
@@ -30,4 +30,5 @@ private:
     FILE*    f_ = nullptr;
     uint64_t declared_frames_ = 0;
     uint64_t written_frames_  = 0;
+    bool     rf64_ = false;           // larger than a RIFF header can state (4 GB, 6.7 hours)
 };

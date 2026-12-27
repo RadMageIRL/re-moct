@@ -6,12 +6,12 @@
 #include "CueResolve.h"
 #include "PortUtil.h"
 #include "StringUtils.h"
+#include "TagFile.h"
 
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 
-#include <taglib/fileref.h>
 #include <taglib/tbytevector.h>
 #include <taglib/tstring.h>
 #include <taglib/tvariant.h>
@@ -28,12 +28,7 @@ Bytes embeddedCover(const std::string& path_in) {
     const std::string path = cue::sourceOf(path_in);
     if (path.empty()) return {};
     try {
-#ifdef _WIN32
-        auto wp = utf8_to_wide(path);
-        TagLib::FileRef ref(wp.c_str(), false);
-#else
-        TagLib::FileRef ref(path.c_str(), false);
-#endif
+        tagfile::Ref ref(path);
         if (ref.isNull()) return {};
         const auto pics = ref.complexProperties("PICTURE");
         TagLib::ByteVector first, front;

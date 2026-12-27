@@ -32,7 +32,7 @@
 #include "StringUtils.h"
 
 #include <taglib/audioproperties.h>
-#include <taglib/fileref.h>
+#include "TagFile.h"
 #include <taglib/tpropertymap.h>
 
 #include <atomic>
@@ -188,13 +188,8 @@ inline bool readCapped(const std::string& path, std::size_t cap, std::string& ou
 
 // Length of an audio file in 44100 Hz frames, 0 when it can not be read.
 inline uint64_t audioLengthFrames(const std::string& path) {
-#ifdef _WIN32
-    TagLib::FileRef ref(utf8_to_wide(path).c_str(), true, TagLib::AudioProperties::Fast);
-#else
-    TagLib::FileRef ref(path.c_str(), true, TagLib::AudioProperties::Fast);
-#endif
-    if (ref.isNull() || !ref.audioProperties()) return 0;
-    const long long ms = ref.audioProperties()->lengthInMilliseconds();
+    tagfile::Ref ref(path, true, TagLib::AudioProperties::Fast);
+    const long long ms = tagfile::audio(ref, path).ms;
     if (ms <= 0) return 0;
     return static_cast<uint64_t>(ms) * 441u / 10u;
 }
@@ -507,11 +502,7 @@ inline void buildFromFlacBlock(Album& a, const FlacCue& c, const std::string& au
 
 // Tags of the audio file that make better album fields than a file name.
 inline void albumFieldsFromTags(Album& a, const std::string& audio) {
-#ifdef _WIN32
-    TagLib::FileRef ref(utf8_to_wide(audio).c_str(), false);
-#else
-    TagLib::FileRef ref(audio.c_str(), false);
-#endif
+    tagfile::Ref ref(audio);
     if (ref.isNull() || !ref.tag()) return;
     const std::string album  = ref.tag()->album().to8Bit(true);
     const std::string artist = ref.tag()->artist().to8Bit(true);
@@ -522,11 +513,7 @@ inline void albumFieldsFromTags(Album& a, const std::string& audio) {
 }
 
 inline std::string embeddedSheetText(const std::string& audio) {
-#ifdef _WIN32
-    TagLib::FileRef ref(utf8_to_wide(audio).c_str(), false);
-#else
-    TagLib::FileRef ref(audio.c_str(), false);
-#endif
+    tagfile::Ref ref(audio);
     if (ref.isNull() || !ref.file()) return {};
     const TagLib::PropertyMap props = ref.file()->properties();
     const auto it = props.find("CUESHEET");

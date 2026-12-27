@@ -160,7 +160,8 @@ track and for a radio station, and images from earlier versions. The public feat
 - OS media controls (on by default): the now-playing title, artist, and cover appear
   on the operating system's own media surface - Windows SMTC (volume/lock-screen
   overlay, media keys, scrubber) and Linux MPRIS (playerctl, desktop widgets),
-  identified as RE-MOCT rather than a generic app name
+  identified as RE-MOCT rather than a generic app name. No account is needed;
+  `os_media_control=0` in the settings file switches them off
 
 **Interface & visuals**
 - Two modes: **Classic** (a faithful MOC homage) and **Awesome** (**Ctrl+T**) - comet

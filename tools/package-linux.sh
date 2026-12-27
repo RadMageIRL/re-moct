@@ -58,7 +58,7 @@ cat > "$pkg/INSTALL.txt" <<EOF
 RE-MOCT $version for Linux x86_64
 Built and tested on Debian 13 (Trixie). It uses the system's own libraries, so another
 distribution needs the same library versions. If it does not start there, build from
-source: https://github.com/RadMageIRL/re-moct/blob/$version/BUILD.md
+source: https://github.com/RadMageIRL/re-moct/blob/v$version/BUILD.md
 
 1. Turn on Debian's "non-free" section. The AAC library is there.
    In /etc/apt/sources.list.d/debian.sources, or whichever file lists your sources, the

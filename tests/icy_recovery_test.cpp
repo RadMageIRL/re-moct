@@ -99,6 +99,12 @@ int main(int argc, char** argv) {
     if (on("hls: fMP4")) { FakeHls h; const std::string x("\0\0\0\x18""styp", 8); h.seg_audio.assign(x.begin(), x.end()); h.seg_audio.resize(5000, 1); Player p(h); CHECK(!p.s.open(FakeHls::MASTER)); CHECK(p.s.lastError() == "HLS with fMP4 segments, but without their initialization section"); }
     if (on("hls: a key tag that says NONE")) { FakeHls h; h.seg_audio = aac; h.extinf = "\n#EXT-X-KEY:METHOD=NONE"; Player p(h); CHECK(p.s.open(FakeHls::MASTER)); CHECK(p.plays(REMOCT_FORMAT_AAC)); }
     if (on("hls: the end of a recording plays out and says so")) { FakeHls h; h.seg_audio = aac; h.extinf = "\n#EXT-X-ENDLIST"; Player p(h); CHECK(p.s.open(FakeHls::MASTER)); CHECK(p.sounds()); CHECK(waitFor(20000, [&] { return p.s.lastError() == "the stream has ended"; })); CHECK(!p.s.isPrebuffered()); }
+    if (on("hls: over when it says so, also if the last read took exactly the rest")) {
+        // Once to count the reads, once to stop after the last one that was full. In one of 80
+        // runs the case above came upon this moment by chance.
+        int full = 0; for (int lap = 0; lap < 2; ++lap) { FakeHls h; h.seg_audio = aac; h.extinf = "\n#EXT-X-ENDLIST"; StreamSource s(h); CHECK(s.open(FakeHls::MASTER)); CHECK(waitFor(8000, [&] { return s.isPrebuffered(); })); port::sleepMs(500); std::vector<float> v(2048); int n = 0;
+            for (; n < 20000 && (lap ? n < full : s.isPrebuffered()); ++n) { s.readFrames(v.data(), 1024); if (!lap && std::any_of(v.end() - 64, v.end(), [](float x) { return x != 0; })) full = n + 1; port::sleepMs(2); } CHECK(full > 100);
+            CHECK(waitFor(5000, [&] { return s.lastError() == "the stream has ended"; })); CHECK(s.buffering()); s.close(); } }
     // ── Titles and details ──
     if (on("info: Latin-1 title, declared and measured bitrate, nothing left after a change")) {
         Conn c = conn("audio/aacp", aac); c.metaint = 3000; c.title = "Bj\xF6rk - J\xF3ga"; c.headers = "icy-name: x\r\nicy-br: 130\r\n"; Server v, u; v.script = {c}; v.start(); u.script = {conn("audio/mpeg", m48)}; u.start(); Player p(core::http()); CHECK(p.s.open(v.url("/live")));

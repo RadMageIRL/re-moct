@@ -33,6 +33,11 @@ done
 chmod 755 "$pkg/bin/remoct"
 find "$pkg" -type f ! -path "$pkg/bin/remoct" -exec chmod 644 {} +
 find "$pkg" -type d -exec chmod 755 {} +
+# A Windows drive under /mnt takes no rights: every file would go out as 777, as in 1.6.5.
+[ -z "$(find "$pkg" ! -type l -perm /022 -print -quit)" ] || {
+  echo "$out does not keep file rights; use a folder of the Linux file system" >&2
+  exit 1
+}
 
 # The packages that own the libraries the program asks for, plus the ones it opens while
 # running: the two sound systems, and the certificates for https.
@@ -58,7 +63,7 @@ cat > "$pkg/INSTALL.txt" <<EOF
 RE-MOCT $version for Linux x86_64
 Built and tested on Debian 13 (Trixie). It uses the system's own libraries, so another
 distribution needs the same library versions. If it does not start there, build from
-source: https://github.com/RadMageIRL/re-moct/blob/v$version/BUILD.md
+source: https://github.com/RadMageIRL/re-moct/blob/$version/BUILD.md
 
 1. Turn on Debian's "non-free" section. The AAC library is there.
    In /etc/apt/sources.list.d/debian.sources, or whichever file lists your sources, the

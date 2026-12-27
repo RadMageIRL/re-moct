@@ -5,6 +5,32 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.7] - 2026-12-27
+
+A maintenance release for one fault: the check of rip mode `[B]` checked nothing.
+
+### Fixed
+
+- **Rip mode `[B]`, Local 2-pass, compares its two reads.** The mode read every track twice and
+  then compared two checksums that it never computes. Both were always zero, so the log said
+  "OK (passes identical)" for every track, whatever the drive had delivered. This is so in every
+  version up to 1.6.6. Now the audio of the two reads is compared, and the log gives the CRC32 of
+  each.
+
+  **If you ripped discs with `[B]`:** the files are what the first read delivered, the same as with
+  `[Y]`. The fault was in the check and not in the audio, so there is no reason to think that they
+  are damaged. But that line in the log says nothing about them, and a track that read differently
+  the second time was not pointed out. To know, rip the disc again with 1.6.7, or with `[A]` if the
+  disc is in the AccurateRip database. `[A]` and `[C]` were not affected.
+- **`[B]` says so when it can not tell.** Audio that neither read could get from the disc is silence
+  in both, and two equal silences prove nothing. Such a track is "NOT VERIFIED", with the number of
+  sectors that were replaced by silence, and so is a track whose reading did not come to its end.
+  The end of the log counts the tracks that were the same, different and not verified, and the
+  message at the end of the rip names them.
+- **Audio that could not be read is silence, in every rip mode.** When a drive delivered less than it
+  was asked for and reported success, or could not read the sector after a track that some drives
+  need for their read offset, a remainder of other data could get into the file in that place.
+
 ## [1.6.6] - 2026-12-26
 
 A maintenance release: five faults repaired, nothing new.

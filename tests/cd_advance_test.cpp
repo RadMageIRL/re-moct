@@ -61,6 +61,10 @@ int main() {
         const int t = audio.cdCurrentTrack();
         heard.push_back({ t, port::tickMs() - began });
         if (heard.size() >= (size_t)(LAPS * TRACKS)) { audio.stop(); return; }
+        // A drive takes its time before the next track begins, and all the while the
+        // callback finds the old one over and says so again. Without this pause the
+        // skip that this test is about came once in many runs.
+        port::sleepMs(60);
         CHECK(audio.playCDTrack(t % TRACKS + 1));
         began = port::tickMs();
     });

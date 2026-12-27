@@ -790,7 +790,17 @@ int main() {
             while ((long)(GetTickCount() - t0) < 20000 && !stopped_at_end) {
                 am7.pollEvents();
                 reconcileNextArm(am7, pl, armed, failed);
-                if (am7.hasNextArmed()) { if (am7.nextSharesDecoder()) ++shared; else ++own; }
+                // "A decoder of its own" has two short look-alikes at a boundary, both seen
+                // when Windows wakes the two threads on the same tick of a coarse timer:
+                //  - the audio thread takes the armed source over first and clears "armed"
+                //    after it: armed, and no source. Gone when asked again.
+                //  - it does so between the two calls above. The list has not moved yet, so
+                //    the track that is playing is armed once more, until the next pass.
+                auto ownDecoder = [&] {
+                    return !am7.nextSharesDecoder() && am7.hasNextArmed() && armed != am7.currentTrack().path;
+                };
+                if (am7.nextSharesDecoder()) ++shared;
+                else if (ownDecoder()) { Sleep(1); if (ownDecoder()) ++own; }
                 if (am7.state() == PlaybackState::Playing) {
                     const TrackInfo& ct = am7.currentTrack();
                     if (titles.empty() || titles.back() != ct.title) titles.push_back(ct.title);
@@ -824,10 +834,15 @@ int main() {
     // tone has a kink there. The viz ring holds the last 2048 samples of what the
     // callback produced (46 ms), and a clean sine obeys x[n] = 2cos(w)x[n-1] - x[n-2],
     // so the ring is read every few milliseconds and every sample in it is checked
-    // against that rule, through both boundaries. Whatever is in the output for one
-    // instant shows up in several snapshots in a row; a snapshot torn by the
-    // callback writing while it is copied shows up in one. So: two violating
-    // snapshots in a row are a kink.
+    // against that rule, through both boundaries. A snapshot can also be torn by the
+    // callback writing while it is copied. That is gone a millisecond later, while a
+    // kink stays in the ring for its 46 ms. So: a violating snapshot is taken again,
+    // up to three times, a millisecond apart, and what stays is a kink.
+    //
+    // It used to be "two violating snapshots in a row". That counts on a snapshot
+    // every 4 ms, and Windows does not always give that: when it ignores
+    // timeBeginPeriod, Sleep(4) takes 15.5 ms. Then a kink was seen one to three
+    // times, and two torn copies in a row passed for a kink.
     //
     // The detector is proven on a second file, the same tone with its phase turned
     // by a quarter wave exactly at the first boundary: that kink must be found.
@@ -860,7 +875,9 @@ int main() {
             std::fclose(f);
             return true;
         };
-        struct Heard { int longest_run = 0; int snapshots = 0; int violating = 0; int max_gap_ms = 0; bool finished = false; };
+        struct Heard { int kinks = 0; int snapshots = 0; int torn = 0; double max_gap_ms = 0; bool finished = false; };
+        // GetTickCount moves in steps of 15.6 ms, too coarse to say what was looked at.
+        auto ms = [] { LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t); return 1000.0 * (double)t.QuadPart / (double)f.QuadPart; };
         auto listen = [&](const std::string& sheet) {
             Heard h;
             AudioManager am8;
@@ -880,9 +897,15 @@ int main() {
             });
             if (!am8.play(pl.currentPath().value_or(""))) return h;
             const float c = (float)(2.0 * std::cos(kW));
-            int run = 0; DWORD last = GetTickCount(); const DWORD t0 = last;
+            const double t0 = ms(); double last = t0;
             static float buf[AudioManager::VIZ_BUF_SIZE];
-            while ((long)(GetTickCount() - t0) < 20000 && !stopped) {
+            auto violates = [&] {
+                const int n = am8.copySamples(buf, AudioManager::VIZ_BUF_SIZE);
+                for (int i = 2; i < n; ++i)
+                    if (std::fabs(buf[i] - c * buf[i - 1] + buf[i - 2]) > 0.003f) return true;
+                return false;
+            };
+            while (ms() - t0 < 20000 && !stopped) {
                 am8.pollEvents();
                 reconcileNextArm(am8, pl, armed, failed);
                 // Judge only where the tone is steady: not the first moments after
@@ -892,16 +915,19 @@ int main() {
                 const double pos = am8.positionSec();
                 const bool steady = am8.state() == PlaybackState::Playing &&
                                     ((title == "One" && pos > 0.3) || title == "Two" || (title == "Three" && pos < 1.5));
-                const DWORD now = GetTickCount();
+                const double now = ms();
                 if (steady) {
-                    const int n = am8.copySamples(buf, AudioManager::VIZ_BUF_SIZE);
-                    bool bad = false;
-                    for (int i = 2; i < n && !bad; ++i)
-                        bad = std::fabs(buf[i] - c * buf[i - 1] + buf[i - 2]) > 0.003f;
+                    bool bad = violates();
+                    if (bad) {
+                        for (int again = 0; again < 3 && bad; ++again) {
+                            for (const double w = ms(); ms() - w < 1.0; ) {}
+                            bad = violates();
+                        }
+                        ++(bad ? h.kinks : h.torn);
+                    }
                     ++h.snapshots;
-                    if (bad) { ++h.violating; ++run; if (run > h.longest_run) h.longest_run = run; } else run = 0;
-                    if ((int)(now - last) > h.max_gap_ms) h.max_gap_ms = (int)(now - last);
-                } else run = 0;
+                    if (now - last > h.max_gap_ms) h.max_gap_ms = now - last;
+                }
                 last = now;
                 Sleep(4);
             }
@@ -916,23 +942,23 @@ int main() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         // A run only counts if no pause between two snapshots was long enough for
         // 46 ms of output to pass unseen. Under a loaded machine that can happen,
-        // so the tone is listened to up to three times for one fully covered run.
-        Heard clean; bool covered = false;
-        for (int attempt = 0; attempt < 3 && !covered; ++attempt) {
-            clean = listen(S8);
-            covered = clean.finished && clean.max_gap_ms < 40 && clean.snapshots > 200;
-            std::printf("P8 tone:  snapshots=%d violating=%d longest_run=%d max_gap=%dms finished=%d\n",
-                        clean.snapshots, clean.violating, clean.longest_run, clean.max_gap_ms, (int)clean.finished);
-        }
-        const Heard kink = listen(KS8);
-        std::printf("P8 kink:  snapshots=%d violating=%d longest_run=%d max_gap=%dms finished=%d\n",
-                    kink.snapshots, kink.violating, kink.longest_run, kink.max_gap_ms, (int)kink.finished);
+        // so each file is listened to up to five times for one fully covered run.
+        auto coveredRun = [&](const char* what, const std::string& sheet, Heard& h) {
+            for (int attempt = 0; attempt < 5; ++attempt) {
+                h = listen(sheet);
+                std::printf("P8 %s: snapshots=%d kinks=%d torn=%d max_gap=%.1fms finished=%d\n",
+                            what, h.snapshots, h.kinks, h.torn, h.max_gap_ms, (int)h.finished);
+                if (h.finished && h.max_gap_ms < 40 && h.snapshots > 200) return true;
+            }
+            return false;
+        };
+        Heard clean, kink;
+        CHECK(coveredRun("tone", S8, clean));     // every instant of the output was looked at
+        CHECK(clean.kinks == 0);                  // and the tone has no kink at either boundary
+        CHECK(coveredRun("kink", KS8, kink));
+        CHECK(kink.kinks >= 1);                   // the same check does find a kink that is really there
         SetThreadPriority(GetCurrentThread(), old_prio);
         timeEndPeriod(1);
-        CHECK(covered);                       // every instant of the output was looked at
-        CHECK(clean.longest_run < 2);         // and the tone has no kink at either boundary
-        CHECK(kink.finished);
-        CHECK(kink.longest_run >= 2);         // the same check does find a kink that is really there
         std::remove(T8.c_str()); std::remove(S8.c_str()); std::remove(K8.c_str()); std::remove(KS8.c_str());
     }
 

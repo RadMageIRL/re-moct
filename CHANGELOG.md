@@ -5,6 +5,24 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0-dev.4] - not released
+
+A development candidate: 1.7.0-dev.3, and what the maintenance release 1.6.7 has.
+
+### Fixed
+
+- **Rip mode `[B]` says so when it can not tell.** Audio that neither read could get from the disc
+  is silence in both, and dev.3 took that for two equal reads. Such a track is "NOT VERIFIED" now,
+  with the number of sectors that were replaced by silence, and so is a track whose reading did not
+  come to its end. The end of the log counts the tracks that were the same, different and not
+  verified. Files of such a track are not offered for the CD tracks in the playlist.
+- **Audio that could not be read is silence, in every rip mode.** When a drive delivered less than it
+  was asked for and reported success, or could not read the sector after a track that some drives
+  need for their read offset, a remainder of other data could get into the file in that place.
+- **A finished recording of a station is over when RE-MOCT says so.** For a few milliseconds it
+  could be ended and playing at once.
+- **The files in the Linux archive have ordinary rights**, as since 1.6.6.
+
 ## [1.7.0-dev.3] - not released
 
 A development candidate. A CD no longer takes the playlist's place for good.
@@ -69,14 +87,11 @@ A development candidate, like 1.7.0-dev.1 below it. Five faults that 1.6.5 has a
   that hangs, or a multiplexer that nobody reads, the next track did not start after a while,
   and plays were counted late or not at all. Now the music goes on, what plays is counted when
   it plays, and the media keys work. The screen catches up when the terminal is back.
-- **The files in the Linux archive have ordinary rights.** In the 1.6.5 archive every file could be
-  written to by every user of the system if root unpacked it. The packaging script stops now when
-  the folder it works in does not keep rights.
 
 ## [1.7.0-dev.1] - not released
 
 A development candidate. It is not a release: there is no tag, no package and no download for
-it, and 1.6.5 below is the current release.
+it. The current release is the one with the highest number and a date below.
 
 Cue sheets: an album kept as one audio file plays track by track.
 
@@ -121,6 +136,55 @@ Cue sheets: an album kept as one audio file plays track by track.
 - With a crossfade set, or when the next track is not the one that follows in the file, the
   next track is opened on a decoder of its own, as every file is.
 - CD ripping is unchanged. Ripping a disc to one file with a cue sheet is not part of this.
+
+## [1.6.7] - 2026-12-27
+
+A maintenance release for one fault: the check of rip mode `[B]` checked nothing.
+
+### Fixed
+
+- **Rip mode `[B]`, Local 2-pass, compares its two reads.** The mode read every track twice and
+  then compared two checksums that it never computes. Both were always zero, so the log said
+  "OK (passes identical)" for every track, whatever the drive had delivered. This is so in every
+  version up to 1.6.6. Now the audio of the two reads is compared, and the log gives the CRC32 of
+  each.
+
+  **If you ripped discs with `[B]`:** the files are what the first read delivered, the same as with
+  `[Y]`. The fault was in the check and not in the audio, so there is no reason to think that they
+  are damaged. But that line in the log says nothing about them, and a track that read differently
+  the second time was not pointed out. To know, rip the disc again with 1.6.7, or with `[A]` if the
+  disc is in the AccurateRip database. `[A]` and `[C]` were not affected.
+- **`[B]` says so when it can not tell.** Audio that neither read could get from the disc is silence
+  in both, and two equal silences prove nothing. Such a track is "NOT VERIFIED", with the number of
+  sectors that were replaced by silence, and so is a track whose reading did not come to its end.
+  The end of the log counts the tracks that were the same, different and not verified, and the
+  message at the end of the rip names them.
+- **Audio that could not be read is silence, in every rip mode.** When a drive delivered less than it
+  was asked for and reported success, or could not read the sector after a track that some drives
+  need for their read offset, a remainder of other data could get into the file in that place.
+
+## [1.6.6] - 2026-12-26
+
+A maintenance release: five faults repaired, nothing new.
+
+### Fixed
+
+- **A CD track is heard to its end.** The last 1.3 seconds or so of every track were cut off:
+  the end was announced when the drive had read the last sector, not when it had been heard.
+  Many tracks end in silence, which hid it; a live album does not.
+- **A CD track is no longer skipped at the change.** Now and then the track that had just begun
+  was taken for finished as well, and the one after it came.
+- **The system's media controls show title and artist without an account.** Without Last.fm,
+  ListenBrainz or Discord they said that something plays, and not what.
+- **`os_media_control=0` leaves no empty entry.** With the media controls switched off, a player
+  without a title still stood in the system's list, with keys that did nothing.
+- **On Linux, a terminal that takes no output no longer stops the music.** In a remote session
+  that hangs, or a multiplexer that nobody reads, the next track did not start after a while,
+  and plays were counted late or not at all. Now the music goes on, what plays is counted when
+  it plays, and the media keys work. The screen catches up when the terminal is back.
+- **The files in the Linux archive have ordinary rights.** In the 1.6.5 archive every file could be
+  written to by every user of the system if root unpacked it. The packaging script stops now when
+  the folder it works in does not keep rights.
 
 ## [1.6.5] - 2026-12-24
 

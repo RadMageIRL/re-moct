@@ -301,7 +301,7 @@
 
 <!-- ── Sidebar ── -->
 <nav>
-  <div class="logo">RE-MOCT<span>v1.6.5</span></div>
+  <div class="logo">RE-MOCT<span>v1.6.7</span></div>
   <div class="nav-section">Overview</div>
   <a href="#intro">Introduction</a>
   <a href="#formats">Formats</a>
@@ -330,12 +330,12 @@
 <!-- ── Main ── -->
 <main>
 
-<h1>RE-MOCT <span class="version">v1.6.5</span></h1>
+<h1>RE-MOCT <span class="version">v1.6.7</span></h1>
 
 <div class="note" style="margin-bottom:24px">
-  <strong>1.6.5 released - many more radio stations play: Ogg, FLAC and more kinds of HLS,
-  the format found by looking at the audio, a radio line that shows what is really playing,
-  and reconnects and recordings that keep what they should.</strong>
+  <strong>1.6.7 released - a maintenance release: rip mode B (Local 2-pass) really compares its
+  two reads. Up to 1.6.6 its log said "passes identical" without having compared anything; the
+  ripped files themselves were not affected.</strong>
   RE-MOCT runs on <strong>Windows</strong> and <strong>Linux</strong>. Grab a build from the
   <a href="https://github.com/RadMageIRL/re-moct/releases">GitHub Releases page</a>, or build
   from source - see <a href="#build">Build</a>. Its streaming source ships as a loadable
@@ -354,7 +354,7 @@
 <div class="hero">
   <div class="hero-line">
     <span class="left hl">CD Track 02 [F:]</span>
-    <span class="right">[REPEAT ALL] [SHUFFLE] [CD] [New Miserable Experience (1992)] [EQ] RE-MOCT v1.6.5</span>
+    <span class="right">[REPEAT ALL] [SHUFFLE] [CD] [New Miserable Experience (1992)] [EQ] RE-MOCT v1.6.7</span>
   </div>
   <div class="hero-line" style="margin-top:2px">
     <span class="left dim">Playlist [12]&nbsp;&nbsp;46m 8s</span>
@@ -415,7 +415,7 @@
 <h2 id="layout" class="section-anchor">Interface Layout</h2>
 
 <pre>┌─ RE-MOCT ─────────────────────────────────────────────────────────────────┐
-│  ► Artist - Title        [REPEAT ALL] [SHUFFLE] [CD] Album (Year)  v1.6.5 │
+│  ► Artist - Title        [REPEAT ALL] [SHUFFLE] [CD] Album (Year)  v1.6.7 │
 ├─ File Browser ───────────────────┬─ Playlist ─────────────────────────────┤
 │  [Drives]                        │  Playlist [14]  39m 40s                │
 │  [Recent]                        │  ► Green Day - Burnout           2:08  │
@@ -606,6 +606,10 @@
     <p>Best-effort offline rip with no network verification. Useful for obscure pressings not in any database. ReplayGain and cover art still applied.</p>
   </div>
   <div class="card">
+    <div class="card-title">Local 2-pass mode</div>
+    <p>As Local, and every track is read twice, with the drive's memory emptied in between, and the audio of the two reads is compared. The log gives the CRC32 of both and one of three answers: the passes are identical, they differ, or the track is not verified because some of it could not be read. Two equal reads show that the drive reads this disc the same way each time; only a database, as in AccurateRip or CUETools mode, can show that others read the same. Up to 1.6.6 the comparison had no effect.</p>
+  </div>
+  <div class="card">
     <div class="card-title">Output &amp; tagging</div>
     <p>Every tagged output format - FLAC, MP3, Opus, WavPack, and M4A - carries artist, album, title, year, track number, ReplayGain (track + album), the verification result (the AccurateRip verdict, or the CUETools verdict and disc ID in <code>[C]</code> mode), and embedded cover art. Art comes from the Cover Art Archive first; if that has nothing, RE-MOCT falls back to iTunes, then Deezer, matched by artist and album. No API keys are required.</p>
   </div>
@@ -629,7 +633,7 @@
   <div class="kb-row"><div class="kb-key">A</div><div class="kb-desc">AccurateRip - network CRC verify + drive offset correction</div></div>
   <div class="kb-row"><div class="kb-key">C</div><div class="kb-desc">CUETools - disc-wide CRC32, offset-immune, online database lookup</div></div>
   <div class="kb-row"><div class="kb-key">Y</div><div class="kb-desc">Local - best-effort rip, no verification</div></div>
-  <div class="kb-row"><div class="kb-key">B</div><div class="kb-desc">Local 2-pass - best-effort + read-twice determinism check</div></div>
+  <div class="kb-row"><div class="kb-key">B</div><div class="kb-desc">Local 2-pass - best-effort, read twice and compared</div></div>
   <div class="kb-row"><div class="kb-key">N / Esc</div><div class="kb-desc">Cancel - return to CD mode without ripping</div></div>
 </div>
 
@@ -711,6 +715,8 @@
   <div class="kb-row"><div class="kb-key">Ctrl+B</div><div class="kb-desc">ListenBrainz login - scrobbles + now-playing</div></div>
   <div class="kb-row"><div class="kb-key">Ctrl+D</div><div class="kb-desc">Discord Rich Presence - current track + album art</div></div>
 </div>
+
+<p>The system's own media controls and media keys (Windows, and MPRIS on Linux) show title and artist without any account. <code>os_media_control=0</code> in the settings file switches them off.</p>
 
 <div class="warn">Sensitive credentials in <code>remoct.conf</code> are protected at rest - the Last.fm secret, session key and pending auth token, the ListenBrainz token, and the Podcast Index secret. Windows encrypts them with DPAPI, bound to your user account; Linux scrambles them with a machine-keyed XOR, which is obfuscation rather than encryption. The Last.fm API key and usernames stay plaintext. The file is machine-local and gitignored - keep it private.</div>
 
@@ -906,7 +912,7 @@ ctest --test-dir build --output-on-failure</pre>
 <p>The single-header dependencies (miniaudio, nlohmann/json) and the vendored MD5 are checked into the repo - no separate download step. Binary output: <code>build/bin/remoct</code> (or <code>remoct.exe</code>), with the streaming plugin beside it in <code>build/bin/plugins/</code>.</p>
 
 <hr>
-<p style="font-size:11px; color:var(--muted); text-align:center">RE-MOCT v1.6.5 &nbsp;·&nbsp; C++20 &nbsp;·&nbsp; Built with PDCursesMod (Windows) / ncursesw (Linux), miniaudio, TagLib &nbsp;·&nbsp; <a href="https://github.com/RadMageIRL/re-moct" style="color:var(--accent)">github.com/RadMageIRL/re-moct</a></p>
+<p style="font-size:11px; color:var(--muted); text-align:center">RE-MOCT v1.6.7 &nbsp;·&nbsp; C++20 &nbsp;·&nbsp; Built with PDCursesMod (Windows) / ncursesw (Linux), miniaudio, TagLib &nbsp;·&nbsp; <a href="https://github.com/RadMageIRL/re-moct" style="color:var(--accent)">github.com/RadMageIRL/re-moct</a></p>
 
 </main>
 </div>

@@ -378,6 +378,9 @@ StreamSource::Then StreamSource::readEnded() {
     // start: no more will come. readFrames clears prebuffered_ when dry.
     if (ringAvailable() > 0) prebuffered_.store(true);
     while (prebuffered_.load() && ringAvailable() > 0) if (!nap(50)) return Then::Stop;
+    // A read that took exactly what was left does not know that it was the last one; only the
+    // next read would find out. Whoever sees the message below must find it over.
+    prebuffered_.store(false);
     slog("producer: stopped (%s)", fatal_.c_str());
     setLastError(fatal_);
     return Then::Stop;

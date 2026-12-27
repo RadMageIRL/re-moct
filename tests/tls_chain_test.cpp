@@ -25,6 +25,7 @@
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 using namespace std; using C = chrono::steady_clock; using tlschain::Cert; using tlschain::share; using tlschain::kept; using Chain = tlschain::Report::Chain; using F = core::CertFault;
 static int bad = 0, good = 0;
 static void ok(bool b, const string& s) { if (b) ++good; else ++bad; if (!b || getenv("VERBOSE")) printf("%s %s\n", b ? "ok  " : "FAIL", s.c_str()); }
@@ -52,9 +53,10 @@ static string der(const Ent& e) { unsigned char* p = nullptr; const int n = i2d_
 
 // ── the two servers, one thread for each connection ──
 struct Listener {
-    int fd = -1, port = 0; atomic<bool> quit{false}; thread th; mutex m; list<pair<thread, shared_ptr<atomic<bool>>>> work; set<int> open;
+    int fd = -1, port = 0; atomic<bool> quit{false}; thread th; mutex m; list<pair<thread, shared_ptr<atomic<bool>>>> work; set<int> open; size_t most = 0;
     Listener() { fd = ::socket(AF_INET, SOCK_STREAM, 0); int one = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); ::bind(fd, (sockaddr*)&a, sizeof a); ::listen(fd, 64); socklen_t n = sizeof a; getsockname(fd, (sockaddr*)&a, &n); port = ntohs(a.sin_port); }
-    void start(function<void(int)> f) { th = thread([this, f] { while (!quit) { const int c = ::accept(fd, nullptr, nullptr); if (c < 0) break; lock_guard<mutex> l(m); open.insert(c); reap(); auto over = make_shared<atomic<bool>>(false); work.emplace_back(thread([this, f, c, over] { f(c); lock_guard<mutex> l2(m); open.erase(c); ::shutdown(c, SHUT_RDWR); ::close(c); *over = true; }), over); } }); }
+    void start(function<void(int)> f) { th = thread([this, f] { while (!quit) { const int c = ::accept(fd, nullptr, nullptr); if (c < 0) break; lock_guard<mutex> l(m); open.insert(c); most = std::max(most, open.size()); reap(); auto over = make_shared<atomic<bool>>(false); work.emplace_back(thread([this, f, c, over] { f(c); lock_guard<mutex> l2(m); open.erase(c); ::shutdown(c, SHUT_RDWR); ::close(c); *over = true; }), over); } }); }
+    size_t together() { lock_guard<mutex> l(m); return std::exchange(most, open.size()); }   // the most connections open at one time since the last call
     // Joined as soon as they are over, not all at the end: a thread that is not joined keeps its stack, and a 32-bit system has room for about 500.
     void reap() { for (auto i = work.begin(); i != work.end();) if (*i->second) { i->first.join(); i = work.erase(i); } else ++i; }
     void stop() { quit = true; ::shutdown(fd, SHUT_RDWR); ::close(fd); if (th.joinable()) th.join(); { lock_guard<mutex> l(m); for (int c : open) ::shutdown(c, SHUT_RDWR); } for (auto& t : work) t.first.join(); work.clear(); }
@@ -226,7 +228,7 @@ int main() {
     section("a file");
     { core::HttpRequest q; q.url = "https://missing" + P; q.timeout_ms = 8000; const string to = (filesystem::temp_directory_path() / "f.bin").string(); auto r = core::http().fetchToFile(q, to, {}); ok(r.ok && filesystem::file_size(to) == 5, "downloaded, with one copy of its content"); q.url = "https://expired" + P; r = core::http().fetchToFile(q, to, {}); ok(!r.ok && r.cert == F::Date && !filesystem::exists(to), "refused, nothing left behind"); }
     section("16 at once");
-    { I.delay = 100; const int i = I.count(); atomic<int> g{0}; vector<thread> T; for (int k = 0; k < 16; ++k) T.emplace_back([&, k] { g += get(k % 2 ? "missing2" : "missing").ok; }); for (auto& t : T) t.join(); ok(g == 16 && I.count() - i <= 3, to_string(g.load()) + " of 16 open, " + to_string(I.count() - i) + " requests for 2 issuers"); }
+    { I.delay = 100; const int i = I.count(); atomic<int> g{0}; S.together(); vector<thread> T; for (int k = 0; k < 16; ++k) T.emplace_back([&, k] { g += get(k % 2 ? "missing2" : "missing").ok; }); for (auto& t : T) t.join(); ok(g == 16 && I.count() - i <= 3, to_string(g.load()) + " of 16 open, " + to_string(I.count() - i) + " requests for 2 issuers"); const size_t k = S.together(); ok(k >= 8, to_string(k) + " connections at one time"); }
     section("stop");
     { int32_t c = 0; thread t([&] { this_thread::sleep_for(300ms); atomic_ref<int32_t>(c).store(1); }); const auto t0 = C::now(); const auto r = get("silent", "", "GET", &c); t.join(); ok(!r.ok && r.cancelled && r.cert == F::None && since(t0) < 2000, "while an issuer is fetched, after " + to_string(since(t0)) + " ms"); ok(kept().failures() == 0, "and the address is not marked for it");
       const int i = I.count("slow"); thread a([&] { get("slow"); }); this_thread::sleep_for(300ms); c = 0; thread u([&] { this_thread::sleep_for(300ms); atomic_ref<int32_t>(c).store(1); }); const auto t1 = C::now(); const auto w = get("slow", "", "GET", &c); u.join(); ok(w.cancelled && since(t1) < 1200 && I.count("slow") == i + 1, "while another one fetches the same, after " + to_string(since(t1)) + " ms"); a.join(); ok(get("missing").ok, "and the next one works"); }
@@ -243,7 +245,7 @@ int main() {
     section("handshakes of other threads leave the request alone");
     { auto p = make_shared<tlschain::Peer>(); SSL_CTX* c = SSL_CTX_new(TLS_client_method()); SSL_CTX_set_verify(c, SSL_VERIFY_PEER, nullptr); X509_STORE_add_cert(SSL_CTX_get_cert_store(c), E["root"].x.get()); SSL_CTX_set_cert_verify_callback(c, &tlschain::Peer::verify, p.get()); p->begin(); atomic<int> n{0};
       auto shake = [&] { const int f = ::socket(AF_INET, SOCK_STREAM, 0); sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons((uint16_t)S.port); if (::connect(f, (sockaddr*)&a, sizeof a) == 0) { SSL* s = SSL_new(c); SSL_set_fd(s, f); SSL_set_tlsext_host_name(s, "missing.localhost"); n += SSL_connect(s) != 1; SSL_free(s); } ::close(f); };
-      vector<thread> T; for (int k = 0; k < 4; ++k) T.emplace_back([&] { for (int i = 0; i < 25; ++i) shake(); }); for (auto& x : T) x.join(); ok(n == 100 && !p->pending() && p->report.host.empty(), to_string(n.load()) + " refused, nothing left behind"); shake(); ok(p->pending() && p->report.host == "missing.localhost", "its own thread does"); p->end(); p->clear(); shake(); ok(!p->pending(), "and not after the request"); SSL_CTX_free(c); ERR_clear_error(); }
+      S.together(); vector<thread> T; for (int k = 0; k < 4; ++k) T.emplace_back([&] { for (int i = 0; i < 25; ++i) shake(); }); for (auto& x : T) x.join(); ok(n == 100 && !p->pending() && p->report.host.empty(), to_string(n.load()) + " refused, nothing left behind"); { const size_t k = S.together(); ok(k >= 2, to_string(k) + " connections at one time"); } shake(); ok(p->pending() && p->report.host == "missing.localhost", "its own thread does"); p->end(); p->clear(); shake(); ok(!p->pending(), "and not after the request"); SSL_CTX_free(c); ERR_clear_error(); }
 
     section("everything together may take 8 s");
     { I.delay = 3000; const auto t = C::now(); const auto d = direct("deep"); ok(d.rc != CURLE_OK && d.r.fetched == 3 && since(t) >= 7500 && since(t) < 9500, to_string(since(t)) + " ms, " + to_string(d.r.fetched) + " requests"); kept().reset();

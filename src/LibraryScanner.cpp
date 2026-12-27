@@ -4,7 +4,7 @@
 #include "PortUtil.h"      // port::fopenUtf8, port::statFile
 #include "StringUtils.h"   // utf8_to_wide
 
-#include <taglib/fileref.h>
+#include "TagFile.h"
 #include <taglib/tag.h>
 #include <taglib/tpropertymap.h>   // PropertyMap is only forward-declared in tag.h
 #include <taglib/audioproperties.h>
@@ -23,11 +23,6 @@ namespace {
 
 // TagLib::FileName is wide on Windows and narrow on POSIX - the same shape every
 // other call site in the tree uses (ArtEmbed.cpp, ConvertJob.cpp, GainScan.cpp).
-#ifdef _WIN32
-#  define TL_PATH(p) utf8_to_wide(p).c_str()
-#else
-#  define TL_PATH(p) (p).c_str()
-#endif
 
 // Build an fs::path WITHOUT a narrow-to-wide conversion on Windows. A wstring
 // constructed path cannot throw; a std::string one throws for any path that is
@@ -61,7 +56,7 @@ std::string tagStr(const TagLib::String& s) {
 // the record (an unreadable file the user can see and play beats a silently
 // incomplete library) but counts it.
 bool readTags(const std::string& path, LibraryTrack& t) {
-    TagLib::FileRef ref(TL_PATH(path), true, TagLib::AudioProperties::Fast);
+    tagfile::Ref ref(path, true, TagLib::AudioProperties::Fast);
     if (ref.isNull() || !ref.file() || !ref.file()->isValid()) return false;
 
     bool any = false;
@@ -101,10 +96,8 @@ bool readTags(const std::string& path, LibraryTrack& t) {
         }
         if (!t.album_artist.empty() || t.disc_no != 0) any = true;
     }
-    if (const TagLib::AudioProperties* ap = ref.audioProperties()) {
-        t.duration_sec = static_cast<int32_t>(ap->lengthInSeconds());
-        if (t.duration_sec != 0) any = true;
-    }
+    t.duration_sec = static_cast<int32_t>(tagfile::audio(ref, path).seconds());
+    if (t.duration_sec != 0) any = true;
     return any;
 }
 

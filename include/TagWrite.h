@@ -5,7 +5,7 @@
 // string, and writing that string would replace the list with it.
 
 #include "StringUtils.h"
-#include <fileref.h>
+#include "TagFile.h"
 #include <tag.h>
 #include <string>
 
@@ -15,12 +15,8 @@ namespace tagwrite {
 // them. A locked or read-only file gives false and is left as it was.
 inline bool save(const std::string& path, const std::string (&v)[5]) {
     try {
-#ifdef _WIN32
-        const std::wstring wp = utf8_to_wide(path);
-        TagLib::FileRef ref(wp.c_str(), false, TagLib::AudioProperties::Fast);
-#else
-        TagLib::FileRef ref(path.c_str(), false, TagLib::AudioProperties::Fast);
-#endif
+        if (!tagfile::canTag(path)) return false;
+        tagfile::Ref ref(path, false, TagLib::AudioProperties::Fast);
         if (ref.isNull() || !ref.tag()) return false;
         TagLib::Tag* tag = ref.tag();
         bool changed = false;

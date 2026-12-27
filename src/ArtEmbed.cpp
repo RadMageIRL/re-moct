@@ -5,6 +5,7 @@
 
 #include "StringUtils.h"   // utf8_to_wide
 
+#include "TagFile.h"
 #include <taglib/attachedpictureframe.h>
 #include <taglib/apefile.h>
 #include <taglib/apetag.h>
@@ -28,11 +29,6 @@
 
 namespace fs = std::filesystem;
 
-#ifdef _WIN32
-#define TL_PATH(p) utf8_to_wide(p).c_str()
-#else
-#define TL_PATH(p) (p).c_str()
-#endif
 
 namespace {
 
@@ -73,12 +69,12 @@ std::optional<ArtBlob> extractEmbeddedArt(const std::string& path) {
     const std::string ext = lowerExt(path);
     try {
         if (ext == ".flac") {
-            TagLib::FLAC::File f(TL_PATH(path), false);
+            tagfile::File<TagLib::FLAC::File> f(path);
             if (!f.isValid()) return std::nullopt;
             return fromPictureList(f.pictureList());
         }
         if (ext == ".mp3") {
-            TagLib::MPEG::File f(TL_PATH(path), false);
+            tagfile::File<TagLib::MPEG::File> f(path);
             if (!f.isValid() || !f.ID3v2Tag()) return std::nullopt;
             TagLib::ID3v2::AttachedPictureFrame* best = nullptr;
             for (auto* fr : f.ID3v2Tag()->frameList("APIC")) {
@@ -91,7 +87,7 @@ std::optional<ArtBlob> extractEmbeddedArt(const std::string& path) {
             return blobFrom(best->picture(), best->mimeType().to8Bit(true));
         }
         if (ext == ".m4a" || ext == ".m4b" || ext == ".mp4") {
-            TagLib::MP4::File f(TL_PATH(path), false);
+            tagfile::File<TagLib::MP4::File> f(path);
             if (!f.isValid() || !f.tag()) return std::nullopt;
             TagLib::MP4::CoverArtList covers = f.tag()->item("covr").toCoverArtList();
             if (covers.isEmpty()) return std::nullopt;
@@ -100,12 +96,12 @@ std::optional<ArtBlob> extractEmbeddedArt(const std::string& path) {
             return blobFrom(c.data(), mime);
         }
         if (ext == ".opus" || ext == ".ogg") {
-            TagLib::Ogg::Opus::File f(TL_PATH(path), false);
+            tagfile::File<TagLib::Ogg::Opus::File> f(path);
             if (!f.isValid() || !f.tag()) return std::nullopt;
             return fromPictureList(f.tag()->pictureList());
         }
         if (ext == ".wv") {
-            TagLib::WavPack::File f(TL_PATH(path), false);
+            tagfile::File<TagLib::WavPack::File> f(path);
             if (!f.isValid() || !f.APETag()) return std::nullopt;
             // APE::Tag::itemListMap() upper-cases every key for lookup (the item
             // is still stored on disk as "Cover Art (Front)", matching the rip).
@@ -128,7 +124,7 @@ bool embedArt(const std::string& path, RipFormat fmt, const ArtBlob& blob) {
     try {
         switch (fmt) {
             case RipFormat::Mp3: {
-                TagLib::MPEG::File f(TL_PATH(path), false);
+                tagfile::File<TagLib::MPEG::File> f(path);
                 if (!f.isValid()) return false;
                 auto* tag = f.ID3v2Tag(true); if (!tag) return false;
                 auto* ap = new TagLib::ID3v2::AttachedPictureFrame();
@@ -140,7 +136,7 @@ bool embedArt(const std::string& path, RipFormat fmt, const ArtBlob& blob) {
                 return f.save(TagLib::MPEG::File::ID3v2, TagLib::File::StripNone, TagLib::ID3v2::v4);
             }
             case RipFormat::Flac: {
-                TagLib::FLAC::File f(TL_PATH(path), false);
+                tagfile::File<TagLib::FLAC::File> f(path);
                 if (!f.isValid()) return false;
                 auto* pic = new TagLib::FLAC::Picture();
                 pic->setMimeType(mime);
@@ -151,7 +147,7 @@ bool embedArt(const std::string& path, RipFormat fmt, const ArtBlob& blob) {
                 return f.save();
             }
             case RipFormat::Opus: {
-                TagLib::Ogg::Opus::File f(TL_PATH(path), false);
+                tagfile::File<TagLib::Ogg::Opus::File> f(path);
                 if (!f.isValid() || !f.tag()) return false;
                 auto* pic = new TagLib::FLAC::Picture();
                 pic->setMimeType(mime);
@@ -162,7 +158,7 @@ bool embedArt(const std::string& path, RipFormat fmt, const ArtBlob& blob) {
                 return f.save();
             }
             case RipFormat::WavPack: {
-                TagLib::WavPack::File f(TL_PATH(path), false);
+                tagfile::File<TagLib::WavPack::File> f(path);
                 if (!f.isValid()) return false;
                 auto* tag = f.APETag(true); if (!tag) return false;
                 const char* fname = (mime == "image/png") ? "cover.png" : "cover.jpg";
@@ -173,7 +169,7 @@ bool embedArt(const std::string& path, RipFormat fmt, const ArtBlob& blob) {
                 return f.save();
             }
             case RipFormat::M4a: {
-                TagLib::MP4::File f(TL_PATH(path), false);
+                tagfile::File<TagLib::MP4::File> f(path);
                 if (!f.isValid() || !f.tag()) return false;
                 auto cf = (mime == "image/png") ? TagLib::MP4::CoverArt::PNG
                                                 : TagLib::MP4::CoverArt::JPEG;

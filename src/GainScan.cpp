@@ -9,7 +9,7 @@
 
 #include <ebur128.h>
 
-#include <taglib/fileref.h>
+#include "TagFile.h"
 #include <taglib/tpropertymap.h>
 #include <taglib/tstring.h>
 #include <taglib/id3v2tag.h>
@@ -30,11 +30,6 @@
 
 namespace fs = std::filesystem;
 
-#ifdef _WIN32
-#define TL_PATH(p) utf8_to_wide(p).c_str()
-#else
-#define TL_PATH(p) (p).c_str()
-#endif
 
 namespace {
 
@@ -67,7 +62,7 @@ bool taggableExt(const std::string& e) {
 // own read logic. Pre-fix BLOB MP3s are PropertyMap-invisible and thus
 // "untagged" here: the scan heals them (the flagged side-effect).
 bool hasTrackGain(const std::string& path, const std::string& ext) {
-    TagLib::FileRef ref(TL_PATH(path), false);
+    tagfile::Ref ref(path);
     if (ref.isNull() || !ref.file()) return false;
     const char* key = (ext == ".opus") ? "R128_TRACK_GAIN" : "REPLAYGAIN_TRACK_GAIN";
     return !ref.file()->properties()[key].isEmpty();
@@ -75,7 +70,7 @@ bool hasTrackGain(const std::string& path, const std::string& ext) {
 
 // ── the dialect writers (tagCut/tagFile shapes, gain/peak only) ─────────────
 bool writeFlac(const std::string& p, double gain, double peak) {
-    TagLib::FLAC::File f(TL_PATH(p), false);
+    tagfile::File<TagLib::FLAC::File> f(p);
     if (!f.isValid()) return false;
     auto* tag = f.xiphComment(true); if (!tag) return false;
     tag->addField("REPLAYGAIN_TRACK_GAIN", TagLib::String(rgStr(gain),     TagLib::String::UTF8), true);
@@ -84,7 +79,7 @@ bool writeFlac(const std::string& p, double gain, double peak) {
 }
 
 bool writeMp3(const std::string& p, double gain, double peak) {
-    TagLib::MPEG::File f(TL_PATH(p), false);
+    tagfile::File<TagLib::MPEG::File> f(p);
     if (!f.isValid()) return false;
     auto* tag = f.ID3v2Tag(true); if (!tag) return false;
     // Heal: remove EVERY prior REPLAYGAIN_* TXXX - both the pre-fix blob
@@ -109,7 +104,7 @@ bool writeMp3(const std::string& p, double gain, double peak) {
 }
 
 bool writeOpus(const std::string& p, double gain) {   // R128 dialect; no peak
-    TagLib::Ogg::Opus::File f(TL_PATH(p), false);
+    tagfile::File<TagLib::Ogg::Opus::File> f(p);
     if (!f.isValid()) return false;
     auto* tag = f.tag(); if (!tag) return false;
     tag->addField("R128_TRACK_GAIN",
@@ -118,7 +113,7 @@ bool writeOpus(const std::string& p, double gain) {   // R128 dialect; no peak
 }
 
 bool writeWv(const std::string& p, double gain, double peak) {
-    TagLib::WavPack::File f(TL_PATH(p), false);
+    tagfile::File<TagLib::WavPack::File> f(p);
     if (!f.isValid()) return false;
     auto* tag = f.APETag(true); if (!tag) return false;
     tag->addValue("REPLAYGAIN_TRACK_GAIN", TagLib::String(rgStr(gain),     TagLib::String::UTF8), true);
@@ -129,7 +124,7 @@ bool writeWv(const std::string& p, double gain, double peak) {
 bool writeM4a(const std::string& p, double gain, double peak) {
     // MP4: the PropertyMap route (freeform REPLAYGAIN atoms) - the same
     // surface the player's read path consults.
-    TagLib::MP4::File f(TL_PATH(p), false);
+    tagfile::File<TagLib::MP4::File> f(p);
     if (!f.isValid()) return false;
     auto pm = f.properties();
     pm.replace("REPLAYGAIN_TRACK_GAIN", TagLib::StringList(TagLib::String(rgStr(gain),     TagLib::String::UTF8)));

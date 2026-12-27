@@ -5,6 +5,34 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.8] - Unreleased
+
+Maintenance release. Corrects the handling of audio files larger than 2 GB.
+
+### Changed
+
+- AAC, M4A, Opus, Ogg Vorbis and WavPack files larger than 256 MB are read from disk during playback
+  instead of being loaded into memory.
+
+### Fixed
+
+- 32-bit Linux: the duration of WAV files larger than 2 GB is reported correctly, and tags in files of
+  that size are read and written at the correct position.
+- RF64 and BW64 files, the WAV formats for more than 4 GB, report the correct duration.
+- Converting to WAV writes an RF64 file when the audio exceeds 4 GB. Previously, the file stated an
+  incorrect size.
+- M4A files longer than 27 hours state the correct duration.
+- The duration of raw AAC files is shown during playback.
+- Damaged or unsupported Ogg, MP4 and WavPack files are rejected immediately. Previously, they could be
+  searched for MP3 audio and played as noise.
+- Windows: opening an Ogg Vorbis file larger than 2 GB no longer stops the program from responding.
+
+### Limitations
+
+- Ogg Vorbis files larger than 2 GB cannot be played on Windows or 32-bit Linux.
+- Tags cannot be written to RF64 or BW64 files.
+- M4A output is limited to 4 GB.
+
 ## [1.6.7] - 2026-12-27
 
 Maintenance release. Corrects the verification performed by rip mode `[B]`.

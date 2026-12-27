@@ -282,8 +282,11 @@ static bool readSectors(core::ICdDevice& dev, uint32_t lba, int count,
             }
         }
     } else {
-        // Standard CDDA mode
-        std::memcpy(pcm_buf, tmp.data(), std::min((int)bytes, SECTOR_BYTES*count));
+        // Standard CDDA mode. A drive that says yes and delivers less has not read these
+        // sectors: the rest of the buffer still holds what was in it before, and with it
+        // two reads would agree about audio that came from neither.
+        if (bytes != (std::size_t)SECTOR_BYTES * count) return false;
+        std::memcpy(pcm_buf, tmp.data(), bytes);
     }
     return true;
 }
@@ -359,6 +362,18 @@ static void flushDriveCache(core::ICdDevice& dev, uint32_t target_lba, uint32_t 
         if (lo + (uint32_t)done + (uint32_t)n >= end) break;
         readSectorsWithRetry(dev, lo + (uint32_t)done, n, buf.data(), use_c2, &c2);
     }
+}
+
+// ─── What [B] can say after reading a track twice ─────────────────────────────
+// By the audio itself, not by the AccurateRip checksums, which are not computed in this
+// mode. Two equal checksums are not enough: sectors that neither read could deliver are
+// silence in both, and equal silence says nothing about the disc.
+enum class TwoReads { Same, Differ, Unread, Unfinished };
+static TwoReads compareReads(const ReadAccount& a, const ReadAccount& b) {
+    if (!a.complete || !b.complete) return TwoReads::Unfinished;
+    if (a.pcm_crc != b.pcm_crc)     return TwoReads::Differ;
+    if (a.filled || b.filled)       return TwoReads::Unread;
+    return TwoReads::Same;
 }
 
 // CDDB disc ID — IDENTITY, NOT ADDRESSES. The CDDB/FreeDB algorithm is defined
@@ -1400,8 +1415,10 @@ ARTrackResult CDRipper::ripTrack(core::ICdDevice&   dev,
         int16_t tail[SECTOR_SAMPLES * 2] = {};
         if (!is_last) {
             uint8_t extra_raw[SECTOR_BYTES]; int c2d = 0;
-            readSectorsWithRetry(dev, lba, 1, extra_raw, use_c2, &c2d,
-                                 account ? &account->filled : nullptr);
+            if (!readSectorsWithRetry(dev, lba, 1, extra_raw, use_c2, &c2d)) {
+                std::memset(extra_raw, 0, sizeof extra_raw);   // silence, as everywhere, and counted
+                if (account) ++account->filled;
+            }
             // The delivery starts exactly at the disc position we need — no skip
             std::memcpy(tail, extra_raw, (size_t)corr_sub_skip * 2 * sizeof(int16_t));
         }
@@ -1837,7 +1854,8 @@ void CDRipper::worker(std::string          drive_letter,
     // ripTrack. Combined after the loop for true album gain, then destroyed.
     std::vector<ebur128_state*> album_states(toc_track_count, nullptr);
     bool any_error = false;
-    int  differing = 0;                   // [B]: tracks whose two reads were not the same
+    // [B] only: tracks whose two reads were the same, were not, or could not be compared.
+    int  reads_same = 0, reads_differ = 0, reads_open = 0;
 
     // CTDB CRC state threads across all tracks (initialized with seed 0xFFFFFFFF)
     ARTrackResult ctdb_state;
@@ -1869,10 +1887,10 @@ void CDRipper::worker(std::string          drive_letter,
 
         RGResult rg;
         ebur128_state* ebur_kept = nullptr;   // Pass 1 loudness state (kept unless Pass 2 wins)
-        // Counts the sectors that were given up on. Nothing else: without the clamp,
-        // which is not set here, it has no part in what is read or from where.
+        // Counts the sectors given up on and takes the checksum of the audio. Nothing else:
+        // without the clamp, which is not set here, it has no part in what is read or from where.
         ReadAccount acct;
-        bool        passes_differ = false;    // [B] only
+        TwoReads    two_reads = TwoReads::Unfinished;   // [B] only
         ARTrackResult ar = ripTrack(*dev, trk, i, toc_track_count,
                                     item.is_first, item.is_last,
                                     use_c2,
@@ -2194,36 +2212,47 @@ void CDRipper::worker(std::string          drive_letter,
         // bytes from RAM and make a damaged rip look clean. Doubles rip time --
         // which is why it's a separate mode from fast best-effort [Y].
         else if (mode == RipMode::LocalVerify) {
-            flushDriveCache(*dev, trk.lba(), full_leadout_frame - kMsfLeadIn, use_c2);  // LBA: both are read bounds (F0-S1)
-            const auto det_outs = withSuffix(outs, ".det");
-            RGResult      rgd;
-            ReadAccount   acctd;
-            ripTrack(*dev, trk, i, toc_track_count, item.is_first, item.is_last,
-                                         use_c2, det_outs, opt, rgd, cb,
-                                         log_path, mode, drive_offset,
-                                         ctdb_state.ctdb_crc, ctdb_state.ctdb_bytes,
-                                         eff_pressing, 0, nullptr, &acctd);
-            // By the audio itself. The AccurateRip checksums stood here until 1.7.0-dev.3;
-            // they are not computed in this mode, so nothing was ever found to differ.
-            const bool deterministic = acct.complete && acctd.complete && acct.pcm_crc == acctd.pcm_crc;
-            passes_differ = !deterministic;
-            differing += passes_differ;
+            ReadAccount acct2;
+            if (acct.complete && !cancel_.load()) {
+                flushDriveCache(*dev, trk.lba(), full_leadout_frame - kMsfLeadIn, use_c2);  // LBA: both are read bounds (F0-S1)
+                const auto det_outs = withSuffix(outs, ".det");
+                RGResult   rgd;
+                ripTrack(*dev, trk, i, toc_track_count, item.is_first, item.is_last,
+                         use_c2, det_outs, opt, rgd, cb,
+                         log_path, mode, drive_offset,
+                         ctdb_state.ctdb_crc, ctdb_state.ctdb_bytes,
+                         eff_pressing, 0, nullptr, &acct2);
+                std::error_code ec;
+                for (const auto& o : det_outs) fs::remove(o.path, ec);
+            }
+            two_reads = compareReads(acct, acct2);
+            if      (two_reads == TwoReads::Same)   ++reads_same;
+            else if (two_reads == TwoReads::Differ) ++reads_differ;
+            else                                    ++reads_open;
             FILE* lf = port::fopenUtf8(log_path, "a");
             if (lf) {
-                fprintf(lf, "Track %d determinism: %s (audio CRC32: pass1 %08x  pass2 %08x)\n",
-                        tnum, deterministic ? "OK (passes identical)"
-                                            : "FAIL (passes differ -- bad rip)",
-                        acct.pcm_crc, acctd.pcm_crc);
+                const char* verdict =
+                    two_reads == TwoReads::Same   ? "OK (passes identical)" :
+                    two_reads == TwoReads::Differ ? "FAIL (passes differ -- bad rip)" :
+                    two_reads == TwoReads::Unread ? "NOT VERIFIED (some audio could not be read)" :
+                    cancel_.load()                ? "NOT VERIFIED (cancelled)" :
+                    !acct.complete                ? "NOT VERIFIED (pass 1 did not finish, the track was not saved)"
+                                                  : "NOT VERIFIED (pass 2 did not finish)";
+                fprintf(lf, "Track %d determinism: %s", tnum, verdict);
+                if (acct.complete && acct2.complete)
+                    fprintf(lf, " (audio CRC32: pass1 %08x  pass2 %08x)", acct.pcm_crc, acct2.pcm_crc);
+                if (acct.filled || acct2.filled)
+                    fprintf(lf, " (sectors replaced by silence: pass1 %u  pass2 %u)", acct.filled, acct2.filled);
+                fprintf(lf, "\n");
                 fclose(lf);
             }
-            std::error_code ec;
-            for (const auto& o : det_outs) fs::remove(o.path, ec);
         }
 
         ar_results[i]    = ar;
         rg_results[i]    = rg;
         album_states[i]  = ebur_kept;   // null if this track failed; owned until album calc
-        noteRipped(tnum, ebur_kept && acct.filled == 0 && !passes_differ && !cancel_.load(), outs);
+        noteRipped(tnum, ebur_kept && acct.filled == 0 && !cancel_.load()
+                         && (mode != RipMode::LocalVerify || two_reads == TwoReads::Same), outs);
 
         // Report AR result with Pass label matching dBpoweramp style
         if (cb) {
@@ -2248,7 +2277,12 @@ void CDRipper::worker(std::string          drive_letter,
                 p.status_msg = "Track "+std::to_string(tnum)
                              +" ripped & kept -- AR inconclusive (preamble read error, see log)"; break;
             default:
-                p.status_msg = "Track "+std::to_string(tnum)+" ripped (AR skipped)"; break;
+                p.status_msg = "Track "+std::to_string(tnum)
+                             +(mode != RipMode::LocalVerify        ? " ripped (AR skipped)" :
+                               two_reads == TwoReads::Same         ? " ripped, both reads the same" :
+                               two_reads == TwoReads::Differ       ? " ripped, THE TWO READS DIFFER, see log" :
+                               acct.complete                       ? " ripped, NOT verified, see log"
+                                                                   : " NOT saved, see log"); break;
             }
             cb(p);
             port::sleepMs(300); // brief pause so user can read each track result
@@ -2919,6 +2953,9 @@ void CDRipper::worker(std::string          drive_letter,
             else
                 fprintf(lf, "AR: %d v2 + %d v1 matched, %d not found / %d total\n",
                         ar_v2, ar_v1, ar_none, sel_count);
+            if (mode == RipMode::LocalVerify)
+                fprintf(lf, "Two reads: %d the same, %d different, %d not verified / %d total\n",
+                        reads_same, reads_differ, reads_open, sel_count);
             // CD-S2: on a whole-disc rip this block is unchanged, character for
             // character. On a partial one it names every disc-level artifact that
             // was omitted and why, so nothing is missing silently.
@@ -2980,11 +3017,19 @@ void CDRipper::worker(std::string          drive_letter,
         if (cb) {
             RipProgress p; p.state=RipState::Done; p.track=sel_count; p.total=sel_count; p.pct=100;
             std::ostringstream ss;
-            if (differing > 0)
-                ss << "Rip complete, but " << differing << (differing == 1 ? " track" : " tracks")
-                   << " read differently the second time, see the log  -> " << out_dir;
-            else ss << "Rip complete!  AR: " << ar_v2 << "v2 + " << ar_v1 << "v1 / "
-               << sel_count << " tracks  -> " << out_dir;
+            if (mode != RipMode::LocalVerify)
+                ss << "Rip complete!  AR: " << ar_v2 << "v2 + " << ar_v1 << "v1 / "
+                   << sel_count << " tracks  -> " << out_dir;
+            else if (reads_differ == 0 && reads_open == 0)
+                ss << "Rip complete!  Read twice, the same: " << reads_same << " / "
+                   << sel_count << " tracks  -> " << out_dir;
+            else {
+                ss << "Rip complete, but ";
+                if (reads_differ) ss << reads_differ << (reads_differ == 1 ? " track" : " tracks") << " read differently the second time";
+                if (reads_differ && reads_open) ss << ", ";
+                if (reads_open) ss << reads_open << (reads_open == 1 ? " track" : " tracks") << " not verified";
+                ss << ", see the log  -> " << out_dir;
+            }
             p.status_msg = ss.str();
             cb(p);
         }

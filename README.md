@@ -118,7 +118,10 @@ track and for a radio station, and images from earlier versions. The public feat
     lookup; the verdict and the disc ID it was checked under are written into every
     track's tags, so a rip can be re-checked later without reading the disc again
   - **[Y] Local** - best-effort offline rip
-  - **[B] Local 2-pass** - best-effort plus a read-twice determinism check
+  - **[B] Local 2-pass** - best-effort, and every track is read twice and the two reads are
+    compared; the log says for each track whether they were the same, different, or not
+    readable. (Up to 1.6.6 this comparison had no effect, see the
+    [changelog](CHANGELOG.md#167---2026-12-27))
 - Selectable output - **FLAC, MP3, WAV, Opus, WavPack, M4A** (AAC-LC), any
   combination - with per-format quality on a per-row editor (FLAC level; MP3
   V-scale or a CBR bitrate; Opus bitrate; AAC VBR 1-5 ladder or a CBR bitrate;
@@ -185,7 +188,8 @@ track and for a radio station, and images from earlier versions. The public feat
 - OS media controls (on by default): the now-playing title, artist, and cover appear
   on the operating system's own media surface - Windows SMTC (volume/lock-screen
   overlay, media keys, scrubber) and Linux MPRIS (playerctl, desktop widgets),
-  identified as RE-MOCT rather than a generic app name
+  identified as RE-MOCT rather than a generic app name. No account is needed;
+  `os_media_control=0` in the settings file switches them off
 
 **Interface & visuals**
 - Two modes: **Classic** (a faithful MOC homage) and **Awesome** (**Ctrl+T**) - comet

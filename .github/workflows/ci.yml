@@ -5,6 +5,8 @@
 # runner can do. CI answers one question per platform:
 #   linux   - debian:trixie container, the same distro as the WSL2 inner loop.
 #             Catches a Windows-ism leaking into core/ the moment it appears.
+#   linux-arm - the same container, cross-compiled for Debian's arm64 and armhf. It checks
+#             that the tree builds for both, not that it runs there.
 #   windows - MSYS2 UCRT64, building the product that ships (Option C: vendored
 #             PDCursesMod, static) and checking it still needs only its two
 #             deliberately-dynamic DLLs.
@@ -51,6 +53,45 @@ jobs:
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DREMOCT_BUILD_TESTS=OFF
       - name: Build
         run: cmake --build build
+
+  linux-arm:
+    name: Linux ${{ matrix.arch }} (cross-compiled)
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, triplet: aarch64-linux-gnu, processor: aarch64, machine: AArch64 }
+          - { arch: armhf, triplet: arm-linux-gnueabihf, processor: armv7l, machine: ARM }
+    steps:
+      - name: Install toolchain + deps
+        run: |
+          sed -i 's/^Components: main.*/Components: main contrib non-free non-free-firmware/' /etc/apt/sources.list.d/*.sources
+          dpkg --add-architecture ${{ matrix.arch }}
+          apt-get update
+          libs="libflac-dev libmp3lame-dev libebur128-dev libfdk-aac-dev libopus-dev
+                libopusfile-dev libopusenc-dev libwavpack-dev libvorbis-dev libncurses-dev
+                libtag-dev libcurl4-openssl-dev libnotify-dev libasound2-dev libpulse-dev
+                libsystemd-dev"
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config git ca-certificates file g++-${{ matrix.triplet }} \
+            $(for l in $libs; do echo "$l:${{ matrix.arch }}"; done)
+      - uses: actions/checkout@v5
+      - name: Configure
+        run: |
+          PKG_CONFIG_LIBDIR=/usr/lib/${{ matrix.triplet }}/pkgconfig:/usr/share/pkgconfig \
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DREMOCT_BUILD_TESTS=OFF \
+                -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=${{ matrix.processor }} \
+                -DCMAKE_C_COMPILER=${{ matrix.triplet }}-gcc \
+                -DCMAKE_CXX_COMPILER=${{ matrix.triplet }}-g++
+      - name: Build
+        run: cmake --build build
+      - name: Check the architecture
+        run: |
+          for f in build/bin/remoct build/bin/plugins/remoct_stream.so; do
+            ${{ matrix.triplet }}-readelf -h "$f" | grep -E 'Machine: +${{ matrix.machine }}$'
+          done
 
   windows:
     name: Windows (MSYS2 UCRT64)

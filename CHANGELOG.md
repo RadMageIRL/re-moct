@@ -174,6 +174,9 @@ A development candidate, like 1.7.0-dev.1 below it. Five faults that 1.6.5 has a
   that hangs, or a multiplexer that nobody reads, the next track did not start after a while,
   and plays were counted late or not at all. Now the music goes on, what plays is counted when
   it plays, and the media keys work. The screen catches up when the terminal is back.
+- **The files in the Linux archive have ordinary rights.** In the 1.6.5 archive every file could be
+  written to by every user of the system if root unpacked it. The packaging script stops now when
+  the folder it works in does not keep rights.
 
 ## [1.7.0-dev.1] - not released
 

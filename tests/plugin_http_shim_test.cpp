@@ -34,13 +34,14 @@ struct FakeHttp final : core::IHttp {
         FakeHttp& f; explicit Pieces(FakeHttp& h) : f(h) {}
         core::HttpResponse fetch(const core::HttpRequest& q) override {
             core::HttpResponse r = f.fetch(q);
-            if (!q.on_data || r.status != 200) return r;
+            if (!f.can_stream || !q.on_data || r.status != 200) return r;
             const std::string b = std::move(r.body); r.body.clear();
             for (size_t i = 0; i < b.size(); i += 5) if (!q.on_data(b.data() + i, std::min<size_t>(5, b.size() - i))) { r.read_error = true; break; }
             return r;
         }
-        bool streams() const override { return true; }
+        bool streams() const override { return f.can_stream; }
     };
+    bool can_stream = true;
     std::unique_ptr<core::IHttpSession> openSession(const core::HttpSessionConfig&) override { return std::make_unique<Pieces>(*this); }
     core::HttpRequest  last;
     core::HttpResponse next;
@@ -172,6 +173,10 @@ int main() {
         got.clear(); rq.on_data = [&](const char* p, std::size_t n) { got.append(p, n); return true; };
         fake.next.status = 404; r = sess->fetch(rq);
         CHECK(got.empty() && r.status == 404 && r.body == "SEGMENT-BYTES", "an error page is not audio");
+        fake.can_stream = false; fake.next.status = 200; calls = 0;
+        rq.on_data = [&](const char* p, std::size_t n) { got.append(p, n); ++calls; return true; }; r = sess->fetch(rq);
+        CHECK(got == "SEGMENT-BYTES" && calls == 1 && r.ok && r.body.empty(), "a transport without pieces: one piece, nothing lost");
+        fake.can_stream = true; got.clear();
         RemoctHostServices old = *t; old.struct_size = (uint32_t)offsetof(RemoctHostServices, http_fetch_pieces);
         plugin::HostServiceHttp was(&old); auto olds = was.openSession({}); fake.next.status = 200; r = olds->fetch(rq);
         CHECK(!olds->streams() && got.empty() && r.body == "SEGMENT-BYTES", "an older host: the body as a whole");

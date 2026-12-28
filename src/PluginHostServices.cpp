@@ -74,6 +74,11 @@ void svc_fetch_pieces(RemoctHttpSession* s, const RemoctHttpReq* req, OnData on_
         if (on_data) hq.on_data = [&](const char* p, std::size_t n) { return on_data(user, p, n) != 0; };
 
         HttpResponse res = hs->sess->fetch(hq);
+        // A session that does not stream has the body in the answer: one piece, then.
+        if (on_data && !hs->sess->streams() && res.ok && res.status >= 200 && res.status < 300 && !res.body.empty()) {
+            if (!on_data(user, res.body.data(), res.body.size())) res.read_error = true;
+            res.body.clear();
+        }
 
         out->ok         = res.ok        ? 1 : 0;
         out->cancelled  = res.cancelled ? 1 : 0;

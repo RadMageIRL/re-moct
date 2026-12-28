@@ -456,6 +456,7 @@ private:
     // decoder plays out what it has, and the next one starts with the next byte.
     std::vector<uint8_t>    mp3_in_;
     size_t                  mp3_ok_   = 0;         // this much of mp3_in_ is ready for the decoder
+    size_t                  mp3_held_ = 0;         // what the decoder had when it was told that there is no more yet
     uint32_t                mp3_sig_  = 0;         // rate, channels and layer; 0 = none yet
     uint32_t                mp3_next_ = 0;         // the same, behind the turn
     bool                    mp3_turn_ = false;
@@ -463,7 +464,7 @@ private:
     size_t                  mp3_junk_ = 0;         // bytes without a frame
     double                  mp3_bits_ = 0, mp3_secs_ = 0;
     void                    mp3Scan();
-    void                    mp3Reset() { mp3_in_.clear(); mp3_ok_ = 0; mp3_sig_ = mp3_next_ = 0; mp3_turn_ = false; mp3_skip_ = 0; mp3_junk_ = 0; mp3_bits_ = mp3_secs_ = 0; }
+    void                    mp3Reset() { mp3_in_.clear(); mp3_ok_ = 0; mp3_held_ = 0; mp3_sig_ = mp3_next_ = 0; mp3_turn_ = false; mp3_skip_ = 0; mp3_junk_ = 0; mp3_bits_ = mp3_secs_ = 0; }
 
     // AAC (FDK) decoder + optional resampler - driven on the AAC producer thread only
     HANDLE_AACDECODER       aac_dec_   = nullptr;

@@ -1919,14 +1919,11 @@ uint32_t StreamSource::rawRead(void* dst, uint32_t want) {
     //    the IHttp seam. Baseline, verbatim. Linux twin = Phase 3 slice 3. ──
     if (raw_pos_ >= raw_buf_.size()) {
         if (stop_.load() || hConn_ == nullptr) return 0;
-        // WinINet waits until the block is full, and at its time limit what came is lost. With
-        // 8 KB a slow station started late, and speech at 16 kbit/s came in lumps of four seconds.
-        DWORD size = 2048, got = 0;
-        if (detecting_) {                              // opening must not wait for a server that sends a few bytes a second
-            DWORD there = 0;
-            if (!InternetQueryDataAvailable(hConn_, &there, 0, 0) || there == 0) return 0;
-            size = std::min(size, there);
-        }
+        // WinINet waits until the block is full, and at its time limit what came is lost. So it is
+        // asked first how much there is, which waits for the first byte only.
+        DWORD size = 8192, got = 0, there = 0;
+        if (!InternetQueryDataAvailable(hConn_, &there, 0, 0) || there == 0) return 0;
+        size = std::min(size, there);
         raw_buf_.assign(size, 0);
         if (!InternetReadFile(hConn_, raw_buf_.data(), (DWORD)raw_buf_.size(), &got) || got == 0) {
             raw_buf_.clear(); raw_pos_ = 0;
@@ -2037,6 +2034,9 @@ uint32_t StreamSource::readNet(void* out, uint32_t want) {
         }
         uint32_t chunk = want - produced;
         if (chunk > (uint32_t)icy_counter_) chunk = (uint32_t)icy_counter_;
+        // What is there is handed on at once. Waiting until all of it has come cost a station at
+        // 32 kbit/s two seconds for every 8 KB, and more than one of those before the first sound.
+        if (produced > 0 && raw_pos_ >= raw_buf_.size()) break;
         uint32_t got = rawRead(dst + produced, chunk);
         if (got == 0) break;
         produced     += got;

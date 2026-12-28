@@ -1881,7 +1881,7 @@ foreach(_t audio_sniff_test ts_audio_test radio_text_test radio_row_test pcm_rin
 endforeach()
 target_link_libraries(pcm_ring_test PRIVATE $<$<PLATFORM_ID:Linux>:pthread>)
 # Radio in FLAC, Ogg, fMP4 and encrypted HLS. audio_fixtures.h makes the audio with the real encoders.
-set(_radio_tests ogg_flac_test mp4_audio_test stream_formats_test stream_compat_test)
+set(_radio_tests ogg_flac_test mp4_audio_test stream_formats_test stream_compat_test stream_start_test)
 if(REMOCT_OPENSSL_FOUND)                                     # Linux: incomplete certificate chains
     list(APPEND _radio_tests tls_chain_test)
     add_executable(tls_chain_shipped_test tls_chain_shipped_test.cpp)

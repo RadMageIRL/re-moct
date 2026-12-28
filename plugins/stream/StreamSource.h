@@ -65,6 +65,8 @@ public:
     static constexpr int PREBUFFER_SEC = 3;                                  // fill before audio flows (per-tune-in latency; keep modest)
     static constexpr int RING_SIZE     = SAMPLE_RATE * CHANNELS * RING_SECONDS;
     static constexpr int PREBUFFER_SAMPLES = SAMPLE_RATE * CHANNELS * PREBUFFER_SEC;
+    static constexpr int MORE_SAMPLES      = SAMPLE_RATE * CHANNELS * 3 / 2;  // so much more after every interruption ...
+    static constexpr int MOST_SAMPLES      = SAMPLE_RATE * CHANNELS * 11 / 2; // ... up to this, which is below where the producer pauses
     static constexpr int FADE_IN_FRAMES    = SAMPLE_RATE / 2;                 // re-pin fade-in (~0.5s); ramps the new song in instead of a hard cut
 
     // The HTTP transport is INJECTED (Phase 4 slice c): in the plugin it is a
@@ -498,6 +500,7 @@ private:
     }
     std::atomic<bool>       cancel_open_ { false };
     std::atomic<bool>       prebuffered_ { false };
+    std::atomic<int>        need_{ PREBUFFER_SAMPLES };   // this much, then it plays; grows with interruptions, a new station starts anew
     std::atomic<int>        position_sec_{ 0 };
     std::atomic<uint64_t>   frames_drained_{ 0 };  // for position; advanced by readFrames
     std::atomic<uint32_t>   fade_in_remaining_{ 0 };// frames of re-pin fade-in left (set by ringClear, consumed by readFrames)

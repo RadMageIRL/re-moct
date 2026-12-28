@@ -1956,3 +1956,47 @@ if(_expect)
     target_compile_definitions(build_target_test PRIVATE REMOCT_EXPECT_TARGET="${_expect}")
 endif()
 add_test(NAME build_target_test COMMAND build_target_test $<TARGET_FILE:remoct>)
+
+# audio_output_test: what leaves the REAL AudioManager for the sound device: volume of a
+# file, a CD and a radio stream, opening of the device (accepted, converted, refused), and
+# every sample of two files in a row. AudioManager.cpp is compiled inside the test, which
+# also defines the drive, the radio plugin and HTTP. Always the silent backend.
+add_executable(audio_output_test
+    audio_output_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/StreamRecorder.cpp
+    ${CMAKE_SOURCE_DIR}/src/MuxWriter.cpp
+    ${CMAKE_SOURCE_DIR}/src/Mp3Encoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/OpusRipEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/M4aEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/LocalFileSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/PluginSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/PluginHostServices.cpp
+    ${CMAKE_SOURCE_DIR}/src/CDSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/AacDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/OpusDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/WavPackDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/VorbisDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/CustomBackends.cpp
+    ${CMAKE_SOURCE_DIR}/src/Mp4Chapters.cpp
+    ${CMAKE_SOURCE_DIR}/src/Log.cpp
+)
+target_include_directories(audio_output_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib
+    ${FDKAAC_INCLUDE} ${OPUS_INCLUDE} ${OPUS_INCLUDE}/opus ${WAVPACK_INCLUDE}
+    ${LAME_INCLUDE} ${FLAC_INCLUDE} ${EBUR128_INCLUDE} ${TAGLIB_INCLUDE_DIRS})
+target_compile_definitions(audio_output_test PRIVATE UNICODE _UNICODE
+    MA_ENABLE_ONLY_SPECIFIC_BACKENDS MA_ENABLE_NULL)
+target_link_libraries(audio_output_test PRIVATE
+    ${TAGLIB_LIBRARIES} ${FDKAAC_LIB} ${OPUSENC_LIB} ${OPUSFILE_LIB} ${OPUS_LIB}
+    ${VORBISFILE_LIB} ${VORBISENC_LIB} ${VORBIS_LIB} ${LAME_LIB} ${FLAC_LIB} ${OGG_LIB} ${EBUR128_LIB} ${WAVPACK_LIB})
+if(WIN32)
+    target_link_libraries(audio_output_test PRIVATE winmm ole32)
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(audio_output_test PRIVATE Threads::Threads m)
+endif()
+if(WIN32 AND REMOCT_STATIC_PROBE)
+    target_compile_definitions(audio_output_test PRIVATE FLAC__NO_DLL)
+endif()
+add_test(NAME audio_output_test COMMAND audio_output_test)
+set_tests_properties(audio_output_test PROPERTIES TIMEOUT 120)

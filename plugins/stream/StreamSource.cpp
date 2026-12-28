@@ -101,6 +101,7 @@ bool StreamSource::open(const std::string& url) {
     if (cancel_open_.load()) { setStop(true); return false; }    // given up before it began
     paused_.store(false);
     prebuffered_.store(false);
+    need_.store(PREBUFFER_SAMPLES);
     playing_.store(false);
     position_sec_.store(0);
     frames_drained_.store(0);
@@ -2593,6 +2594,9 @@ uint32_t StreamSource::readFrames(float* dst, uint32_t frame_count) {
     const int got = (int)ring_.read(dst, (size_t)samples_needed);
     if (got < samples_needed) {
         std::memset(dst + got, 0, (size_t)(samples_needed - got) * sizeof(float));
+        // This connection needs more in hand than it had. Without this, one that is a little too
+        // uneven for three seconds was interrupted again and again.
+        need_.store(std::min(need_.load(std::memory_order_relaxed) + MORE_SAMPLES, MOST_SAMPLES), std::memory_order_relaxed);
         prebuffered_.store(false);
     }
 
@@ -2607,7 +2611,7 @@ uint32_t StreamSource::readFrames(float* dst, uint32_t frame_count) {
 // Over half full: let the listener drain it before decoding more.
 bool StreamSource::ringFull() {
     const int have = ringAvailable();
-    if (have >= PREBUFFER_SAMPLES && !prebuffered_.exchange(true)) {
+    if (have >= need_.load(std::memory_order_relaxed) && !prebuffered_.exchange(true)) {
         slog("producer: prebuffered (ring=%d)", have);
         if (const std::string s = start_.buffered(mode_ == Mode::HLS ? "HLS" : icy_ ? "ICY" : "HTTP"); !s.empty()) slog("%s", s.c_str());
     }

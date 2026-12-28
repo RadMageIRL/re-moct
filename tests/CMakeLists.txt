@@ -2002,6 +2002,49 @@ endif()
 add_test(NAME audio_output_test COMMAND audio_output_test)
 set_tests_properties(audio_output_test PROPERTIES TIMEOUT 120)
 
+# cd_bpm_test: the BPM of a CD, once for each window, never one of the track, position or file
+# before. AudioManager.cpp is compiled inside the test, which also defines the drive and HTTP.
+# Always the silent backend.
+add_executable(cd_bpm_test
+    cd_bpm_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/StreamRecorder.cpp
+    ${CMAKE_SOURCE_DIR}/src/MuxWriter.cpp
+    ${CMAKE_SOURCE_DIR}/src/Mp3Encoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/OpusRipEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/M4aEncoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/LocalFileSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/PluginSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/PluginHostServices.cpp
+    ${CMAKE_SOURCE_DIR}/src/CDSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/AacDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/OpusDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/WavPackDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/VorbisDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/CustomBackends.cpp
+    ${CMAKE_SOURCE_DIR}/src/Mp4Chapters.cpp
+    ${CMAKE_SOURCE_DIR}/src/Log.cpp
+)
+target_include_directories(cd_bpm_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib
+    ${FDKAAC_INCLUDE} ${OPUS_INCLUDE} ${OPUS_INCLUDE}/opus ${WAVPACK_INCLUDE}
+    ${LAME_INCLUDE} ${FLAC_INCLUDE} ${EBUR128_INCLUDE} ${TAGLIB_INCLUDE_DIRS})
+target_compile_definitions(cd_bpm_test PRIVATE UNICODE _UNICODE
+    MA_ENABLE_ONLY_SPECIFIC_BACKENDS MA_ENABLE_NULL)
+target_link_libraries(cd_bpm_test PRIVATE
+    ${TAGLIB_LIBRARIES} ${FDKAAC_LIB} ${OPUSENC_LIB} ${OPUSFILE_LIB} ${OPUS_LIB}
+    ${VORBISFILE_LIB} ${VORBISENC_LIB} ${VORBIS_LIB} ${LAME_LIB} ${FLAC_LIB} ${OGG_LIB} ${EBUR128_LIB} ${WAVPACK_LIB})
+if(WIN32)
+    target_link_libraries(cd_bpm_test PRIVATE winmm ole32)
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(cd_bpm_test PRIVATE Threads::Threads m)
+endif()
+if(WIN32 AND REMOCT_STATIC_PROBE)
+    target_compile_definitions(cd_bpm_test PRIVATE FLAC__NO_DLL)
+endif()
+add_test(NAME cd_bpm_test COMMAND cd_bpm_test)
+set_tests_properties(cd_bpm_test PROPERTIES TIMEOUT 120)
+
 # The MusicBrainz lookup, the REAL MBLookup with an imitation service: busy, silent and late
 # answers, a disc nobody knows, cancelling. core::http() is defined in the test.
 add_executable(mb_lookup_test

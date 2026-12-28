@@ -189,6 +189,7 @@ bool CDSource::playTrack(int track_number) {
     current_track_.store(kNoTrack);  // silence the callback across the switch
     read_to_end_.store(false);       // before the ring is emptied: empty is not over
     dropRing();
+    heardFrom(ct->lba());
 
     // Set new track params
     current_track_.store(track_number);
@@ -298,6 +299,7 @@ bool CDSource::seekTo(double seconds) {
     // the ring is empty now: the flag goes first (isPlaying).
     read_to_end_.store(false);
     dropRing();
+    heardFrom(target_lba);
 
     current_lba_.store(target_lba);
     reader_stop_.store(false);
@@ -342,10 +344,14 @@ uint32_t CDSource::readFrames(float* dst, uint32_t frame_count) {
 double CDSource::positionSec() const {
     if (current_track_.load() == kNoTrack) return 0.0;
     if (const CDTrack* t = trackByNumber(current_track_.load())) {
-        // Both operands must be LBA: current_lba_ is a read cursor. Mixing
-        // it with start_frame would report a position 2.00 s too high.
-        uint32_t played = current_lba_.load() - t->lba();
-        return (double)(played / 75);    // whole seconds (integer division), widened
+        // What has been HEARD: how far the callback is in the ring. Not current_lba_: the
+        // reader is up to 1.6 s ahead of it, and a jump counted from there went too far.
+        // lba(), not start_frame, which would report a position 2.00 s too high.
+        const uint64_t r = std::max(ring_read_.load(std::memory_order_acquire),
+                                    ring_drop_.load(std::memory_order_acquire));
+        const int64_t samples = heard_origin_.load(std::memory_order_acquire) + (int64_t)r
+                              - (int64_t)t->lba() * SECTOR_SAMPLES * 2;
+        return (double)std::max<int64_t>(samples, 0) / (44100.0 * 2);
     }
     return 0.0;
 }
@@ -373,6 +379,14 @@ int CDSource::ringRoom() const {
 
 void CDSource::dropRing() {
     ring_drop_.store(ring_write_.load(std::memory_order_acquire), std::memory_order_release);
+}
+
+void CDSource::heardFrom(uint32_t lba) {
+    // The reader has stopped and the ring is empty: its next sample is the first of this
+    // sector. Everything after it follows without a gap, unreadable sectors as silence,
+    // so one number turns a position in the ring into a place on the disc.
+    heard_origin_.store((int64_t)lba * SECTOR_SAMPLES * 2
+                        - (int64_t)ring_write_.load(std::memory_order_acquire), std::memory_order_release);
 }
 
 void CDSource::ringWrite(const int16_t* data, int samples) {

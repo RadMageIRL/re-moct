@@ -5,6 +5,19 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0-dev.6] - Development, unreleased
+
+Corrects CD playback after seeking and after changing tracks.
+
+### Fixed
+
+- Seeking on a CD, or starting another CD track, silences the previous position immediately. Previously,
+  it could be heard until the drive had finished its current read.
+- A CD seek or track change could occasionally be followed by up to 2.7 seconds of audio from the previous
+  position.
+- When a drive returns less audio than requested during CD playback, the missing part is played as silence.
+  Previously, audio from an earlier read could be repeated.
+
 ## [1.7.0-dev.5] - Development, unreleased
 
 Improves support for audio files larger than 2 GB and adds packages for Linux on ARM. These changes were

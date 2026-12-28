@@ -1279,8 +1279,11 @@ bool StreamSource::hlsConnect() {
     ih_sm_.reset();
     if (is_iheart_) {
         iheart_.setLogger([](const std::string& s){ slog("%s", s.c_str()); });
-        // The name and the history of the station come with updateIHeartNowPlaying(): up to three
-        // requests to other servers, and at a start the listener waits for none of them.
+        // The number, and the name of a station heard before. Everything else comes with
+        // updateIHeartNowPlaying(): up to three requests to other servers, and at a start the
+        // listener waits for none of them.
+        iheart_.begin(url_);
+        station_id_.store(iheart_.stationId(), std::memory_order_release);
     }
     // Resolve + initial poll. If a requested DIGITAL attempt fails at any step, fall
     // back to the raw broadcast URL once, so a changed/blocked handshake degrades to
@@ -1337,7 +1340,9 @@ bool StreamSource::hlsConnect() {
     icy_metaint_ = 0;                   // HLS metadata isn't ICY - readAudio passes straight through
     icy_counter_ = 0;
     raw_buf_.clear(); raw_pos_ = 0;
-    if (is_iheart_) slog("hlsConnect: iHeart station - manifest-primary now-playing");
+    if (is_iheart_)
+        slog("hlsConnect: iHeart station - manifest-primary now-playing (station=\"%s\")",
+             iheart_.stationName().c_str());
     slog("hlsConnect: primed pending=%zu variant=%s",
          hls_.pending.size(), hls_.variant_url.c_str());
     return true;

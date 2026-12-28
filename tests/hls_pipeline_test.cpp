@@ -146,7 +146,7 @@ int main() {
             CHECK(waitFor(8000, [&]{ return fake.segment_gets.load() > gets0; }));  // network consumed
 
             ss.setRecordActive(false);                    // still paused: the OLD contract
-            port::sleepMs(300);                           // let any in-flight fetch settle
+            port::sleepMs(1300);                          // a read under way may wait 1 s for the next playlist
             auto silent = drainFrames(ss, 20 * 512);
             CHECK(rmsOf(silent) == 0.0);                  // silence pads again
             int gets1 = fake.segment_gets.load();

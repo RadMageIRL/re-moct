@@ -38,6 +38,7 @@
 #include "OggAudio.h"     // Ogg: Vorbis, Opus, FLAC
 #include "FlacFrames.h"
 #include "PcmRing.h"
+#include "StartClock.h"
 #include "IHeartRadio.h"  // isolated iHeart now-playing service (HLS streams only)
 #include "IHeartIdentity.h"  // probe-only minted anonymous profileId (A/B handshake identity)
 #include "Id3NowPlaying.h"       // pure ID3 tag selection for plain HLS now-playing
@@ -499,6 +500,7 @@ private:
 
     // Single producer thread, single audio-callback consumer; see PcmRing.h.
     PcmRing                 ring_{ (size_t)RING_SIZE };
+    StartClock              start_;                  // the opening thread, then the producer
 
     // ── copy/remux tee state (slice B; see the public section's contract) ────
     // Monotonic uint64 cursors (the recorder-ring discipline applied to bytes)

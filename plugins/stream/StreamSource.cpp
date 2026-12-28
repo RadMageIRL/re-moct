@@ -94,6 +94,7 @@ StreamSource::Codec StreamSource::codecOf(sniff::Kind k) {
 bool StreamSource::open(const std::string& url) {
     close();                       // ensure any prior session is fully torn down
 
+    start_.begin();
     url_ = url;
     setLastError("");
     setStop(false);                // clears stop_ + the HTTP-cancel mirror
@@ -229,6 +230,7 @@ bool StreamSource::detectFormat() {
     slog("format: %s by %s, type=\"%s\", first guess %s", kindName(use),
          k != Kind::Undecided ? "bytes" : said != Kind::Undecided ? "type" : "address", content_type_.c_str(), kindName(addr));
     codec_ = codecOf(use);
+    start_.formatKnown();
     return true;
 }
 
@@ -285,6 +287,7 @@ void StreamSource::judgeQuiet() {
 // The decoder gave a frame, so the format is right. format: REMOCT_FORMAT_*, 0 = not known.
 void StreamSource::frameHeard(int format, int rate, int channels, double bits, double secs) {
     heard_ = true;
+    start_.firstFrame();
     tried_other_ = false;
     reconnects_ = recovers_ = empty_segs_ = 0;
     if (codec_ == Codec::AAC || codec_ == Codec::MP3) {
@@ -457,6 +460,7 @@ bool icySendAll(CURL* h, const std::string& data, const std::atomic<bool>& stop)
 
 // One connect+request+header hop of the ICY handshake.
 struct IcyHop {
+    double      name_ms = 0, connect_ms = 0, tls_ms = 0, answer_ms = 0;   // for StartClock
     CURL*       easy = nullptr;   // owned by the caller on ok
     int         metaint = 0;
     std::string content_type;
@@ -495,6 +499,15 @@ bool icyHop(const std::string& url, const std::atomic<bool>& stop, IcyHop& out) 
         curl_easy_cleanup(h);
         return false;
     }
+
+    curl_off_t at_name = 0, at_tcp = 0, at_tls = 0;       // microseconds from the beginning
+    curl_easy_getinfo(h, CURLINFO_NAMELOOKUP_TIME_T, &at_name);
+    curl_easy_getinfo(h, CURLINFO_CONNECT_TIME_T,    &at_tcp);
+    curl_easy_getinfo(h, CURLINFO_APPCONNECT_TIME_T, &at_tls);       // 0 without TLS
+    out.name_ms = at_name / 1000.0;
+    out.connect_ms = std::max<curl_off_t>(0, at_tcp - at_name) / 1000.0;
+    out.tls_ms = at_tls > at_tcp ? (at_tls - at_tcp) / 1000.0 : 0;
+    const auto asked = StartClock::Clock::now();
 
     // Build the request off curl's own URL parser (CURLU - nothing hand-rolled).
     // HTTP/1.0 deliberately: a 1.0 request forbids Transfer-Encoding: chunked,
@@ -554,6 +567,7 @@ bool icyHop(const std::string& url, const std::atomic<bool>& stop, IcyHop& out) 
         if ((term = hdr.find("\n\n"))     != std::string::npos) { tlen = 2; break; }
     }
     if (term == std::string::npos) { curl_easy_cleanup(h); return false; }
+    out.answer_ms = std::chrono::duration<double, std::milli>(StartClock::Clock::now() - asked).count();
 
     std::string head = hdr.substr(0, term);
     std::string lh   = head;
@@ -610,6 +624,25 @@ bool icyHop(const std::string& url, const std::atomic<bool>& stop, IcyHop& out) 
 } // namespace
 #endif // !_WIN32
 
+#ifdef _WIN32
+// WinINet tells how far a request has come. In the synchronous mode it does so on the calling
+// thread. The context is the clock, which lives longer than every handle that knows it.
+static void CALLBACK tellStep(HINTERNET, DWORD_PTR ctx, DWORD what, LPVOID, DWORD) {
+    auto* c = reinterpret_cast<StartClock*>(ctx);
+    if (!c) return;
+    switch (what) {
+    case INTERNET_STATUS_RESOLVING_NAME: case INTERNET_STATUS_CONNECTING_TO_SERVER:
+    case INTERNET_STATUS_REQUEST_SENT:        c->mark(); break;
+    case INTERNET_STATUS_NAME_RESOLVED:       c->since(StartClock::Name); break;
+    case INTERNET_STATUS_CONNECTED_TO_SERVER: c->since(StartClock::Connect); break;
+    case INTERNET_STATUS_SENDING_REQUEST:     c->since(StartClock::Tls); break;       // nothing without TLS
+    case INTERNET_STATUS_RESPONSE_RECEIVED:   c->since(StartClock::Answer); break;
+    case INTERNET_STATUS_REDIRECT:            c->redirect(); break;
+    default: break;
+    }
+}
+#endif
+
 bool StreamSource::connect() {
     if (mode_ == Mode::HLS) return hlsConnect();   // segment-pump setup (no persistent ICY conn)
 
@@ -635,7 +668,10 @@ bool StreamSource::connect() {
                   INTERNET_FLAG_PRAGMA_NOCACHE | INTERNET_FLAG_KEEP_CONNECTION;
     // Ask the server to interleave Shoutcast/Icecast now-playing metadata.
     const char* icy_hdr = "Icy-MetaData: 1\r\n";
-    hConn_ = InternetOpenUrlA(hInet_, core::urlWithoutFragment(url_).c_str(), icy_hdr, (DWORD)-1L, flags, 0);
+    InternetSetStatusCallbackA(hInet_, &tellStep);
+    start_.mark();
+    hConn_ = InternetOpenUrlA(hInet_, core::urlWithoutFragment(url_).c_str(), icy_hdr, (DWORD)-1L, flags, (DWORD_PTR)&start_);
+    InternetSetStatusCallbackA(hConn_ ? hConn_ : hInet_, nullptr);      // the steps end here
     if (!hConn_) {
         const DWORD err = GetLastError();
         why_ = core::certFaultText(core::certFaultFromWinInet(err));
@@ -691,8 +727,12 @@ bool StreamSource::connect() {
     std::string cur = url_;
     for (int hops = 0; ; ++hops) {
         IcyHop hop;
-        if (!icyHop(cur, stop_, hop)) { why_ = hop.why; return false; }
+        const bool there = icyHop(cur, stop_, hop);
+        start_.add(StartClock::Name, hop.name_ms); start_.add(StartClock::Connect, hop.connect_ms);
+        start_.add(StartClock::Tls, hop.tls_ms);   start_.add(StartClock::Answer, hop.answer_ms);
+        if (!there) { why_ = hop.why; return false; }
         if (!hop.redirect.empty()) {
+            start_.redirect();
             if (hops >= 5) { slog("connect: redirect cap exceeded"); return false; }
             cur = hlsResolveUrl(cur, hop.redirect);       // absolute passes through
             slog("connect: redirect -> %s", cur.c_str());
@@ -765,7 +805,9 @@ bool StreamSource::hlsHttpGet(const std::string& url, std::string* out_text,
     req.cancel          = &http_cancel_;         // plain int32 flag; ABI cancel type
     if (range.len)
         req.headers.push_back({ "Range", "bytes=" + std::to_string(range.from) + "-" + std::to_string(range.from + range.len - 1) });
+    const double asked = start_.now();
     core::HttpResponse res = hls_session_->fetch(req);
+    start_.add(out_text ? StartClock::List : StartClock::Segment, start_.now() - asked);
     hls_status_ = res.ok ? res.status : 0;
 
     if (res.cancelled) return false;            // our own stop, not a network failure
@@ -2506,7 +2548,10 @@ uint32_t StreamSource::readFrames(float* dst, uint32_t frame_count) {
 // Over half full: let the listener drain it before decoding more.
 bool StreamSource::ringFull() {
     const int have = ringAvailable();
-    if (have >= PREBUFFER_SAMPLES && !prebuffered_.exchange(true)) slog("producer: prebuffered (ring=%d)", have);
+    if (have >= PREBUFFER_SAMPLES && !prebuffered_.exchange(true)) {
+        slog("producer: prebuffered (ring=%d)", have);
+        if (const std::string s = start_.buffered(mode_ == Mode::HLS ? "HLS" : icy_ ? "ICY" : "HTTP"); !s.empty()) slog("%s", s.c_str());
+    }
     return have > RING_SIZE / 2;
 }
 

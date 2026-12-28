@@ -673,14 +673,17 @@ void AudioManager::pollEvents() {
     if (bpm_needed_flag_.exchange(false))
         startBpmDetection(current_track_.path,
                           file_src_ ? (int)file_src_->sampleRate() : 44100);
-    if (cd_bpm_ready_.load(std::memory_order_acquire)) {
-        // Snapshot the window before releasing the flag. While ready is set the
-        // audio thread is frozen (see fill site), so this copy is clean; clearing
-        // ready afterwards lets accumulation resume into cd_bpm_buf_ without racing
-        // the detector, which now reads the UI-owned snapshot instead.
-        cd_bpm_snapshot_.assign(cd_bpm_buf_.begin(), cd_bpm_buf_.begin() + CD_BPM_FRAMES);
-        cd_bpm_ready_.store(false, std::memory_order_release);
-        startBpmDetectionFromSamples(cd_bpm_snapshot_, CD_BPM_FRAMES, 44100);
+    // One analysis for each full CD window. The flag stays set, and with it the audio thread
+    // leaves the window alone, until a track change or a seek empties it. Clearing the flag
+    // here only had it set again at once: the detector ran on every tick, a late result
+    // outlived the track it belonged to, and the first file after a CD got the CD's BPM.
+    if (cd_mode_.load()) {
+        if (!cd_bpm_ready_.load(std::memory_order_acquire)) {
+            if (cd_bpm_taken_) { cd_bpm_taken_ = false; stopBpmDetection(); }
+        } else if (!cd_bpm_taken_) {
+            cd_bpm_taken_ = true;
+            startBpmDetectionFromSamples(cd_bpm_buf_, CD_BPM_FRAMES, 44100);
+        }
     }
     if (preload_next_flag_.exchange(false))
         if (on_preload_next_) on_preload_next_();
@@ -1052,12 +1055,16 @@ void AudioManager::maStopCallback(ma_device* device) {
 }
 
 // ─── BPM detection ───────────────────────────────────────────────────────────
-void AudioManager::startBpmDetection(const std::string& path, int sample_rate) {
-    // Cancel any existing BPM thread
+// Ends a running analysis and forgets its result.
+void AudioManager::stopBpmDetection() {
     bpm_cancel_.store(true);
     if (bpm_thread_.joinable()) bpm_thread_.join();
     bpm_cancel_.store(false);
     live_bpm_.store(0);
+}
+
+void AudioManager::startBpmDetection(const std::string& path, int sample_rate) {
+    stopBpmDetection();
 
     if (path.empty()) return;
 
@@ -1073,10 +1080,7 @@ void AudioManager::startBpmDetection(const std::string& path, int sample_rate) {
 // buffer, which the audio thread may reset on the next CD track.
 void AudioManager::startBpmDetectionFromSamples(const std::vector<float>& mono,
                                                 int n, int sample_rate) {
-    bpm_cancel_.store(true);
-    if (bpm_thread_.joinable()) bpm_thread_.join();
-    bpm_cancel_.store(false);
-    live_bpm_.store(0);
+    stopBpmDetection();
 
     int cnt = std::min(n, (int)mono.size());
     if (cnt <= 0) return;

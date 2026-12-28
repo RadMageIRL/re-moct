@@ -406,6 +406,7 @@ private:
     // reassigns that struct (initCrossfade) and the UI reads it. UI reads via
     // currentBpm().
     std::atomic<int>     live_bpm_    { 0 };
+    void                 stopBpmDetection();
     void                 startBpmDetection(const std::string& path, int sample_rate);
     static int           detectBpm(const std::string& path, int sample_rate,
                                    const std::atomic<bool>& cancel);
@@ -422,11 +423,11 @@ private:
     static constexpr int CD_BPM_WINDOW_SECS = 20;   // match detectBpm's file window
     static constexpr int CD_BPM_FRAMES      = 44100 * CD_BPM_WINDOW_SECS;
     std::vector<float>   cd_bpm_buf_;               // mono accumulation window
-    std::vector<float>   cd_bpm_snapshot_;          // UI-owned copy taken before clearing ready
     std::atomic<int>     cd_bpm_fill_   { 0 };      // frames filled (audio thread)
     std::atomic<bool>    cd_bpm_ready_  { false };  // window full → detect on UI thread
     std::atomic<bool>    cd_bpm_reset_  { false };  // seek requested → restart window
     int                  cd_bpm_track_  { -1 };     // CD track being accumulated (cb-owned)
+    bool                 cd_bpm_taken_  = false;    // this window has been analysed (UI thread)
 
     mutable std::array<float, VIZ_BUF_SIZE> viz_buf_ {};
     std::atomic<int> viz_write_pos_ { 0 };

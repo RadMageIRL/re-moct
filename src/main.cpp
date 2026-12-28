@@ -56,13 +56,9 @@
 namespace fs = std::filesystem;
 
 // ─── Informational command-line flags ────────────────────────────────────────
-// Version tag single-sourced from Version.h with the honest per-platform suffix -
-// the same form the status line and About panel show.
-#ifdef _WIN32
-static const char* const kVersionTag = "v" REMOCT_VERSION "-win";
-#else
-static const char* const kVersionTag = "v" REMOCT_VERSION "-linux";
-#endif
+// Version tag from Version.h, with platform and architecture - the same text the
+// status line and About panel show.
+static const char* const kVersionTag = REMOCT_VERSION_TAG;
 
 static const char* const kUsage =
     "RE-MOCT - Music On Console Terminal\n"

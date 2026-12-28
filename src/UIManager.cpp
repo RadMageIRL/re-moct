@@ -65,14 +65,8 @@
 #include <cstdlib>
 #include "Log.h"
 #include "Version.h"
-// Version tag shown in the status line and About panel. The version is
-// single-sourced in Version.h (REMOCT_VERSION); only the honest per-platform
-// suffix differs here.
-#ifdef _WIN32
-static const char* const kVersionTag = "v" REMOCT_VERSION "-win";
-#else
-static const char* const kVersionTag = "v" REMOCT_VERSION "-linux";
-#endif
+// Version tag shown in the status line and About panel, single-sourced in Version.h.
+static const char* const kVersionTag = REMOCT_VERSION_TAG;
 
 // [THEME:name] cwd-line tag lifetime, in ~80ms loop ticks (timeout(80)):
 // bold up to the fade point, dimmed after it, removed at the end (~10s).
@@ -2140,7 +2134,7 @@ void UIManager::tickFrame() {
     {
         const auto& track = audio_.currentTrack();
         std::string np = track.artist.empty() ? track.title : track.artist + " - " + track.title;
-        std::string right_approx = "  RE-MOCT v" REMOCT_VERSION " ";
+        std::string right_approx = "  RE-MOCT " REMOCT_VERSION_TAG " ";
         int max_np = screen_cols_ - (int)right_approx.size() - 4;
         // Measured the way drawTitleBar actually renders it: folded, in COLUMNS.
         // Raw TrackInfo makes byte length a bad proxy - a CJK title is three bytes
@@ -5108,11 +5102,9 @@ void UIManager::drawAbout() {
         // line can say by being correct. The other dozen dependencies stay
         // unnamed, as they already were.
 #if defined(_WIN32) && defined(REMOCT_PDCURSES)
-        { "Version v" REMOCT_VERSION "-win  |  C++20  |  PDCursesMod  |  miniaudio  |  TagLib", false },
-#elif defined(_WIN32)
-        { "Version v" REMOCT_VERSION "-win  |  C++20  |  ncurses  |  miniaudio  |  TagLib", false },
+        { "Version " REMOCT_VERSION_TAG "  |  C++20  |  PDCursesMod  |  miniaudio  |  TagLib", false },
 #else
-        { "Version v" REMOCT_VERSION "-linux  |  C++20  |  ncurses  |  miniaudio  |  TagLib", false },
+        { "Version " REMOCT_VERSION_TAG "  |  C++20  |  ncurses  |  miniaudio  |  TagLib", false },
 #endif
         { "",                               false },
         { "A terminal music player inspired by MOC (Music On Console).", false },

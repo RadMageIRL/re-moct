@@ -11,6 +11,11 @@
 // (REMOCT_ABI_VERSION in include/core/remoct_plugin.h) is deliberately separate.
 #define REMOCT_VERSION "1.7.0-dev.5-x.detach.6"
 
+// What the user sees in the title bar, in --version and on the About screen, for
+// example "v1.6.8-linux-arm64". Network requests and tags carry the version alone.
+#include "BuildTarget.h"
+#define REMOCT_VERSION_TAG "v" REMOCT_VERSION "-" REMOCT_TARGET
+
 // Wide (UTF-16) form for the Win32 seam, which speaks wchar_t literals. Two-level
 // indirection so the macro argument is expanded before the L## paste.
 #define REMOCT_WIDEN_(x) L##x

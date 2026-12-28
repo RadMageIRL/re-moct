@@ -246,7 +246,8 @@ struct Audio {
     std::atomic<uint64_t> span   { 0 };           // lo << 32 | hi, as one value
     std::atomic<int>      old    { 0 };           // blocks with sound from outside the span
     std::atomic<int>      late   { 0 };           // the first sound after an order was not lo
-    std::atomic<int>      ended  { 0 };           // times the track looked over
+    std::atomic<int>      ended  { 0 };           // times the track looked over, its last sector not heard
+    std::atomic<int>      over   { 0 };           // times it was over: the test had been held up
     std::atomic<uint32_t> heard  { 0 };           // orders whose first sound has come
     int                   pause_us;
     std::thread           th;
@@ -259,22 +260,32 @@ struct Audio {
     void run() {
         float f[128 * 2];
         uint64_t seen = 0;
+        int      heard_to = 0;
+        int      last = 0;                    // sector heard last, once the order is under way
         while (!quit.load()) {
-            const uint64_t now  = span.load();    // before the block: this block belongs to it
-            const uint64_t want = now & ~GOING;
+            uint64_t now = span.load();           // before the block: this block belongs to it
             cd.readFrames(f, 128);
+            // Unless this thread was held up in between, and the order is another one by now.
+            if (const uint64_t then = span.load(); (then ^ now) & ~GOING) now = then | GOING;
+            const uint64_t want = now & ~GOING;
             if (want) {
                 const int lo = (int)(want >> 32), hi = (int)(want & 0xFFFFFFFFu);
                 bool wrong = false;
                 for (float x : f) {
                     const int v = (int)lrintf(x * 32768.0f);
                     if (v == 0) continue;
+                    // What goes on without a break is no jump: past the span when the other thread is
+                    // held up, and at the old place as long as the jump may not have begun.
+                    if ((v == last || v == last + 1) && (seen == want || ((now & GOING) && v != lo))) { last = v; continue; }
                     if (v < lo || v >= hi) { wrong |= !(now & GOING) || seen == want; continue; }
                     if (seen != want) { seen = want; heard.fetch_add(1); if (v != lo) late.fetch_add(1); }
+                    last = v;
                 }
                 if (wrong) old.fetch_add(1);
             }
-            if (cd.currentTrack() != CDSource::kNoTrack && !cd.isPlaying() && !cd.paused()) ended.fetch_add(1);
+            for (float x : f) if (const int v = (int)lrintf(x * 32768.0f)) heard_to = v;
+            if (cd.currentTrack() != CDSource::kNoTrack && !cd.isPlaying() && !cd.paused())
+                (heard_to == 3099 || heard_to == 6099 ? over : ended).fetch_add(1);     // the last sectors of the two tracks
             if (pause_us >= 100) std::this_thread::sleep_for(std::chrono::microseconds(pause_us));
             else for (const auto t0 = std::chrono::steady_clock::now();      // too short to sleep
                       std::chrono::steady_clock::now() - t0 < std::chrono::microseconds(pause_us); ) {}
@@ -627,7 +638,7 @@ int main() {
                 CHECK(d.seekTo(5.0));
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
             }
-            std::printf("back from the tail: %d false ends\n", a.ended.load());
+            std::printf("back from the tail: %d false ends, %d real ones\n", a.ended.load(), a.over.load());
             CHECK(a.ended.load() == 0);
         }
         d.stop();

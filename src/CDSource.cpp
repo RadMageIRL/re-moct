@@ -168,8 +168,7 @@ void CDSource::close() {
     dev_.reset();
     tracks_.clear();
     media_removed_.store(false);
-    ring_write_.store(0);
-    ring_read_.store(0);
+    dropRing();
 }
 
 // ─── Playback ─────────────────────────────────────────────────────────────────
@@ -179,7 +178,9 @@ bool CDSource::playTrack(int track_number) {
     const CDTrack* ct = trackByNumber(track_number);
     if (!ct) return false;
 
-    // Signal reader to stop and wait for it
+    // Signal reader to stop and wait for it. The drive may be in the middle of a read:
+    // the old track is not heard on until it has finished.
+    flushing_.store(true);
     reader_stop_.store(true);
     if (reader_thread_.joinable()) reader_thread_.join();
 
@@ -187,8 +188,7 @@ bool CDSource::playTrack(int track_number) {
     // while current_track_ is kNoTrack (between stop and start)
     current_track_.store(kNoTrack);  // silence the callback across the switch
     read_to_end_.store(false);       // before the ring is emptied: empty is not over
-    ring_write_.store(0);
-    ring_read_.store(0);
+    dropRing();
 
     // Set new track params
     current_track_.store(track_number);
@@ -203,6 +203,7 @@ bool CDSource::playTrack(int track_number) {
     paused_.store(false);
     reader_stop_.store(false);
     media_removed_.store(false);
+    flushing_.store(false);
 
     reader_thread_ = std::thread(&CDSource::readerWorker, this);
     return true;
@@ -233,13 +234,16 @@ void CDSource::readerWorker() {
             break;
         }
 
-        // Throttle if ring is more than half full
-        int avail = ringAvailable();
-        if (avail > RING_SIZE / 2) { port::sleepMs(10); continue; }
-
         uint32_t remaining = track_end_lba_.load() - lba;
         int      count     = std::min((uint32_t)BUF_SECTORS, remaining);
         if (count == 0) break;
+
+        // Throttle if ring is more than half full, and never write over what the audio
+        // callback has not let go of: after a jump that is more than there is to hear.
+        if (ringAvailable() > RING_SIZE / 2 || ringRoom() < count * SECTOR_SAMPLES * 2) {
+            port::sleepMs(10);
+            continue;
+        }
 
         if (!readSectors(lba, count, buf.data())) {
             ++consecutive_errors;
@@ -249,7 +253,7 @@ void CDSource::readerWorker() {
             if (!media_ok || consecutive_errors >= 10) {
                 // Drive ejected or unreadable — hard stop
                 // Flush ring so callback outputs silence immediately
-                ring_write_.store(ring_read_.load());
+                dropRing();
                 current_track_.store(kNoTrack);
                 playing_.store(false);
                 media_removed_.store(true);
@@ -284,18 +288,20 @@ bool CDSource::seekTo(double seconds) {
     uint32_t track_end = track_end_lba_.load();
     if (track_end > 0 && target_lba >= track_end) target_lba = track_end - 1;
 
-    // Stop reader, flush ring, seek, restart
+    // Stop reader, flush ring, seek, restart. Silence from here on: the reader may
+    // have to wait for the drive, and the old place is not heard on meanwhile.
+    flushing_.store(true);
     reader_stop_.store(true);
     if (reader_thread_.joinable()) reader_thread_.join();
 
-    // Flush ring buffer - output silence during seek. A seek back out of the last
-    // second is allowed, so the track is not over because the ring is empty now.
+    // A seek back out of the last second is allowed, so the track is not over because
+    // the ring is empty now: the flag goes first (isPlaying).
     read_to_end_.store(false);
-    ring_write_.store(0);
-    ring_read_.store(0);
+    dropRing();
 
     current_lba_.store(target_lba);
     reader_stop_.store(false);
+    flushing_.store(false);
     reader_thread_ = std::thread(&CDSource::readerWorker, this);
     return true;
 }
@@ -303,15 +309,20 @@ bool CDSource::seekTo(double seconds) {
 bool CDSource::readSectors(uint32_t lba, int count, uint8_t* buf) {
     // Plain CDDA read, no C2 (playback path). The RAW_READ_INFO shape — including
     // the Windows 2048-byte DiskOffset scale quirk — lives in the seam impl.
+    const std::size_t want = (std::size_t)SECTOR_BYTES * count;
     std::size_t got = 0;
-    return dev_ && dev_->readRaw(lba, (uint32_t)count, false,
-                                 buf, (std::size_t)SECTOR_BYTES * count, got);
+    if (!dev_ || !dev_->readRaw(lba, (uint32_t)count, false, buf, want, got)) return false;
+    // A drive can answer with less than it was asked for. The rest of the buffer still
+    // holds the read before this one: what was not read is silence, as in a rip.
+    got &= ~(std::size_t)3;                              // whole stereo samples
+    if (got < want) std::memset(buf + got, 0, want - got);
+    return true;
 }
 
 // ─── Audio callback interface ─────────────────────────────────────────────────
 
 uint32_t CDSource::readFrames(float* dst, uint32_t frame_count) {
-    if (current_track_.load() == kNoTrack || paused_.load()) {
+    if (current_track_.load() == kNoTrack || paused_.load() || flushing_.load()) {
         std::memset(dst, 0, frame_count * 2 * sizeof(float));
         return frame_count;
     }
@@ -348,31 +359,46 @@ double CDSource::durationSec() const {
 // ─── Ring buffer ──────────────────────────────────────────────────────────────
 
 int CDSource::ringAvailable() const {
-    int w = ring_write_.load(std::memory_order_acquire);
-    int r = ring_read_.load(std::memory_order_acquire);
-    return (w >= r) ? (w - r) : (RING_SIZE - r + w);
+    // The two lower positions first: the write position only grows, so it is never
+    // behind them.
+    const uint64_t r = std::max(ring_read_.load(std::memory_order_acquire),
+                                ring_drop_.load(std::memory_order_acquire));
+    return (int)(ring_write_.load(std::memory_order_acquire) - r);
+}
+
+int CDSource::ringRoom() const {
+    return RING_SIZE - (int)(ring_write_.load(std::memory_order_relaxed)
+                             - ring_read_.load(std::memory_order_acquire));
+}
+
+void CDSource::dropRing() {
+    ring_drop_.store(ring_write_.load(std::memory_order_acquire), std::memory_order_release);
 }
 
 void CDSource::ringWrite(const int16_t* data, int samples) {
     // Only called from reader thread — no concurrent writers
-    int w = ring_write_.load(std::memory_order_relaxed);
+    const uint64_t w = ring_write_.load(std::memory_order_relaxed);
+    int at = (int)(w % RING_SIZE);
     for (int i = 0; i < samples; ++i) {
-        ring_[w] = data[i];
-        w = (w + 1) % RING_SIZE;
+        ring_[at] = data[i];
+        if (++at == RING_SIZE) at = 0;
     }
-    ring_write_.store(w, std::memory_order_release);
+    ring_write_.store(w + (uint64_t)samples, std::memory_order_release);
 }
 
 int CDSource::ringRead(int16_t* dst, int samples) {
-    // Called from audio callback — no mutex, lock-free
-    int avail = ringAvailable();
-    int n = std::min(samples, avail);
-    int r = ring_read_.load(std::memory_order_relaxed);
+    // Called from audio callback - no mutex, lock-free. It is the only one that writes
+    // ring_read_, also after a jump: then it steps over what is not to be heard.
+    const uint64_t r = std::max(ring_read_.load(std::memory_order_relaxed),
+                                ring_drop_.load(std::memory_order_acquire));
+    const uint64_t w = ring_write_.load(std::memory_order_acquire);
+    const int n = (int)std::min<uint64_t>((uint64_t)samples, w - r);
+    int at = (int)(r % RING_SIZE);
     for (int i = 0; i < n; ++i) {
-        dst[i] = ring_[r];
-        r = (r + 1) % RING_SIZE;
+        dst[i] = ring_[at];
+        if (++at == RING_SIZE) at = 0;
     }
-    ring_read_.store(r, std::memory_order_release);
+    ring_read_.store(r + (uint64_t)n, std::memory_order_release);
     return n;
 }
 

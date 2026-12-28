@@ -20,6 +20,12 @@
 //   6. media removal: ring flushed, hard stop, media_removed latched, silence out
 //   7. playTrack while playing: old reader joined, ring flushed, new track's data
 //   8. stop()/stopReader()/close() teardown states
+//   9. a jump (and a change of track) is heard at once and exactly, whatever the audio
+//      callback is doing at that moment: nothing of the old place comes after it,
+//      neither while the drive is slow nor from a race for the ring
+//  10. a jump back from the tail never looks like the end of the track
+//  11. a read that delivers less than asked is filled up with silence, not with what
+//      the read before it had left in the buffer
 //
 // HONEST LIMIT: the consumer here is a test thread pacing itself, not the real
 // 44.1kHz audio callback — real-time cadence and device interplay stay covered by
@@ -33,11 +39,13 @@
 #include "PortUtil.h"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 static int g_fail = 0;
@@ -62,6 +70,10 @@ struct FakeState {                         // outlives any device CDSource disca
     std::atomic<int>      fail_budget { 0 };
     std::atomic<int>      raw_calls   { 0 };
     std::atomic<bool>     saw_want_c2 { false };   // playback path must never ask for C2
+    std::atomic<bool>     say_lba     { false };   // every sample is the number of its sector
+    std::atomic<int>      read_ms     { 0 };       // how long the drive takes for one read
+    std::atomic<bool>     reading     { false };   // a read is under way
+    std::atomic<uint32_t> short_at    { 0xFFFFFFFFu };   // the read that begins here delivers half
 };
 
 class FakeCdDevice final : public core::ICdDevice {
@@ -77,11 +89,17 @@ public:
             st_->fail_budget.fetch_sub(1);
             return false;
         }
+        st_->reading.store(true);
+        if (const int ms = st_->read_ms.load()) port::sleepMs(ms);
         auto* p = static_cast<int16_t*>(out);
         const uint64_t base = (uint64_t)lba * SLOTS_PER_SECTOR;
-        const size_t   n    = (size_t)sectors * SLOTS_PER_SECTOR;
-        for (size_t i = 0; i < n; ++i) p[i] = pat(base + i);
-        got = out_size;
+        const bool     half = lba == st_->short_at.load();
+        const size_t   n    = (size_t)sectors * SLOTS_PER_SECTOR / (half ? 2 : 1);
+        const bool     num  = st_->say_lba.load();
+        for (size_t i = 0; i < n; ++i)
+            p[i] = num ? (int16_t)(lba + i / SLOTS_PER_SECTOR) : pat(base + i);
+        got = half ? n * sizeof(int16_t) : out_size;
+        st_->reading.store(false);
         return true;
     }
     void setSpeed(uint16_t) override {}
@@ -215,6 +233,54 @@ static void feed(Cursor& c, const std::vector<int16_t>& chunk, const char* label
         ++c.slot;
     }
 }
+
+// The audio callback as AudioManager has it, on a thread of its own: it reads a block,
+// then asks whether the track is over. On a disc that says its sector numbers (say_lba)
+// every sample shows where it comes from. order() says what may be heard from now on:
+// only [lo, hi), beginning at lo. During a jump (going = true) the old place may still
+// be heard, but not once the new one has begun.
+struct Audio {
+    CDSource& cd;
+    std::atomic<bool>     quit   { false };
+    std::atomic<bool>     muteOk { true };
+    std::atomic<uint64_t> span   { 0 };           // lo << 32 | hi, as one value
+    std::atomic<int>      old    { 0 };           // blocks with sound from outside the span
+    std::atomic<int>      late   { 0 };           // the first sound after an order was not lo
+    std::atomic<int>      ended  { 0 };           // times the track looked over
+    std::atomic<uint32_t> heard  { 0 };           // orders whose first sound has come
+    int                   pause_us;
+    std::thread           th;
+    Audio(CDSource& c, int us) : cd(c), pause_us(us), th([this] { run(); }) {}
+    ~Audio() { quit.store(true); th.join(); }
+    static constexpr uint64_t GOING = 1ull << 63;
+    void order(uint32_t lo, uint32_t hi, bool going = false) {
+        span.store((uint64_t)lo << 32 | hi | (going ? GOING : 0));
+    }
+    void run() {
+        float f[128 * 2];
+        uint64_t seen = 0;
+        while (!quit.load()) {
+            const uint64_t now  = span.load();    // before the block: this block belongs to it
+            const uint64_t want = now & ~GOING;
+            cd.readFrames(f, 128);
+            if (want) {
+                const int lo = (int)(want >> 32), hi = (int)(want & 0xFFFFFFFFu);
+                bool wrong = false;
+                for (float x : f) {
+                    const int v = (int)lrintf(x * 32768.0f);
+                    if (v == 0) continue;
+                    if (v < lo || v >= hi) { wrong |= !(now & GOING) || seen == want; continue; }
+                    if (seen != want) { seen = want; heard.fetch_add(1); if (v != lo) late.fetch_add(1); }
+                }
+                if (wrong) old.fetch_add(1);
+            }
+            if (cd.currentTrack() != CDSource::kNoTrack && !cd.isPlaying() && !cd.paused()) ended.fetch_add(1);
+            if (pause_us >= 100) std::this_thread::sleep_for(std::chrono::microseconds(pause_us));
+            else for (const auto t0 = std::chrono::steady_clock::now();      // too short to sleep
+                      std::chrono::steady_clock::now() - t0 < std::chrono::microseconds(pause_us); ) {}
+        }
+    }
+};
 
 static bool waitFor(int timeout_ms, bool (*pred)(CDSource&), CDSource& cd) {
     uint32_t t0 = port::tickMs();
@@ -427,6 +493,165 @@ int main() {
         CHECK(cd.currentTrack() == CDSource::kNoTrack);   // not 0: 0 is the hidden track
         cd.close();
         CHECK(!cd.isOpen());
+    }
+
+    // ── 9 to 11. Jumps with the audio callback running ───────────────────────
+    // Two tracks of 40 s. Sector numbers as samples: track 1 is 100..3099, track 2
+    // 3100..6099, so where a sound comes from can be read off it.
+    {
+        FakeCdIo io2;
+        constexpr uint32_t A = 100, B = 3100, N = 3000;
+        buildToc(io2.st->toc, {A + kMsfLeadIn, B + kMsfLeadIn}, B + N + kMsfLeadIn);
+        io2.st->say_lba.store(true);
+        CDSource d(&io2);
+        CHECK(d.open("F"));
+        auto next = [&](Audio& a, uint32_t n) {   // until the first sound of order n has come
+            const uint32_t t0 = port::tickMs();
+            while (a.heard.load() < n && port::tickMs() - t0 < 5000) std::this_thread::yield();
+            return a.heard.load() >= n;
+        };
+
+        // 9a. A drive that takes its time. The jump has to wait for the read that is
+        // under way; nobody has to listen to the old place meanwhile.
+        {
+            CHECK(d.playTrack(1));
+            port::sleepMs(100);                   // the ring is well filled
+            Audio a(d, 1000);
+            io2.st->read_ms.store(400);
+            const uint32_t t0 = port::tickMs();
+            while (!io2.st->reading.load() && port::tickMs() - t0 < 5000) port::sleepMs(1);
+            CHECK(io2.st->reading.load());
+            // From the key press on, not from the end of the jump: 400 ms lie between them.
+            std::atomic<bool> pressed { false };
+            std::thread jump([&] { pressed.store(true); d.seekTo(20.0); });
+            while (!pressed.load()) port::sleepMs(1);
+            port::sleepMs(20);
+            a.order(A + 1500, A + N);
+            jump.join();
+            CHECK(next(a, 1));
+            CHECK(a.old.load() == 0);
+            CHECK(a.late.load() == 0);
+            // The same for a change of track.
+            io2.st->reading.store(false);
+            while (!io2.st->reading.load() && port::tickMs() - t0 < 15000) port::sleepMs(1);
+            pressed.store(false);
+            std::thread change([&] { pressed.store(true); d.playTrack(2); });
+            while (!pressed.load()) port::sleepMs(1);
+            port::sleepMs(20);
+            a.order(B, B + N);
+            change.join();
+            CHECK(next(a, 2));
+            std::printf("slow drive: %d blocks of old sound, %d wrong beginnings\n", a.old.load(), a.late.load());
+            CHECK(a.old.load() == 0);
+            CHECK(a.late.load() == 0);
+            io2.st->read_ms.store(0);
+        }
+
+        // 9b. Many jumps and changes of track while the callback reads without a pause:
+        // the two threads meet in the ring in every possible way.
+        {
+            CHECK(d.playTrack(1));
+            Audio a(d, 0);
+            uint32_t n = 0;
+            bool all = true;
+            for (int i = 0; i < 3000 && all; ++i) {
+                const uint32_t to = A + 75u * (uint32_t)(1 + (i * 7) % 30);
+                if (i % 10 == 9) {
+                    a.order(B, B + 400, true); CHECK(d.playTrack(2)); a.order(B, B + 400); all = next(a, ++n);
+                    a.order(A, A + 60, true);  CHECK(d.playTrack(1)); a.order(A, A + 60);  all = all && next(a, ++n);
+                } else {
+                    a.order(to, to + 400, true); CHECK(d.seekTo((to - A) / 75.0)); a.order(to, to + 400); all = next(a, ++n);
+                }
+            }
+            CHECK(all);
+            std::printf("many jumps: %u, %d blocks of old sound, %d wrong beginnings, %d false ends\n",
+                        n, a.old.load(), a.late.load(), a.ended.load());
+            CHECK(a.old.load() == 0);
+            CHECK(a.late.load() == 0);
+            CHECK(a.ended.load() == 0);
+        }
+
+        // 9c. A jump in the pause: nothing is heard, then the new place, exactly.
+        {
+            CHECK(d.playTrack(1));
+            port::sleepMs(50);
+            Audio a(d, 200);
+            d.pause(true);
+            port::sleepMs(5);
+            CHECK(d.seekTo(10.0));
+            a.order(1, 1);                        // no sound at all is right now
+            port::sleepMs(50);
+            CHECK(a.old.load() == 0);
+            a.order(A + 750, A + N);
+            d.pause(false);
+            CHECK(next(a, 1));
+            CHECK(a.old.load() == 0);
+            CHECK(a.late.load() == 0);
+        }
+
+        // 9d. A callback that stands still during the jump (a device that is held up):
+        // the reader may not write over what it has not taken yet, and nothing is lost.
+        {
+            float f[128 * 2];
+            CHECK(d.playTrack(1));
+            d.readFrames(f, 128);                 // lets go of all that was there before
+            const int calls = io2.st->raw_calls.load();
+            port::sleepMs(100);
+            CHECK(d.seekTo(20.0));
+            port::sleepMs(100);
+            CHECK(d.seekTo(30.0));
+            port::sleepMs(200);
+            CHECK(io2.st->raw_calls.load() - calls <= CDSource::RING_SECTORS / CDSource::SECTORS_PER_READ);
+            std::vector<int16_t> v;
+            for (int i = 0; i < 300; ++i) { readChunk(d, v); port::sleepMs(1); }
+            size_t i = 0;
+            while (i < v.size() && v[i] == 0) ++i;
+            CHECK(i < v.size() && v[i] == (int16_t)(A + 2250));
+            long wrong = 0; uint64_t k = 0;
+            for (; i < v.size(); ++i) {
+                if (v[i] == 0) continue;          // the reader was waiting: a pause, not a loss
+                if (v[i] != (int16_t)(A + 2250 + k / SLOTS_PER_SECTOR)) ++wrong;
+                ++k;
+            }
+            CHECK(wrong == 0);
+        }
+
+        // 10. Out of the last second and back, the reader being done: the ring is empty
+        // for a moment, and the track is not over.
+        {
+            CHECK(d.playTrack(1));
+            Audio a(d, 20);                       // eighty sectors last 7 ms, not 1: no real end
+            for (int i = 0; i < 2000; ++i) {
+                CHECK(d.seekTo(38.9));            // eighty sectors: read at once, long to hear
+                std::this_thread::sleep_for(std::chrono::microseconds(150 + i % 200));
+                CHECK(d.seekTo(5.0));
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+            std::printf("back from the tail: %d false ends\n", a.ended.load());
+            CHECK(a.ended.load() == 0);
+        }
+        d.stop();
+
+        // 11. Half of what was asked for. The other half is silence.
+        {
+            io2.st->short_at.store(A + 20);       // the second read of the track
+            CHECK(d.playTrack(1));
+            port::sleepMs(100);
+            std::vector<int16_t> v;
+            for (int i = 0; i < 60; ++i) readChunk(d, v);
+            size_t i = 0;
+            while (i < v.size() && v[i] == 0) ++i;
+            long wrong = 0;
+            for (uint64_t k = 0; k < 60ull * SLOTS_PER_SECTOR && i < v.size(); ++k, ++i) {
+                const uint64_t s = k / SLOTS_PER_SECTOR;
+                const int16_t want = s >= 30 && s < 40 ? 0 : (int16_t)(A + s);
+                if (v[i] != want) ++wrong;
+            }
+            std::printf("short read: %ld wrong samples\n", wrong);
+            CHECK(wrong == 0);
+            io2.st->short_at.store(0xFFFFFFFFu);
+        }
+        d.close();
     }
 
     if (g_fail == 0) { std::printf("cd_pipeline_test: ALL PASS\n"); return 0; }

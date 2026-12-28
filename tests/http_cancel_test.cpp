@@ -30,8 +30,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 // ── platform shim ────────────────────────────────────────────────────────────
 #ifdef _WIN32
@@ -268,6 +270,81 @@ int main() {
 
         quit.store(true);
         stopServer(lis, server);
+    }
+
+    // ---- (D) a body in pieces: heard of before it is complete ---------------
+    {
+        Listener lis; CHECK(lis.openLocal());
+        std::atomic<bool> first_seen{false}, quit{false};
+        std::atomic<int> connections{0}, waited{0};
+        std::thread server([&] {
+            while (!quit.load()) {
+                SockT c = ::accept(lis.sock, nullptr, nullptr);
+                if (c == kBadSock) break;
+                ++connections; capSocketWaits(c);
+                std::string q; char b[1024];
+                for (;;) {
+                    q.clear(); int n = 0;
+                    while (q.find("\r\n\r\n") == std::string::npos && (n = (int)::recv(c, b, sizeof b, 0)) > 0) q.append(b, (size_t)n);
+                    if (n <= 0) break;
+                    const bool missing = q.find("/missing") != std::string::npos;
+                    const std::string head = std::string("HTTP/1.1 ") + (missing ? "404 Not Found" : "200 OK") + "\r\nContent-Length: 40000\r\nConnection: keep-alive\r\n\r\n";
+                    if (!sendAll(c, head.data(), (int)head.size())) break;
+                    if (q.rfind("HEAD", 0) == 0) continue;                       // an answer without a body
+                    if (!sendAll(c, std::string(20000, 'a').data(), 20000)) break;
+                    if (q.find("/halves") != std::string::npos) { for (int i = 0; i < 300 && !first_seen; ++i) { sleepMs(10); ++waited; } }   // the second half only after the first is in
+                    if (q.find("/cut") != std::string::npos) break;
+                    if (!sendAll(c, std::string(20000, 'b').data(), 20000)) break;
+                }
+                closeSock(c);
+            }
+        });
+        const std::string at = "http://127.0.0.1:" + std::to_string(lis.port);
+        const std::string whole = std::string(20000, 'a') + std::string(20000, 'b');
+        core::HttpSessionConfig cfg; cfg.timeout_ms = 8000;
+        auto session = http.openSession(cfg);
+        CHECK(session && session->streams());
+        std::string got;
+        core::HttpRequest req; req.url = at + "/halves"; req.max_body = 1 << 20;
+        req.on_data = [&](const char* p, std::size_t n) { got.append(p, n); if (got.size() >= 16000) first_seen = true; return true; };
+        auto res = session->fetch(req);
+        CHECK(res.ok && res.status == 200 && !res.read_error && !res.truncated && res.body.empty());
+        CHECK(got == whole); CHECK(waited < 290);                                // the first half came while the second was held back
+        std::printf("pieces: %zu bytes, the second half waited %d ms for the first\n", got.size(), waited.load() * 10);
+
+        got.clear(); req.url = at + "/missing"; res = session->fetch(req);       // an error page is not handed over
+        CHECK(got.empty() && res.status == 404 && res.body == whole);
+        core::HttpRequest head; head.url = at + "/head"; head.method = "HEAD";
+        auto t0 = Clock::now(); res = session->fetch(head);
+        CHECK(res.status == 200 && res.body.empty() && msSince(t0) < 3000);      // and nobody waits for a body that HEAD does not have
+        got.clear(); req.url = at + "/after"; res = session->fetch(req);
+        CHECK(got == whole && connections == 1);                                 // its connection serves what comes after it
+        got.clear(); req.url = at + "/cut"; res = session->fetch(req);
+        CHECK(res.read_error && got.size() <= 20000);
+        got.clear(); req.max_body = 30000; req.url = at + "/large"; res = session->fetch(req);
+        CHECK(res.truncated && got.size() <= 30000);
+        req.max_body = 0; req.on_data = [](const char*, std::size_t) { return false; }; req.url = at + "/refused"; res = session->fetch(req);
+        CHECK(res.read_error);
+        int32_t stop = 0; first_seen = false; req.cancel = &stop; req.url = at + "/halves";
+        req.on_data = [&](const char*, std::size_t) { std::atomic_ref<int32_t>(stop).store(1, std::memory_order_release); return true; };
+        t0 = Clock::now(); res = session->fetch(req); CHECK(res.cancelled && !res.ok); std::printf("pieces: given up after %ld ms\n", msSince(t0)); CHECK(msSince(t0) < 3500);
+
+        first_seen = true; quit.store(true);
+        session.reset();
+        stopServer(lis, server);
+    }
+
+    // ---- (E) one session, four threads at the same time ---------------------
+    {
+        Listener lis; CHECK(lis.openLocal()); std::vector<std::thread> peers; std::mutex pm;
+        std::thread server([&] {
+            for (;;) { SockT c = ::accept(lis.sock, nullptr, nullptr); if (c == kBadSock) break;
+                std::lock_guard<std::mutex> l(pm); peers.emplace_back([c] { capSocketWaits(c); const std::string a = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"; while (readRequest(c) && (sleepMs(2), sendAll(c, a.data(), (int)a.size()))) {} closeSock(c); }); }
+        });
+        auto session = http.openSession({}); std::atomic<int> good{0}; std::vector<std::thread> users;
+        for (int u = 0; u < 4; ++u) users.emplace_back([&] { for (int i = 0; i < 50; ++i) { core::HttpRequest q; q.url = "http://127.0.0.1:" + std::to_string(lis.port) + "/x"; if (session->fetch(q).body == "hello") ++good; } });
+        for (auto& u : users) u.join();
+        CHECK(good == 200); session.reset(); stopServer(lis, server); for (auto& p : peers) p.join();
     }
 
     cleanupNet();

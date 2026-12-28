@@ -73,6 +73,12 @@ long queryStatus(HINTERNET h) {
     return 0;
 }
 
+// The length the server has announced; 0 when it has not.
+unsigned long long queryLength(HINTERNET h) {
+    wchar_t v[32]; DWORD len = sizeof v, idx = 0;
+    return HttpQueryInfoW(h, HTTP_QUERY_CONTENT_LENGTH, v, &len, &idx) ? wcstoull(v, nullptr, 10) : 0;
+}
+
 std::string queryFinalUrl(HINTERNET h) {
     wchar_t fu[INTERNET_MAX_URL_LENGTH];
     DWORD ful = INTERNET_MAX_URL_LENGTH;
@@ -88,6 +94,8 @@ bool wasCancelled(const core::HttpRequest& req) {
 void readBody(HINTERNET h, const core::HttpRequest& req, core::HttpResponse& res) {
     char buf[4096];
     DWORD bytes = 0;
+    const bool pieces = req.on_data && res.status >= 200 && res.status < 300;
+    std::size_t handed = 0;
     for (;;) {
         if (wasCancelled(req)) {              // per-chunk poll (baseline stop_ granularity)
             core::finalizeCancelled(res);
@@ -97,9 +105,14 @@ void readBody(HINTERNET h, const core::HttpRequest& req, core::HttpResponse& res
             res.read_error = true;   // transport error mid-body (hlsHttpGet gates on this;
             break;                   // the one-shot sites keep the partial, as before)
         }
-        if (bytes == 0) break;       // clean EOF
-        res.body.append(buf, bytes);
-        if (req.max_body && res.body.size() > req.max_body) {
+        if (bytes == 0) {            // the end, and for WinINet also a connection that was cut
+            if (req.method != "HEAD" && handed < queryLength(h)) res.read_error = true;
+            break;
+        }
+        handed += bytes;
+        if (!pieces) res.body.append(buf, bytes);
+        else if (!(req.max_body && handed > req.max_body) && !req.on_data(buf, bytes)) { res.read_error = true; break; }
+        if (req.max_body && handed > req.max_body) {
             res.truncated = true;    // matches the old ">cap -> break" behavior
             break;
         }
@@ -218,6 +231,7 @@ struct WinInetSession final : core::IHttpSession {
     core::HttpResponse fetch(const core::HttpRequest& req) override {
         return executeRequest(inet_, req, /*keep_alive=*/true);
     }
+    bool streams() const override { return true; }
 };
 
 struct WinInetHttp final : core::IHttp {

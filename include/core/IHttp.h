@@ -57,6 +57,11 @@ struct HttpRequest {
     // to outlive the synchronous fetch(). nullptr = not cancellable (default - all
     // one-shot sites unchanged).
     const int32_t* cancel = nullptr;
+    // Set: the body of a 2xx answer comes here in pieces, in order, on the thread that called
+    // fetch(), and HttpResponse::body stays empty. false ends the transfer like a broken one.
+    // Every other answer keeps its body in the response. Only a session whose streams() is
+    // true does this. max_body counts here as well.
+    std::function<bool(const char*, std::size_t)> on_data;
 };
 
 // Poll a cancel token (HttpRequest::cancel, i.e. the plugin ABI's const int32_t*): true
@@ -195,6 +200,7 @@ struct HttpSessionConfig {
 struct IHttpSession {
     virtual ~IHttpSession() = default;
     virtual HttpResponse fetch(const HttpRequest& req) = 0;
+    virtual bool streams() const { return false; }   // HttpRequest::on_data is honored
 };
 
 // Progress callback for a streaming download: (received_bytes, total_bytes). total is

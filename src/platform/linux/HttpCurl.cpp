@@ -82,6 +82,8 @@ struct TransferCtx {
     const core::HttpRequest* req = nullptr;
     core::HttpResponse*      res = nullptr;
     bool cap_hit = false;   // write callback stopped the transfer at max_body
+    CURL* h = nullptr;
+    std::size_t handed = 0; // bytes given to on_data
 };
 
 // Body sink. Mirrors HttpWinInet::readBody's shape: append the whole incoming
@@ -92,6 +94,15 @@ struct TransferCtx {
 size_t writeBody(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* ctx = static_cast<TransferCtx*>(userdata);
     size_t n = size * nmemb;
+    if (ctx->req->on_data) {
+        long status = 0;
+        curl_easy_getinfo(ctx->h, CURLINFO_RESPONSE_CODE, &status);
+        if (status >= 200 && status < 300) {
+            ctx->handed += n;
+            if (ctx->req->max_body && ctx->handed > ctx->req->max_body) { ctx->res->truncated = true; ctx->cap_hit = true; return 0; }
+            return ctx->req->on_data(ptr, n) ? n : 0;
+        }
+    }
     ctx->res->body.append(ptr, n);
     if (ctx->req->max_body && ctx->res->body.size() > ctx->req->max_body) {
         ctx->res->truncated = true;
@@ -140,6 +151,7 @@ core::HttpResponse executeRequest(CURLSH* share, const core::HttpRequest& req,
     TransferCtx ctx;
     ctx.req = &req;
     ctx.res = &res;
+    ctx.h   = h;
 
     curl_easy_setopt(h, CURLOPT_URL, req.url.c_str());
     curl_easy_setopt(h, CURLOPT_USERAGENT, ua.empty() ? kDefaultUA : ua.c_str());
@@ -185,7 +197,8 @@ core::HttpResponse executeRequest(CURLSH* share, const core::HttpRequest& req,
             curl_easy_setopt(h, CURLOPT_POSTFIELDS, req.body.data());
             curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE, (long)req.body.size());
         } else {
-            curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, req.method.c_str());
+            if (req.method == "HEAD") curl_easy_setopt(h, CURLOPT_NOBODY, 1L);   // an answer without a body: do not wait for one
+            else curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, req.method.c_str());
             if (!req.body.empty()) {
                 curl_easy_setopt(h, CURLOPT_POSTFIELDS, req.body.data());
                 curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE, (long)req.body.size());
@@ -200,7 +213,7 @@ core::HttpResponse executeRequest(CURLSH* share, const core::HttpRequest& req,
     tlschain::Report chain;
     CURLcode rc = tlschain::perform(h, [&] { return wasCancelled(req); }, [&] {
         long hops = 0; curl_easy_getinfo(h, CURLINFO_REDIRECT_COUNT, &hops);
-        res.body.clear(); return is_get || hops == 0; }, &chain);
+        res.body.clear(); return ctx.handed == 0 && (is_get || hops == 0); }, &chain);
 
     long status = 0;
     curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
@@ -257,6 +270,7 @@ struct CurlSession final : core::IHttpSession {
     CURLSH*                 share_ = nullptr;
     core::HttpSessionConfig cfg_;
     std::mutex              locks_[CURL_LOCK_DATA_LAST];
+    std::mutex              use_;      // held by the fetch() that has share_
 
     static void lockCb(CURL*, curl_lock_data data, curl_lock_access, void* userp) {
         static_cast<CurlSession*>(userp)->locks_[data].lock();
@@ -278,8 +292,12 @@ struct CurlSession final : core::IHttpSession {
     ~CurlSession() override { if (share_) curl_share_cleanup(share_); }
 
     core::HttpResponse fetch(const core::HttpRequest& req) override {
-        return executeRequest(share_, req, cfg_.user_agent, cfg_.timeout_ms);
+        // libcurl: connections cannot be shared by threads that run at the same time, locks or
+        // not (CURLSHOPT_SHARE). A second fetch() meanwhile makes a connection of its own.
+        const std::unique_lock<std::mutex> mine(use_, std::try_to_lock);
+        return executeRequest(mine ? share_ : nullptr, req, cfg_.user_agent, cfg_.timeout_ms);
     }
+    bool streams() const override { return true; }
 };
 
 struct CurlHttp final : core::IHttp {

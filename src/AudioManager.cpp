@@ -610,11 +610,10 @@ void AudioManager::seekTo(double seconds) {
 
 void AudioManager::seekBy(double delta) {
     if (cd_mode_.load()) {
-        // (int casts: CDSource position/duration are whole seconds widened to
-        // double per core::ISource - slice A signature harmonization only.)
-        int new_pos = std::clamp((int)cd_source_.positionSec() + (int)delta, 0,
-                                 (int)cd_source_.durationSec());
-        cd_source_.seekTo(new_pos);
+        // From the sample that is heard, not from whole seconds. The duration is in whole
+        // seconds, so in a track's last fraction a jump forward does not go back.
+        const double pos = cd_source_.positionSec();
+        cd_source_.seekTo(std::clamp(pos + delta, 0.0, std::max(pos, cd_source_.durationSec())));
         cd_bpm_reset_.store(true);   // discontinuity - restart the BPM window
         return;
     }

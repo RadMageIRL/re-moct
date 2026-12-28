@@ -2,8 +2,9 @@
 # ci.yml beside it belongs to main and dev and does not run for this branch.
 #
 # It answers two questions on each system: does it build, and do the engine's own tests
-# pass. The tests are built with miniaudio's silent backend only. Nothing is uploaded:
-# the builds of this branch are not for distribution.
+# pass. For arm64 and armhf it checks only that the tree builds. The tests are built with
+# miniaudio's silent backend only. Nothing is uploaded: the builds of this branch are not
+# for distribution.
 name: CI (experimental detachable engine)
 
 on:
@@ -60,6 +61,46 @@ jobs:
           su tester -c "cd build-silent && ctest --no-tests=error --output-on-failure --timeout 600 -R '^($(echo $ENGINE_TESTS | tr ' ' '|'))\$'"
       - name: Two accounts on one machine
         run: bash tests/accounts/two_accounts_linux.sh build-silent/bin/remoct-x
+
+  linux-arm:
+    name: Experimental, Linux ${{ matrix.arch }} (cross-compiled)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container: debian:trixie
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, triplet: aarch64-linux-gnu, processor: aarch64, machine: AArch64 }
+          - { arch: armhf, triplet: arm-linux-gnueabihf, processor: armv7l, machine: ARM }
+    steps:
+      - name: Install toolchain + deps
+        run: |
+          sed -i 's/^Components: main.*/Components: main contrib non-free non-free-firmware/' /etc/apt/sources.list.d/*.sources
+          dpkg --add-architecture ${{ matrix.arch }}
+          apt-get update
+          libs="libflac-dev libmp3lame-dev libebur128-dev libfdk-aac-dev libopus-dev
+                libopusfile-dev libopusenc-dev libwavpack-dev libvorbis-dev libncurses-dev
+                libtag-dev libcurl4-openssl-dev libnotify-dev libasound2-dev libpulse-dev
+                libsystemd-dev"
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config git ca-certificates file g++-${{ matrix.triplet }} \
+            $(for l in $libs; do echo "$l:${{ matrix.arch }}"; done)
+      - uses: actions/checkout@v5
+      - name: Configure
+        run: |
+          PKG_CONFIG_LIBDIR=/usr/lib/${{ matrix.triplet }}/pkgconfig:/usr/share/pkgconfig \
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DREMOCT_BUILD_TESTS=OFF \
+                -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=${{ matrix.processor }} \
+                -DCMAKE_C_COMPILER=${{ matrix.triplet }}-gcc \
+                -DCMAKE_CXX_COMPILER=${{ matrix.triplet }}-g++
+      - name: Build
+        run: cmake --build build
+      - name: Check the architecture
+        run: |
+          for f in build/bin/remoct-x build/bin/plugins/remoct_stream.so; do
+            ${{ matrix.triplet }}-readelf -h "$f" | grep -E 'Machine: +${{ matrix.machine }}$'
+          done
 
   windows:
     name: Experimental, Windows (MSYS2 UCRT64)

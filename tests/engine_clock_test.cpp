@@ -990,7 +990,8 @@ int main() {
         }
         cmd({ Cmd::SeekTo, "", 19.3 });
         CHECK(until([&] { Engine::Guard g(engine); return am.currentTrack().path == queued && am.state() == PlaybackState::Playing; }, 5000));
-        { Engine::Guard g(engine); CHECK(view.queueSize() == 0); }
+        // The new track shows one tick before the queue gives up its entry: the audio thread marks the two one after the other.
+        CHECK(until([&] { Engine::Guard g(engine); return view.queueSize() == 0; }, 1000));
         {
             Engine::Guard g(engine);
             PlaylistEntry q1; q1.path = A; PlaylistEntry q2; q2.path = B;

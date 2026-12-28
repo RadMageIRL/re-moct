@@ -5,6 +5,67 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0-dev.7] - Development, unreleased
+
+Shortens the time until a radio station is heard, and corrects the volume of CD and radio playback, CD
+metadata lookup, and bit-perfect mode. The corrections other than those for radio start and CD position
+are the same as in 1.6.9.
+
+### Changed
+
+- **Radio stations start sooner.** How much depends on the station. MP3 stations gain most: decoding
+  starts with the first data instead of after 16 KB, which was one second at 128 kbit/s and four at
+  32 kbit/s.
+- Choosing another station, a file or a CD while a station is still connecting takes effect immediately.
+  Previously, it waited for the connection attempt to end, up to 8 seconds.
+- iHeart stations start before their title is requested. Previously, a slow title service delayed the start.
+- After an interruption, a radio station collects up to 5.5 seconds of audio before it continues, instead
+  of always 3. This avoids repeated interruptions on unreliable connections.
+- **CDs and radio are louder at the same volume setting below 100%.** They now play at the level shown,
+  as files always have. At 50% the difference is 6 dB, at 25% it is 12 dB. At 100% nothing changes, and
+  above 100% they are quieter than before.
+- **CD metadata lookup repeats a failed request by itself.** If MusicBrainz is busy, does not answer or
+  sends an incomplete answer, `Ctrl+R` tries up to three times within about 20 seconds. The header shows
+  the attempt, for example `[MB 2/3...]`. A disc that MusicBrainz does not know is asked for only once.
+
+### Fixed
+
+- A CD seek moves by the distance shown. Previously, it went up to 1.6 seconds too far forward, and the
+  position display was ahead of the audio by the same amount.
+- A station that connects late no longer replaces a file that was started in the meantime.
+- The volume setting is applied once during CD and radio playback. Previously, it was applied twice: 50%
+  resulted in 25%, and 200% in 400%.
+- `bit_perfect=1` no longer stops the program from responding when the output device accepts exactly the
+  requested format. This affected versions 1.6.2 to 1.6.8. The setting is off by default.
+- In bit-perfect mode, the status line shows `=` only for 44.1 kHz files played at 100% volume without
+  equalizer, ReplayGain or balance. In all other cases it shows what changes the audio, such as `-> dsp`.
+- A busy MusicBrainz server is no longer reported as `Disc not found`. The messages now distinguish an
+  unknown disc from a temporary failure.
+- Metadata is only applied to the disc it was requested for, also when the disc changes during the lookup.
+- Metadata that arrives after playback was stopped is kept. Previously, it was discarded when the CD was
+  played again.
+- A CD that is loaded again from `[Drives]` keeps its titles. Previously, `Ctrl+R` reported `same release
+  as before` and the tracks stayed untitled.
+- Discs with a track titled `error` are found.
+- Ejecting or changing a disc no longer waits for a lookup in progress.
+
+### Notes
+
+- The daily log contains one line for each radio start, with the time of each step from the name lookup to
+  the first audio.
+- To keep the previous loudness of CDs and radio, multiply the old setting by itself: 50% becomes 25%,
+  70% becomes 49%. The volume of files is unchanged.
+- The spectrum display no longer depends on the volume during CD and radio playback, as with files.
+- Recordings and rips are not affected. They never contained the volume setting.
+- The daily log contains one `[mb]` line for each metadata request, with its result and duration.
+
+### Limitations
+
+- A station that sends its audio only at playback speed still needs about 3 seconds, the length of the buffer.
+- On Windows, the connection attempt of an HLS station cannot be ended early.
+- On Linux, `=` can also appear when the output is a sound server that converts the audio later.
+- Files with other sample rates are converted to 44.1 kHz before playback, as before.
+
 ## [1.7.0-dev.6] - Development, unreleased
 
 Corrects CD playback after seeking and after changing tracks.

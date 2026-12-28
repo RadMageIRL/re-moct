@@ -393,6 +393,55 @@ development candidate, with no release tag, package or download.
 - The tags of a cue track cannot be edited, because the tags of the album file describe the whole album.
 - Lyrics files are not looked up for cue tracks.
 
+## [1.6.9] - 2026-12-28
+
+Maintenance release. Corrects the volume of CD and radio playback, CD metadata lookup, the BPM of CDs,
+and bit-perfect mode on devices that accept the requested format.
+
+### Changed
+
+- **CDs and radio are louder at the same volume setting below 100%.** They now play at the level shown,
+  as files always have. At 50% the difference is 6 dB, at 25% it is 12 dB. At 100% nothing changes, and
+  above 100% they are quieter than before.
+- **CD metadata lookup repeats a failed request by itself.** If MusicBrainz is busy, does not answer or
+  sends an incomplete answer, `Ctrl+R` tries up to three times within about 20 seconds. The header shows
+  the attempt, for example `[MB 2/3...]`. A disc that MusicBrainz does not know is asked for only once.
+
+### Fixed
+
+- The volume setting is applied once during CD and radio playback. Previously, it was applied twice: 50%
+  resulted in 25%, and 200% in 400%.
+- `bit_perfect=1` no longer stops the program from responding when the output device accepts exactly the
+  requested format. This affected versions 1.6.2 to 1.6.8. The setting is off by default.
+- In bit-perfect mode, the status line shows `=` only for 44.1 kHz files played at 100% volume without
+  equalizer, ReplayGain or balance. In all other cases it shows what changes the audio, such as `-> dsp`.
+- A busy MusicBrainz server is no longer reported as `Disc not found`. The messages now distinguish an
+  unknown disc from a temporary failure.
+- Metadata is only applied to the disc it was requested for, also when the disc changes during the lookup.
+- Metadata that arrives after playback was stopped is kept. Previously, it was discarded when the CD was
+  played again.
+- A CD that is loaded again from `[Drives]` keeps its titles. Previously, `Ctrl+R` reported `same release
+  as before` and the tracks stayed untitled.
+- Discs with a track titled `error` are found.
+- Ejecting or changing a disc no longer waits for a lookup in progress.
+- The BPM of a CD track is determined once. Previously, the analysis was repeated continuously, and the
+  value of the previous track or position could remain for up to 20 seconds.
+- A file played directly after a CD shows its own BPM. Previously, it could show that of the CD.
+
+### Notes
+
+- To keep the previous loudness of CDs and radio, multiply the old setting by itself: 50% becomes 25%,
+  70% becomes 49%. The volume of files is unchanged.
+- The spectrum display no longer depends on the volume during CD and radio playback, as with files.
+- Recordings and rips are not affected. They never contained the volume setting.
+- The daily log contains one `[mb]` line for each metadata request, with its result and duration.
+
+### Limitations
+
+- On Linux, `=` can also appear when the output is a sound server that converts the audio later.
+- Files with other sample rates are converted to 44.1 kHz before playback, as before.
+- The ARM packages of this version are tested in emulation only. 1.6.8 was tested on a Raspberry Pi 4.
+
 ## [1.6.8] - 2026-12-27
 
 Maintenance release. Adds Linux packages for ARM, including the Raspberry Pi, and corrects the handling

@@ -11,10 +11,16 @@
 >
 > Everything below describes RE-MOCT itself.
 
-**RE-MOCT** is a terminal music player, CD ripper, internet-radio client, and podcast
-client for **Windows, Linux and Raspberry Pi**, written in C++20 on PDCursesMod (Windows) / ncursesw (Linux),
-miniaudio, TagLib, libFLAC, LAME,
-libebur128, FDK-AAC, libopus, libvorbis, and libwavpack.
+**RE-MOCT** is a free terminal music player for **Windows, Linux and Raspberry Pi**. It
+plays your files, rips CDs and checks them against AccurateRip or the CUETools Database,
+plays and records internet radio, converts between formats, and keeps your podcasts and
+audiobooks.
+
+**Website: [re-moct.app](https://re-moct.app)** -
+[Download](https://re-moct.app/#install) -
+[Getting started](https://re-moct.app/guides/getting-started.html) -
+[Documentation](https://re-moct.app/docs/RE-MOCT-doc.html) -
+[Guides and articles](https://re-moct.app/guides/)
 
 It is a homage to [MOC](http://moc.daper.net/) (Music On Console) with a twist. In
 **Classic mode** it stays faithful and minimal. Hit **Ctrl+T** for **Awesome mode** and
@@ -25,11 +31,14 @@ breathing animations. The mode toggle is the whole point.
 
 ![RE-MOCT playing a radio station: the song title on the left of the bottom line, and HLS, HE-AACv2, 48 kHz, stereo and the measured bitrate on the right](docs/screenshots/radio.png)
 
+Written in C++20 on PDCursesMod (Windows) and ncursesw (Linux), with miniaudio, TagLib,
+libFLAC, LAME, libebur128, FDK-AAC, libopus, libvorbis and libwavpack.
+
 ## Screenshots
 
 More in [`docs/screenshots/`](docs/screenshots/): local playback, the information panel for a
-track and for a radio station, and images from earlier versions. The public feature guide is
-[`docs/index.html`](docs/index.html).
+track and for a radio station, and images from earlier versions. The feature guide is the
+[documentation on re-moct.app](https://re-moct.app/docs/RE-MOCT-doc.html).
 
 ## Features
 
@@ -226,7 +235,7 @@ with their SHA-256 checksums.
   | File name | System | Tested on |
   |---|---|---|
   | `...-linux-x86_64-debian13` | 64-bit PC, Debian `amd64` | PC |
-  | `...-linux-aarch64-debian13` | 64-bit ARM, Debian `arm64`, Raspberry Pi OS (64-bit) | Raspberry Pi 4 and emulation |
+  | `...-linux-aarch64-debian13` | 64-bit ARM, Debian `arm64`, Raspberry Pi OS (64-bit) | Raspberry Pi 4 (1.6.8) and emulation |
   | `...-linux-armhf-debian13` | 32-bit ARM, Debian `armhf` | emulation only |
 
   The 32-bit ARM build needs an ARMv7 processor with hardware floating point. ARMv6, as in
@@ -349,14 +358,18 @@ names the encoding of cue sheets that carry no mark, when the automatic guess is
 `windows-1252`.
 
 `bit_perfect` has no key and no menu on purpose - it is set here or not at all. With it
-on, RE-MOCT tries to take exclusive control of the output device and hand it a lossless
-file's samples untouched (FLAC, WavPack and WAV only; lossy sources, radio and CDs are
-excluded, since the encode already discarded what there would be to preserve). It
-verifies rather than assumes: if the device turns out to be converting anyway it hands
-it back and plays normally, which on hardware that cannot take the track's own rate is
-every time. The status line says which happened - `=` when the output really is
-untouched, `-> 48` when the rate is being converted on the way out. **That `-> 48` shows
-whether or not this is switched on**, because it is true either way.
+on, RE-MOCT asks for exclusive control of the output device for lossless files (FLAC,
+WavPack and WAV; lossy sources, radio and CDs are excluded). If the device turns out to be
+converting anyway, RE-MOCT hands it back and plays normally, which is what happens on most
+hardware. `-> 48` in the status line means that the device runs at another rate than the
+file. **It shows whether or not this is switched on**, because it is true either way.
+
+`=` means that the device accepted exactly what RE-MOCT asked for, that the file is 44.1 kHz, and
+that nothing changes the samples: volume at 100%, no equalizer, ReplayGain or balance. `-> dsp`
+means that something does. On Linux a sound server can still convert afterwards, which RE-MOCT
+does not see. Files with other rates are converted to 44.1 kHz first. Versions 1.6.2 to 1.6.8 could
+stop responding with this setting. More in
+[Is it really bit-perfect?](https://re-moct.app/docs/is-it-really-bit-perfect.html)
 
 ## Fonts and Nerd Font icons
 

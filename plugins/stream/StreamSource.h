@@ -25,6 +25,10 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <condition_variable>
+#include <chrono>
+#include <map>
+#include <set>
 #include <vector>
 #include <memory>
 #include <deque>
@@ -81,7 +85,7 @@ public:
     // suppresses the one global side-effect it would otherwise touch (the deep log).
     StreamSource(bool lane, core::IHttp& http)
         : http_(&http), iheart_(http) { is_lane_ = lane; }
-    ~StreamSource() { close(); }
+    ~StreamSource() { close(); endWarms(true); }
 
     StreamSource(const StreamSource&)            = delete;
     StreamSource& operator=(const StreamSource&) = delete;
@@ -292,7 +296,10 @@ private:
     bool hlsResolveMaster();                  // GET master -> variant_url
     std::string hlsBuildDigitalUrl(const std::string& base, const std::string& minted_profile = "");  // append web-player params -> digital rendition URL (minted_profile "" == anon arm, byte-identical to shipped)
     bool hlsPollMedia();                      // GET variant -> append new segments to pending
-    bool hlsFetchSegment(const hls::Segment& s, std::vector<uint8_t>& out);
+    // With `pieces` it may return when the beginning is there; *pieces says so.
+    bool hlsFetchSegment(const hls::Segment& s, std::vector<uint8_t>& out, bool* pieces = nullptr);
+    core::HttpRequest hlsRequest(const std::string& url) const;
+    bool hlsJudge(const core::HttpResponse& res, const std::string& url);   // sets hls_status_ and why_
     // One resource, or a part of one, decrypted. False: why_ or fatal_ may say more.
     bool hlsFetch(const std::string& url, const hls::Range& r, const hls::Key& k, const aes::Block& iv, std::vector<uint8_t>& out);
     bool hlsKey(const std::string& url, aes::Block& out);
@@ -445,10 +452,43 @@ private:
     std::atomic<void*>      hConn_{ nullptr };
     void                    interrupt();
     // HLS keep-alive session (slice 4): backs the hlsHttpGet manifest/segment
-    // one-shots via the core::IHttp seam. Same lifetime the raw hInet_ had for HLS -
-    // created in hlsEnsureSession, dropped in disconnect(), so every re-handshake /
-    // ad-onset re-pin gets a fresh session, exactly as baseline.
-    std::unique_ptr<core::IHttpSession> hls_session_;
+    // one-shots via the core::IHttp seam. Created in hlsEnsureSession, dropped in
+    // disconnect(), so every reconnect and re-pin gets a fresh one. Only when the listener
+    // changes the station is it kept: the next one of the same provider needs the same servers.
+    std::shared_ptr<core::IHttpSession> hls_session_;
+    std::set<std::string>   hls_origins_;          // scheme://host that this session has reached
+    std::chrono::steady_clock::time_point hls_used_{};   // its last good answer
+    // The segments of many providers lie on a server of their own, and its name is only known
+    // when two playlists have been read. Where it is the same as the last time, its connection
+    // is made meanwhile, with a HEAD request. That thread has the session of side_ for itself
+    // until `done`; after that the segments of this origin are fetched with it.
+    struct Warm { int32_t cancel = 0; bool ok = false; std::atomic<bool> done{ false }; std::thread thread; };
+    struct Side { std::string origin; std::shared_ptr<core::IHttpSession> session; std::shared_ptr<Warm> warm; };
+    Side                    side_;
+    std::vector<std::shared_ptr<Warm>> warms_;     // every thread that has not been collected
+    std::shared_ptr<core::IHttpSession> hlsSessionFor(const std::string& url);
+    struct Kept { std::shared_ptr<core::IHttpSession> session; std::set<std::string> origins; Side side; std::chrono::steady_clock::time_point used{}; std::chrono::system_clock::time_point wall{}; };
+    Kept                    hls_kept_;
+    bool                    hls_reused_ = false;   // hls_session_ comes from the last station
+    void hlsKeepSession();
+
+    struct SegmentHost { std::string origin; int changed = 0; };
+    std::map<std::string, SegmentHost> hls_hosts_; // by the origin of the station's address
+    void hlsWarm();
+    void hlsLearn(const std::string& segment_url);
+    void endWarms(bool all);
+
+    // A segment that is played while the rest of it still arrives. The thread only fetches;
+    // everything else stays with the thread that owns the connection.
+    struct Coming { std::string url; std::thread thread; std::mutex mtx; std::condition_variable cv; std::vector<uint8_t> in; bool done = false; core::HttpResponse res; };
+    std::unique_ptr<Coming> coming_;               // hls_.seg is not complete yet
+    bool                    hls_whole_ = false;    // this station's segments have to be there completely
+    int32_t                 seg_cancel_ = 0;       // like http_cancel_, and also set to give up one segment
+    bool segStart(const std::string& url, std::vector<uint8_t>& out, bool& pieces);
+    bool segTake(std::vector<uint8_t>& out);       // waits for more; false: nothing more will come
+    bool segEnd();                                 // after that: was it complete?
+    bool segRest();                                // the same, and fetches again what is missing
+    void segDrop();
 
     // MP3 decoder (driven on the producer thread only)
     ma_decoder              decoder_{};
@@ -497,6 +537,7 @@ private:
     void setStop(bool s) {
         stop_.store(s);
         std::atomic_ref<int32_t>(http_cancel_).store(s ? 1 : 0, std::memory_order_release);
+        std::atomic_ref<int32_t>(seg_cancel_).store(s ? 1 : 0, std::memory_order_release);
     }
     std::atomic<bool>       cancel_open_ { false };
     std::atomic<bool>       prebuffered_ { false };

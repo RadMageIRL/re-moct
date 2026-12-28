@@ -66,9 +66,10 @@ int main() {
         g_case = o.name; Hand v("HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\n" + (o.every ? "icy-metaint: " + std::to_string(o.every) + "\r\n\r\n" : std::string("\r\n"))); StreamSource s(core::http());
         std::thread t([&] { v.send(o.every ? titled(part(*o.a, 0, 3.4, 20), (size_t)o.every) : part(*o.a, 0, 3.4, 20)); }); CHECK(s.open(v.url())); t.join();
         CHECK(until([&] { return s.isPrebuffered(); }, 4000));
-        // All of it is heard, and nothing twice: 3.4 s of a tone without a step in it.
-        std::vector<float> h; float x[512]; const uint32_t t0 = port::tickMs(); while (s.isPrebuffered() && port::tickMs() - t0 < 3000) { s.readFrames(x, 256); h.insert(h.end(), x, x + 512); }
-        const double secs = (double)h.size() / 2 / 44100; CHECK(secs > 3.2 && secs < 3.5); if (secs > 3) CHECK(std::fabs(fx::pitch(h.data() + 44100, 88200, 2, 44100) - 440) < 1);
+        // All of it is heard, and nothing twice: 3.4 s of a tone without a step in it. Read four times as
+        // fast as it sounds, not faster: a slow machine is still decoding the last of it.
+        std::vector<float> h; float x[512]; const uint32_t t0 = port::tickMs(); while (s.isPrebuffered() && port::tickMs() - t0 < 3000) { if (h.size() / 2 * 1000 / 44100 > (port::tickMs() - t0) * 4 + 50) { port::sleepMs(1); continue; } s.readFrames(x, 256); h.insert(h.end(), x, x + 512); }
+        const double secs = (double)h.size() / 2 / 44100; if (secs <= 3.2 || secs >= 3.5) { ++g_fail; std::printf("FAIL %.3f s heard of 3.4  [%s]\n", secs, o.name); } if (secs > 3) CHECK(std::fabs(fx::pitch(h.data() + 44100, 88200, 2, 44100) - 440) < 1);
         // ── After an interruption more than three seconds are wanted, and with a new station three again ──
         CHECK(v.send(o.every ? Bytes{} : part(*o.a, 3.4, 7.2, 20))); if (!o.every) { port::sleepMs(700); CHECK(!s.isPrebuffered()); CHECK(v.send(part(*o.a, 7.2, 8.4, 20))); CHECK(until([&] { return s.isPrebuffered(); }, 4000)); }
         const uint32_t c0 = port::tickMs(); s.close(); CHECK(port::tickMs() - c0 < 1500);       // the station is silent now

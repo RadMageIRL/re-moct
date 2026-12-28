@@ -115,6 +115,7 @@ void AudioManager::teardown() {
         ma_device_uninit(&device_);
         device_initialised_ = false;
     }
+    bit_perfect_active_.store(false);   // it was a statement about that device
     file_src_.reset();      // device is stopped above - no callback can be mid-read
     retired_src_.reset();   // reap any un-reaped retired source while quiesced
     viz_buf_.fill(0.0f);
@@ -319,19 +320,20 @@ bool AudioManager::initDevice() {
     if (bit_perfect_pref_.load() && file_src_ && audioext::isLosslessPath(file_src_->info().path)) {
         ma_device_config ex = cfg;
         ex.playback.shareMode = ma_share_mode_exclusive;
-        ma_device probe {};
-        if (ma_device_init(nullptr, &ex, &probe) == MA_SUCCESS) {
-            const bool exact = probe.playback.internalFormat     == ex.playback.format
-                            && probe.playback.internalChannels   == ex.playback.channels
-                            && probe.playback.internalSampleRate == ex.sampleRate;
+        // INTO device_, never into a local that is copied afterwards: the device's own
+        // thread keeps the address it was opened with. A copy looks the same and waits
+        // for ever at its first start (1.6.2 to 1.6.8).
+        if (ma_device_init(nullptr, &ex, &device_) == MA_SUCCESS) {
+            const bool exact = device_.playback.internalFormat     == ex.playback.format
+                            && device_.playback.internalChannels   == ex.playback.channels
+                            && device_.playback.internalSampleRate == ex.sampleRate;
             if (exact) {
-                device_             = probe;      // keep it: this one really is exact
                 device_initialised_ = true;
                 bit_perfect_active_.store(true);
                 ma_device_set_master_volume(&device_, volume_.load());
                 return true;
             }
-            ma_device_uninit(&probe);             // converts -> not what was asked for
+            ma_device_uninit(&device_);           // converts -> not what was asked for
         }
         // Falling through is the NORMAL case on hardware whose endpoints do not
         // offer the source's rate, not an error. The indicator says which
@@ -786,9 +788,8 @@ void AudioManager::onDataCallback(void* output, ma_uint32 frame_count) {
             std::memset(out, 0, (size_t)frame_count * 2 * sizeof(float));
         }
 
-        float vol = volume_.load();
-        if (vol != 1.0f)
-            for (ma_uint32 i = 0; i < frame_count * 2; ++i) out[i] *= vol;
+        // The volume is the device's (setVolume), as for files. It was multiplied in
+        // here as well, so 50% came out as 25% on radio and CD.
         float bal = balance_.load();
         if (bal != 0.0f) {
             float lg = (bal <= 0.0f) ? 1.0f : 1.0f - bal;
@@ -842,13 +843,10 @@ void AudioManager::onDataCallback(void* output, ma_uint32 frame_count) {
             }
         }
 
-        // Apply volume, balance and EQ to the CD output. Process unconditionally
+        // Apply balance and EQ to the CD output; the volume is the device's. Process unconditionally
         // (even when muted) so the visualizer is fed real audio and the EQ biquad
         // state stays continuous across a mute toggle. Mute is applied last.
         {
-            float vol = volume_.load();
-            if (vol != 1.0f)
-                for (ma_uint32 i = 0; i < frame_count * 2; ++i) out[i] *= vol;
             float bal = balance_.load();
             if (bal != 0.0f) {
                 float lg = (bal <= 0.0f) ? 1.0f : 1.0f - bal;

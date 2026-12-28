@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>RE-MOCT - Documentation</title>
+<link rel="canonical" href="https://re-moct.app/docs/RE-MOCT-doc.html">
 <style>
   :root {
     --bg:        #0d0d0d;
@@ -301,7 +302,7 @@
 
 <!-- ── Sidebar ── -->
 <nav>
-  <div class="logo">RE-MOCT<span>v1.6.8</span></div>
+  <div class="logo">RE-MOCT<span>v1.6.9</span></div>
   <div class="nav-section">Overview</div>
   <a href="#intro">Introduction</a>
   <a href="#formats">Formats</a>
@@ -330,11 +331,11 @@
 <!-- ── Main ── -->
 <main>
 
-<h1>RE-MOCT <span class="version">v1.6.8</span></h1>
+<h1>RE-MOCT <span class="version">v1.6.9</span></h1>
 
 <div class="note" style="margin-bottom:24px">
-  <strong>1.6.8 released - Linux packages for ARM, tested on a Raspberry Pi 4, and corrections for
-  audio files larger than 2 GB.</strong>
+  <strong>1.6.9 released - corrections to the volume of CDs and radio, CD metadata, the BPM of CDs, and
+  bit-perfect mode. CDs and radio are louder than before below 100%.</strong>
   RE-MOCT runs on <strong>Windows</strong>, <strong>Linux</strong> and <strong>Raspberry Pi</strong>. Grab a build from the
   <a href="https://github.com/RadMageIRL/re-moct/releases">GitHub Releases page</a>, or build
   from source - see <a href="#build">Build</a>. Its streaming source ships as a loadable
@@ -353,7 +354,7 @@
 <div class="hero">
   <div class="hero-line">
     <span class="left hl">CD Track 02 [F:]</span>
-    <span class="right">[REPEAT ALL] [SHUFFLE] [CD] [New Miserable Experience (1992)] [EQ] RE-MOCT v1.6.8-win-x64</span>
+    <span class="right">[REPEAT ALL] [SHUFFLE] [CD] [New Miserable Experience (1992)] [EQ] RE-MOCT v1.6.9-win-x64</span>
   </div>
   <div class="hero-line" style="margin-top:2px">
     <span class="left dim">Playlist [12]&nbsp;&nbsp;46m 8s</span>
@@ -405,7 +406,6 @@
   <span class="fmt">.m4b</span>
   <span class="fmt">.aac</span>
   <span class="fmt">.wv</span>
-  <span class="fmt">.wma</span>
   <span class="fmt">.mp4</span>
 </div>
 <p style="margin-top:10px">Playlist files: <span class="fmt">.m3u</span> <span class="fmt">.m3u8</span> <span class="fmt">.pls</span> <span class="fmt">.xspf</span></p>
@@ -414,7 +414,7 @@
 <h2 id="layout" class="section-anchor">Interface Layout</h2>
 
 <pre>┌─ RE-MOCT ─────────────────────────────────────────────────────────────────┐
-│  ► Artist - Title        [REPEAT ALL] [SHUFFLE] [CD] Album (Year)  v1.6.8 │
+│  ► Artist - Title        [REPEAT ALL] [SHUFFLE] [CD] Album (Year)  v1.6.9 │
 ├─ File Browser ───────────────────┬─ Playlist ─────────────────────────────┤
 │  [Drives]                        │  Playlist [14]  39m 40s                │
 │  [Recent]                        │  ► Green Day - Burnout           2:08  │
@@ -594,7 +594,7 @@
 <div class="card-grid">
   <div class="card">
     <div class="card-title">AccurateRip mode</div>
-    <p>Verifies each track against the AccurateRip database using CRCv2. Applies drive read offset correction and auto-detects disc pressing offset via frame-450 CRC scan. On mismatch, a second pass is triggered after a cache-flush seek.</p>
+    <p>Verifies each track against the AccurateRip database (v1 and v2 checksums). Applies the drive read offset and tries ten common pressing offsets on track 1. On mismatch, a second pass is triggered after a cache-flush seek.</p>
   </div>
   <div class="card">
     <div class="card-title">CUETools mode</div>
@@ -911,7 +911,7 @@ ctest --test-dir build --output-on-failure</pre>
 <p>The single-header dependencies (miniaudio, nlohmann/json) and the vendored MD5 are checked into the repo - no separate download step. Binary output: <code>build/bin/remoct</code> (or <code>remoct.exe</code>), with the streaming plugin beside it in <code>build/bin/plugins/</code>.</p>
 
 <hr>
-<p style="font-size:11px; color:var(--muted); text-align:center">RE-MOCT v1.6.8 &nbsp;·&nbsp; C++20 &nbsp;·&nbsp; Built with PDCursesMod (Windows) / ncursesw (Linux), miniaudio, TagLib &nbsp;·&nbsp; <a href="https://github.com/RadMageIRL/re-moct" style="color:var(--accent)">github.com/RadMageIRL/re-moct</a></p>
+<p style="font-size:11px; color:var(--muted); text-align:center">RE-MOCT v1.6.9 &nbsp;·&nbsp; C++20 &nbsp;·&nbsp; Built with PDCursesMod (Windows) / ncursesw (Linux), miniaudio, TagLib &nbsp;·&nbsp; <a href="https://github.com/RadMageIRL/re-moct" style="color:var(--accent)">github.com/RadMageIRL/re-moct</a></p>
 
 </main>
 </div>

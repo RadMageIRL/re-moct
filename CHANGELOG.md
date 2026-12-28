@@ -5,10 +5,10 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.6.9] - Unreleased
+## [1.6.9] - 2026-12-28
 
-Maintenance release. Corrects the volume of CD and radio playback, CD metadata lookup, and bit-perfect
-mode on devices that accept the requested format.
+Maintenance release. Corrects the volume of CD and radio playback, CD metadata lookup, the BPM of CDs,
+and bit-perfect mode on devices that accept the requested format.
 
 ### Changed
 
@@ -52,6 +52,7 @@ mode on devices that accept the requested format.
 
 - On Linux, `=` can also appear when the output is a sound server that converts the audio later.
 - Files with other sample rates are converted to 44.1 kHz before playback, as before.
+- The ARM packages of this version are tested in emulation only. 1.6.8 was tested on a Raspberry Pi 4.
 
 ## [1.6.8] - 2026-12-27
 

@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdarg>
 #include <cstdlib>
+#include <system_error>
 #ifndef _WIN32
 // Phase 3 slice 3: the ICY twin's transport plumbing. Like WinINet on Windows,
 // this is StreamSource-private raw transport - permanently outside the IHttp
@@ -127,7 +128,7 @@ bool StreamSource::open(const std::string& url) {
     codec_ = mode_ == Mode::HLS || lower.find("aac") != std::string::npos ? Codec::AAC : Codec::MP3;
 
     station_id_.store(0, std::memory_order_release);
-    hls_first_ = true; hls_finite_ = hls_any_ = false; hls_denied_ = 0;
+    hls_first_ = true; hls_finite_ = hls_any_ = false; hls_denied_ = 0; hls_whole_ = false;
     fatal_.clear(); why_.clear();
     heard_ = tried_other_ = restart_ = quiet_over_ = false;
     recovers_ = reconnects_ = wrong_ = empty_segs_ = 0;
@@ -395,6 +396,7 @@ void StreamSource::producerMain() {
     quiet_.clear(); quiet_total_ = 0;
     meas_bits_ = meas_secs_ = 0;
     while (codec_ == Codec::AAC || codec_ == Codec::LOAS ? producerWorkerAAC() : codec_ == Codec::MP3 ? producerWorker() : producerWorkerBox()) {}
+    if (stop_.load()) hlsKeepSession();
     disconnect();
     setInfo({});
     playing_.store(false);
@@ -409,6 +411,7 @@ void StreamSource::close() {
     if (producer_thread_.joinable()) producer_thread_.join();
     // A second session may still be opening on a thread of its own, and that thread uses this object.
     while (stg_opening_.load()) { staging_->setStop(true); port::sleepMs(5); }
+    endWarms(false);
     station_id_.store(0, std::memory_order_release);
     playing_.store(false);
     prebuffered_.store(false);
@@ -811,9 +814,13 @@ void StreamSource::disconnect() {
     // Slice 3: hConn_ holds the ICY twin's CURL easy handle (hInet_ is inert).
     if (void* h = hConn_.exchange(nullptr)) curl_easy_cleanup(static_cast<CURL*>(h));
 #endif
+    segDrop();
     hlsForgetKeys();
     hls_session_.reset();   // HLS: drop the keep-alive session (fresh one per
                             // re-handshake/re-pin - the lifetime the raw handle had)
+    hls_origins_.clear();
+    side_ = {};
+    hls_reused_ = false;
 }
 
 // ─── HLS increment 1: resolve / poll / fetch (standalone, no audio path) ──────
@@ -822,8 +829,102 @@ void StreamSource::disconnect() {
 // the rj-tok / 50_<session> token propagates. All output goes to slog ([stream],
 // %TEMP%\remoct-*.log). None of the continuous-stream path is touched.
 
+// scheme://host[:port] of an address, or nothing.
+static std::string originOf(const std::string& url) {
+    const size_t at = url.find("://");
+    if (at == std::string::npos) return {};
+    std::string o = url.substr(0, std::min(url.find_first_of("/?#", at + 3), url.size()));
+    if (o.size() <= at + 3 || o.find('@') != std::string::npos) return {};
+    for (char& c : o) c = (char)std::tolower((unsigned char)c);
+    return o;
+}
+
+// The listener has chosen something else. What connects to the servers of this station serves
+// the next one as well, when it comes soon: a connection that has rested may be dead without
+// anybody knowing. Both clocks, because one of them stands still while the computer sleeps.
+static constexpr auto kKeepSession = std::chrono::seconds(30);
+
+void StreamSource::hlsKeepSession() {
+    if (mode_ != Mode::HLS || !hls_session_ || !heard_ || std::chrono::steady_clock::now() - hls_used_ > kKeepSession) return;
+    segDrop();
+    if (side_.warm && !(side_.warm->done.load() && side_.warm->ok)) side_ = {};
+    hls_kept_ = { std::move(hls_session_), std::move(hls_origins_), std::move(side_), hls_used_, std::chrono::system_clock::now() };
+    hls_session_.reset(); hls_origins_.clear(); side_ = {};
+}
+
+void StreamSource::hlsLearn(const std::string& segment_url) {
+    const std::string from = originOf(url_), to = originOf(segment_url);
+    if (from.empty() || to.empty()) return;
+    if (hls_hosts_.size() >= 64 && !hls_hosts_.count(from)) hls_hosts_.clear();
+    SegmentHost& h = hls_hosts_[from];
+    if (h.origin == to) return;
+    if (!h.origin.empty()) ++h.changed;
+    h.origin = to;
+}
+
+// Beside the playlists: when it is late or fails, the segment makes its own connection as always.
+// In a session of its own, because the connections of one must not be used by two threads at the
+// same time (libcurl, CURLSHOPT_SHARE). The segments take it over when the request has ended.
+void StreamSource::hlsWarm() {
+    endWarms(false);
+    const std::string from = originOf(url_);
+    SegmentHost h;
+    if (const auto it = hls_hosts_.find(from); it != hls_hosts_.end()) h = it->second;
+    else if (is_iheart_) h.origin = "https://cloud-proxy-hls.revma.ihrhls.com";       // the same for all their stations
+    if (h.origin.empty() || h.origin == from || h.changed >= 3 || hls_origins_.count(h.origin) || side_.origin == h.origin || warms_.size() >= 4) return;
+    core::HttpSessionConfig cfg;
+    cfg.timeout_ms = kHlsFetchMs;
+    std::shared_ptr<core::IHttpSession> session = http_->openSession(cfg);
+    if (!session) return;
+    auto p = std::make_shared<Warm>();
+    core::HttpRequest req;
+    req.url = h.origin + "/"; req.method = "HEAD"; req.redirect = core::RedirectPolicy::FollowNone; req.max_body = 1024; req.cancel = &p->cancel;
+    try {
+        p->thread = std::thread([p = p.get(), session, req] {
+            const auto t0 = std::chrono::steady_clock::now();
+            long status = 0;
+            try { status = session->fetch(req).status; } catch (...) {}
+            slog("hls: %s reached after %d ms (HTTP %ld)", req.url.c_str(), (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(), status);
+            p->ok = status != 0;
+            p->done.store(true);
+        });
+    } catch (const std::system_error&) { return; }
+    side_ = { h.origin, std::move(session), p };
+    warms_.push_back(std::move(p));
+}
+
+// They are told to end, and those that have are collected. Only the destructor waits for all.
+void StreamSource::endWarms(bool all) {
+    for (auto& w : warms_) std::atomic_ref<int32_t>(w->cancel).store(1, std::memory_order_release);
+    std::erase_if(warms_, [all](std::shared_ptr<Warm>& w) {
+        if (!all && !w->done.load()) return false;
+        w->thread.join();
+        return true;
+    });
+}
+
+// The session with which this address is fetched. A warm-up that is nearly there is worth a
+// moment; a new connection would need longer.
+std::shared_ptr<core::IHttpSession> StreamSource::hlsSessionFor(const std::string& url) {
+    if (!side_.session || originOf(url) != side_.origin) return hls_session_;
+    if (const std::shared_ptr<Warm> w = side_.warm) {
+        for (int i = 0; i < 100 && !w->done.load() && !stop_.load(); ++i) port::sleepMs(5);
+        if (!w->done.load() || !w->ok) { side_ = {}; return hls_session_; }
+        side_.warm.reset();
+    }
+    return side_.session;
+}
+
 bool StreamSource::hlsEnsureSession() {
     if (hls_session_) return true;
+    Kept k = std::move(hls_kept_);
+    hls_kept_ = {};
+    if (k.session && hls_first_ && std::chrono::steady_clock::now() - k.used < kKeepSession && std::chrono::system_clock::now() - k.wall < kKeepSession) {
+        hls_session_ = std::move(k.session); hls_origins_ = std::move(k.origins); side_ = std::move(k.side); hls_used_ = k.used;
+        hls_reused_ = true;
+        return true;
+    }
+    hls_reused_ = false;
     core::HttpSessionConfig cfg;
     cfg.user_agent = "";     // impl default == the exact UA the raw handle used
     cfg.timeout_ms = kHlsFetchMs;   // manifest/segment GET bound - see the constants above
@@ -832,26 +933,17 @@ bool StreamSource::hlsEnsureSession() {
     return true;
 }
 
-// Short-lived GET over the shared keep-alive session (via the core::IHttp seam).
-// Captures body (text and/or bytes) and, optionally, the post-redirect URL.
-// stop_ rides in as the request's cancel token - the transport polls it per chunk,
-// preserving the baseline's prompt mid-segment abort on stop.
-bool StreamSource::hlsHttpGet(const std::string& url, std::string* out_text,
-                              std::vector<uint8_t>* out_bytes, std::string* out_final_url,
-                              const hls::Range& range) {
-    if (!hls_session_) return false;
+core::HttpRequest StreamSource::hlsRequest(const std::string& url) const {
     core::HttpRequest req;
     req.url             = url;
     req.pragma_no_cache = true;                 // baseline INTERNET_FLAG_PRAGMA_NOCACHE
     req.max_body        = (is_iheart_ ? 8u : 32u) * 1024u * 1024u;   // cap-and-keep; with pictures a segment can be large
     req.cancel          = &http_cancel_;         // plain int32 flag; ABI cancel type
-    if (range.len)
-        req.headers.push_back({ "Range", "bytes=" + std::to_string(range.from) + "-" + std::to_string(range.from + range.len - 1) });
-    const double asked = start_.now();
-    core::HttpResponse res = hls_session_->fetch(req);
-    start_.add(out_text ? StartClock::List : StartClock::Segment, start_.now() - asked);
-    hls_status_ = res.ok ? res.status : 0;
+    return req;
+}
 
+bool StreamSource::hlsJudge(const core::HttpResponse& res, const std::string& url) {
+    hls_status_ = res.ok ? res.status : 0;
     if (res.cancelled) return false;            // our own stop, not a network failure
     if (!res.ok) {
         if (res.cert != core::CertFault::None) why_ = core::certFaultText(res.cert);
@@ -867,6 +959,105 @@ bool StreamSource::hlsHttpGet(const std::string& url, std::string* out_text,
         return false;
     }
     if (res.truncated) slog("hlsGet: oversized body, abort");   // cap-and-keep, as baseline
+    hls_used_ = std::chrono::steady_clock::now();
+    for (const std::string& u : { url, res.final_url }) if (std::string o = originOf(u); !o.empty() && hls_origins_.size() < 32) hls_origins_.insert(std::move(o));
+    return true;
+}
+
+// ─── A segment in pieces ──────────────────────────────────────────────────────
+// A segment holds up to ten seconds of audio, and three are enough to begin. On a slow or
+// distant connection the rest is what the listener would wait for. Only packed audio is played
+// like this; MPEG-TS, fMP4 and encrypted segments are taken as a whole.
+bool StreamSource::segStart(const std::string& url, std::vector<uint8_t>& out, bool& pieces) {
+    auto f = std::make_unique<Coming>();
+    Coming* p = f.get();
+    p->url = url;
+    core::HttpRequest req = hlsRequest(url);
+    req.cancel  = &seg_cancel_;
+    req.on_data = [p](const char* d, size_t n) {
+        { std::lock_guard<std::mutex> lk(p->mtx); p->in.insert(p->in.end(), d, d + n); }
+        p->cv.notify_one();
+        return true;
+    };
+    try {
+        p->thread = std::thread([p, session = hlsSessionFor(url), req = std::move(req)] {
+            core::HttpResponse r;
+            try { r = session->fetch(req); } catch (...) { r = {}; }
+            { std::lock_guard<std::mutex> lk(p->mtx); p->res = std::move(r); p->done = true; }
+            p->cv.notify_one();
+        });
+    } catch (const std::system_error&) { return hlsHttpGet(url, nullptr, &out, nullptr); }
+    coming_ = std::move(f);
+
+    size_t at = 0;                                     // behind the tags
+    while (segTake(out)) {
+        for (uint32_t tag; at < out.size() && (tag = framesync::id3v2Size(out.data() + at, out.size() - at)) != 0;) at += tag;
+        if (at > (4u << 20)) break;
+        if (out.size() < at + 16) continue;
+        pieces = out[at] == 0xFF && (out[at + 1] & 0xE0) == 0xE0;
+        if (pieces) return true;
+        hls_whole_ = true;
+        break;
+    }
+    while (segTake(out)) {}
+    return segEnd();
+}
+
+bool StreamSource::segTake(std::vector<uint8_t>& out) {
+    std::vector<uint8_t> got;
+    const double asked = start_.now();
+    {
+        std::unique_lock<std::mutex> lk(coming_->mtx);
+        coming_->cv.wait(lk, [&] { return !coming_->in.empty() || coming_->done; });
+        got.swap(coming_->in);
+    }
+    start_.add(StartClock::Segment, start_.now() - asked);
+    out.insert(out.end(), got.begin(), got.end());
+    return !got.empty();
+}
+
+bool StreamSource::segEnd() {
+    const std::unique_ptr<Coming> f = std::move(coming_);
+    f->thread.join();
+    return hlsJudge(f->res, f->url);
+}
+
+bool StreamSource::segRest() {
+    const std::string url = coming_->url;
+    if (segEnd()) { slog("hlsFetchSegment: %zu bytes, in pieces", hls_.seg.size()); return true; }
+    if (stop_.load()) return false;
+    slog("hls: a segment broke off after %zu bytes, asking for it again", hls_.seg.size());
+    std::vector<uint8_t> again;
+    if (!hlsHttpGet(url, nullptr, &again, nullptr) || again.size() < hls_.seg.size()
+        || std::memcmp(again.data(), hls_.seg.data(), hls_.seg.size()) != 0) return false;
+    hls_.seg = std::move(again);                       // seg_pos stays: the rest is behind it
+    return true;
+}
+
+void StreamSource::segDrop() {
+    if (!coming_) return;
+    std::atomic_ref<int32_t>(seg_cancel_).store(1, std::memory_order_release);
+    coming_->thread.join();
+    coming_.reset();
+    std::atomic_ref<int32_t>(seg_cancel_).store(0, std::memory_order_release);
+    if (stop_.load()) std::atomic_ref<int32_t>(seg_cancel_).store(1, std::memory_order_release);
+}
+
+// Short-lived GET over the shared keep-alive session (via the core::IHttp seam).
+// Captures body (text and/or bytes) and, optionally, the post-redirect URL.
+// stop_ rides in as the request's cancel token - the transport polls it per chunk,
+// preserving the baseline's prompt mid-segment abort on stop.
+bool StreamSource::hlsHttpGet(const std::string& url, std::string* out_text,
+                              std::vector<uint8_t>* out_bytes, std::string* out_final_url,
+                              const hls::Range& range) {
+    if (!hls_session_) return false;
+    core::HttpRequest req = hlsRequest(url);
+    if (range.len)
+        req.headers.push_back({ "Range", "bytes=" + std::to_string(range.from) + "-" + std::to_string(range.from + range.len - 1) });
+    const double asked = start_.now();
+    core::HttpResponse res = hlsSessionFor(url)->fetch(req);
+    start_.add(out_text ? StartClock::List : StartClock::Segment, start_.now() - asked);
+    if (!hlsJudge(res, url)) return false;
     if (range.len && res.status != 206) {       // the server sent all of it
         if (range.from >= res.body.size()) { slog("hlsGet: no byte range from this server"); return false; }
         res.body = res.body.substr((size_t)range.from, (size_t)range.len);
@@ -1169,7 +1360,7 @@ bool StreamSource::hlsFetch(const std::string& url, const hls::Range& r, const h
     return ok;
 }
 
-bool StreamSource::hlsFetchSegment(const hls::Segment& g, std::vector<uint8_t>& out) {
+bool StreamSource::hlsFetchSegment(const hls::Segment& g, std::vector<uint8_t>& out, bool* pieces) {
     out.clear();
     if (g.fresh || hls_.jump) mp4_.newTimeline();
     hls_.jump = false;
@@ -1181,7 +1372,13 @@ bool StreamSource::hlsFetchSegment(const hls::Segment& g, std::vector<uint8_t>& 
         hls_.map_uri = g.map.uri; hls_.map_range = g.map.range;
         slog("hlsFetchSegment: initialization section, %zu bytes", init.size());
     }
-    if (!hlsFetch(g.uri, g.range, g.key, hls::ivFor(g.key, g.seq), out)) { slog("hlsFetchSegment: FAILED url=%s", g.uri.c_str()); return false; }
+    // With enough in hand there is nothing to gain, and a segment that is there cannot break off.
+    if (pieces && !hls_whole_ && hls_session_ && hls_session_->streams() && !g.key.aes && g.key.locked.empty() && !g.range.len && g.map.uri.empty()
+        && ringAvailable() < 4 * SAMPLE_RATE * CHANNELS) {
+        if (!segStart(g.uri, out, *pieces)) { slog("hlsFetchSegment: FAILED url=%s", g.uri.c_str()); return false; }
+        if (*pieces) return true;
+    }
+    else if (!hlsFetch(g.uri, g.range, g.key, hls::ivFor(g.key, g.seq), out)) { slog("hlsFetchSegment: FAILED url=%s", g.uri.c_str()); return false; }
     slog("hlsFetchSegment: %zu bytes", out.size());
     return true;
 }
@@ -1290,7 +1487,19 @@ bool StreamSource::hlsConnect() {
     // exactly today's behavior (never worse).
     hls_priming_        = true;    // arm the prime-to-boundary scan for the connect poll(s)
     hls_prime_boundary_ = -1;
+    if (hls_first_) {
+        if (hls_reused_) slog("hlsConnect: with the connections of the last station");
+        hlsWarm();
+    }
+    hls_status_ = 0;
     bool resolved_ok = hlsResolveMaster() && hlsPollMedia();
+    if (!resolved_ok && hls_reused_ && hls_status_ == 0 && !stop_.load() && fatal_.empty()) {
+        slog("hlsConnect: they are no longer good, once more with new ones");
+        why_.clear();
+        hls_session_.reset(); hls_origins_.clear(); side_ = {}; hls_reused_ = false;
+        hls_.variant_url.clear(); hls_.pending.clear(); hls_.last_seq = 0; hls_.any_seq = false;
+        resolved_ok = hlsEnsureSession() && hlsResolveMaster() && hlsPollMedia();
+    }
     if (want_digital && resolved_ok) {
         digital_active_.store(true);
         slog("hlsConnect: DIGITAL rendition active (seq=%d)", connect_seq_.load());
@@ -1831,7 +2040,7 @@ uint32_t StreamSource::hlsRawRead(void* dst, uint32_t want) {
     for (;;) {
         // The titles that the start did not wait for. By now five seconds are there to be played,
         // or everything that the start asked for has been, so these requests are not heard.
-        if (!iheart_wait_.empty() && (ringAvailable() >= 5 * SAMPLE_RATE * CHANNELS || (prebuffered_.load() && hls_.seg_pos >= hls_.seg.size()))) {
+        if (!iheart_wait_.empty() && (ringAvailable() >= 5 * SAMPLE_RATE * CHANNELS || (prebuffered_.load() && hls_.seg_pos >= hls_.seg.size() && !coming_))) {
             const std::string body = std::move(iheart_wait_);
             iheart_wait_.clear();
             updateIHeartNowPlaying(body);
@@ -1843,6 +2052,10 @@ uint32_t StreamSource::hlsRawRead(void* dst, uint32_t want) {
             std::memcpy(dst, hls_.seg.data() + hls_.seg_pos, n);
             hls_.seg_pos += n;
             return n;
+        }
+        if (coming_) {                       // the rest of it is still on its way
+            if (!segTake(hls_.seg) && !segRest()) return 0;
+            continue;
         }
         // 2. Current segment drained - make sure we have a pending segment to fetch.
         int repoll_fail = 0;
@@ -1875,7 +2088,8 @@ uint32_t StreamSource::hlsRawRead(void* dst, uint32_t want) {
         // changes nothing for the others.
         if (next.gap) { hls_.jump = true; continue; }     // the station says itself that nothing is there
         hls_status_ = 0;
-        if (!hlsFetchSegment(next, hls_.seg)) {
+        bool pieces = false;
+        if (!hlsFetchSegment(next, hls_.seg, &pieces)) {
             // The server answered, but does not have it (yet). Ask once more, then go on without it.
             // Anything else, and three in a row, is for the reconnect.
             const bool absent = !is_iheart_ && hls_status_ >= 400 && fatal_.empty() && why_.empty();
@@ -1895,11 +2109,12 @@ uint32_t StreamSource::hlsRawRead(void* dst, uint32_t want) {
         }
         hls_.missed = 0;
         hls_any_ = true; hls_got_ = next.seq;
+        hlsLearn(next.uri);
 
         // 4. Take the audio out of its container, if there is one. Then the leading ID3v2
         //    tags: read them for now-playing text and start the byte stream behind them,
         //    so that the decoder sees an audio frame first.
-        if (!hlsUnwrap()) return 0;
+        if (!pieces && !hlsUnwrap()) return 0;
         hls_.seg_pos = hlsReadId3(hls_.seg);
         if (hls_.seg_pos >= hls_.seg.size() && ++empty_segs_ >= 5) {
             slog("hlsRawRead: %d segments without audio", empty_segs_);

@@ -1291,14 +1291,18 @@ void UIManager::syncDisc() {
 // title that stayed would be found on a disc it was never meant for.
 void UIManager::onDiscChanged() {
     cd_sel_.clear();
+    bool other;
     {
-        // An answer that is still on its way was asked for the disc before.
         std::lock_guard<std::mutex> lk(mb_mutex_);
+        other = mb_disc_id_ != deck_.disc().id;
+        // Releases to choose from were found for the disc before.
+        if (other) { mb_pick_.cands.clear(); mb_error_.clear(); }
         mb_disc_id_ = deck_.disc().id;
-        mb_fetching_.store(false);
         mb_titles_pending_.store(false);
         mb_pick_open_pending_.store(false);
     }
+    // So was an answer that is still on its way. Cancelled, so that this disc can be asked for at once.
+    if (other && mb_fetching_.exchange(false)) mb_lookup_.cancel();
     if (!deck_.disc().loaded()) forgetRelease(); else dropReleaseIfDiscChanged();
     {
         // The same disc in new rows: they get its titles again.
@@ -1842,6 +1846,8 @@ void UIManager::run() {
         // (A disc pulled out while it plays is noticed by the engine: Notice::CdGone.)
         // (Rows a loader read in the background are installed by the engine and
         // told here as a notice.)
+        // A lookup that asks again shows it in the header.
+        if (const int n = mb_lookup_.attempt(); n != mb_attempt_shown_) { mb_attempt_shown_ = n; redraw_needed_.store(true); }
         // Clear MB error message after ~5 seconds (62 ticks * 80ms)
         static int mb_err_ticks = 0;
         {
@@ -3488,7 +3494,10 @@ void UIManager::drawTitleBar() {
     // not "CD is the active source" (cdMode). A stopped-but-loaded disc keeps its
     // tag + album so stop() no longer visibly forgets the disc.
     if (!cdDrive().empty()) modes += " [CD]";
-    if (mb_fetching_.load())  modes += " [MB...]";
+    if (mb_fetching_.load()) {
+        const int n = mb_lookup_.attempt();
+        modes += n > 1 ? " [MB " + std::to_string(n) + "/" + std::to_string(MBLookup::kAttempts) + "...]" : " [MB...]";
+    }
     else if (!cdDrive().empty()) {
         // P4: composed here, from the raw release plus the resolved disc, so
         // every path that can load metadata produces the SAME text. Track count
@@ -6286,9 +6295,11 @@ void UIManager::drawCmdLine() {
         return;
     }
     if (!mb_error_snap.empty()) {
-        wattron(win_cmdline_, COLOR_PAIR(CP_STATUS_OK) | A_BOLD);
+        // Unknown is an answer; "try again" is a fault, and drawn as one.
+        const short pair = mb_error_snap.find("try again") != std::string::npos ? CP_STATUS_ERR : CP_STATUS_OK;
+        wattron(win_cmdline_, COLOR_PAIR(pair) | A_BOLD);
         mvwaddnstr(win_cmdline_, 0, 1, ("MB: " + mb_error_snap).c_str(), screen_cols_ - 2);
-        wattroff(win_cmdline_, COLOR_PAIR(CP_STATUS_OK) | A_BOLD);
+        wattroff(win_cmdline_, COLOR_PAIR(pair) | A_BOLD);
         wnoutrefresh(win_cmdline_);
         return;
     }
@@ -8281,6 +8292,7 @@ void UIManager::handleInput(int ch) {
                 int last  = cd.tracks.back().number;
                 const int n_phys = cdTrackCount();
                 auto offsets = cd.offsets;
+                { std::lock_guard<std::mutex> lk(mb_mutex_); mb_error_.clear(); }
                 mb_lookup_.lookup(first, last, offsets,
                     [this, n_phys, disc = cd.id](bool ok, std::vector<MBRelease> rels,
                                    const std::string& note) {
@@ -8291,6 +8303,7 @@ void UIManager::handleInput(int ch) {
                         mb_fetching_.store(false);
                         if (!ok || rels.empty()) {
                             mb_error_ = ok ? "No releases matched this disc" : note;
+                            mb_status_.clear();   // it is drawn before the error
                             redraw_needed_.store(true);
                             return;
                         }
@@ -13698,7 +13711,7 @@ void UIManager::handleMBSearchInput(int ch) {
                         std::lock_guard<std::mutex> lk(mb_mutex_);
                         mb_search_.searching = false;
                         if (!ok) {
-                            mb_search_.status_msg = "No results found on MusicBrainz or Discogs.";
+                            mb_search_.status_msg = info + ".";
                             mb_status_      = mb_search_.status_msg;
                             mb_status_ticks_ = 0;
                         } else {
@@ -13708,7 +13721,7 @@ void UIManager::handleMBSearchInput(int ch) {
                             bool discogs = !mb_search_.results.empty()
                                          && mb_search_.results[0].from_discogs;
                             mb_search_.status_msg = discogs
-                                ? "MusicBrainz: no match. Showing Discogs results:"
+                                ? (info == "Discogs" ? "MusicBrainz: no match." : info + ".") + " Showing Discogs results:"
                                 : "MusicBrainz results (" + info + "):";
                         }
                         redraw_needed_.store(true);
@@ -13734,7 +13747,7 @@ void UIManager::handleMBSearchInput(int ch) {
                     std::lock_guard<std::mutex> lk(mb_mutex_);
                     mb_search_.searching = false;
                     if (!ok) {
-                        mb_search_.status_msg = "No results found on MusicBrainz or Discogs.";
+                        mb_search_.status_msg = info + ".";
                         mb_status_       = mb_search_.status_msg;
                         mb_status_ticks_ = 0;
                     } else {
@@ -13744,7 +13757,7 @@ void UIManager::handleMBSearchInput(int ch) {
                         bool discogs = !mb_search_.results.empty()
                                       && mb_search_.results[0].from_discogs;
                         mb_search_.status_msg = discogs
-                            ? "MusicBrainz: no match. Showing Discogs results:"
+                            ? (info == "Discogs" ? "MusicBrainz: no match." : info + ".") + " Showing Discogs results:"
                             : "MusicBrainz results (" + info + "):";
                     }
                     redraw_needed_.store(true);

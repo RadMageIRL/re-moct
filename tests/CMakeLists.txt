@@ -328,6 +328,7 @@ add_executable(podcastindex_parse_test
     podcastindex_parse_test.cpp
     ${CMAKE_SOURCE_DIR}/src/PodcastIndex.cpp
     ${CMAKE_SOURCE_DIR}/src/MBLookup.cpp
+    ${CMAKE_SOURCE_DIR}/src/Log.cpp
     ${HTTP_IMPL}
 )
 target_include_directories(podcastindex_parse_test PRIVATE
@@ -2000,3 +2001,18 @@ if(WIN32 AND REMOCT_STATIC_PROBE)
 endif()
 add_test(NAME audio_output_test COMMAND audio_output_test)
 set_tests_properties(audio_output_test PROPERTIES TIMEOUT 120)
+
+# The MusicBrainz lookup, the REAL MBLookup with an imitation service: busy, silent and late
+# answers, a disc nobody knows, cancelling. core::http() is defined in the test.
+add_executable(mb_lookup_test
+    mb_lookup_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/MBLookup.cpp
+    ${CMAKE_SOURCE_DIR}/src/Log.cpp
+)
+target_include_directories(mb_lookup_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib)
+if(NOT WIN32)
+    target_link_libraries(mb_lookup_test PRIVATE Threads::Threads)
+endif()
+add_test(NAME mb_lookup_test COMMAND mb_lookup_test)
+set_tests_properties(mb_lookup_test PROPERTIES TIMEOUT 240)

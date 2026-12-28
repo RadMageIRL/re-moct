@@ -5,6 +5,38 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.9] - Unreleased
+
+Maintenance release. Corrects the volume of CD and radio playback, and bit-perfect mode on devices that
+accept the requested format.
+
+### Changed
+
+- **CDs and radio are louder at the same volume setting below 100%.** They now play at the level shown,
+  as files always have. At 50% the difference is 6 dB, at 25% it is 12 dB. At 100% nothing changes, and
+  above 100% they are quieter than before.
+
+### Fixed
+
+- The volume setting is applied once during CD and radio playback. Previously, it was applied twice: 50%
+  resulted in 25%, and 200% in 400%.
+- `bit_perfect=1` no longer stops the program from responding when the output device accepts exactly the
+  requested format. This affected versions 1.6.2 to 1.6.8. The setting is off by default.
+- In bit-perfect mode, the status line shows `=` only for 44.1 kHz files played at 100% volume without
+  equalizer, ReplayGain or balance. In all other cases it shows what changes the audio, such as `-> dsp`.
+
+### Notes
+
+- To keep the previous loudness of CDs and radio, multiply the old setting by itself: 50% becomes 25%,
+  70% becomes 49%. The volume of files is unchanged.
+- The spectrum display no longer depends on the volume during CD and radio playback, as with files.
+- Recordings and rips are not affected. They never contained the volume setting.
+
+### Limitations
+
+- On Linux, `=` can also appear when the output is a sound server that converts the audio later.
+- Files with other sample rates are converted to 44.1 kHz before playback, as before.
+
 ## [1.6.8] - 2026-12-27
 
 Maintenance release. Adds Linux packages for ARM, including the Raspberry Pi, and corrects the handling

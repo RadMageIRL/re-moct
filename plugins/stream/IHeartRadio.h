@@ -51,6 +51,8 @@ public:
     // Resolve identity: sidecar-first, self-resolve on miss (then cache). Returns
     // true if a usable station id + meta endpoint is available. Call once per open.
     bool resolve(const std::string& url);
+    // The part of it that asks nobody: the number from the address, the name from the sidecar.
+    bool begin(const std::string& url);
 
     // Poll now-playing. Returns "Artist - Title" if a track is genuinely playing
     // now (timestamp-gated), else "" (ad/talk break or error). Caller throttles.

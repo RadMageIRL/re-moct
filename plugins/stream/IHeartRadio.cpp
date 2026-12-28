@@ -189,18 +189,28 @@ bool IHeartRadio::resolve(const std::string& url) {
         if (sidecar_pending_) writeSidecar();   // the cache was busy when we resolved
         return true;
     }
+    if (begin(url)) return true;                       // sidecar first, else self-resolve
+    if (zc_.empty()) return false;
+    const bool ok = selfResolve(url);
+    if (ok) resolved_url_ = url;
+    return ok;
+}
+
+// What is known without asking anybody: the number, and the name when the sidecar has it.
+bool IHeartRadio::begin(const std::string& url) {
+    if (resolved_ && url == resolved_url_) return true;
     // Different url (station switch) or first call: re-resolve from scratch so we
     // never keep serving the previous station's meta_url/name.
     resolved_ = false;
     sidecar_pending_ = false;
-    station_id_ = 0; meta_url_.clear(); station_name_.clear();
+    station_id_ = 0; meta_url_.clear(); station_name_.clear(); zc_.clear();
     accepted_max_start_ = 0;   // new station -> forget the previous schedule's max
     std::string zc; long num = 0;
     if (!extractZc(url, zc, num)) { logmsg("iheart: resolve - not an iHeart url"); return false; }
     zc_ = zc;
-    bool ok = readSidecar(zc) ? (resolved_ = true) : selfResolve(url);   // sidecar first, else self-resolve
-    if (ok) resolved_url_ = url;
-    return ok;
+    if (readSidecar(zc)) { resolved_ = true; resolved_url_ = url; }
+    else station_id_ = num;                            // zc number IS the station id
+    return resolved_;
 }
 
 // ── Public: poll now-playing (timestamp-gated) ───────────────────────────────

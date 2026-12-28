@@ -5,14 +5,23 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.6.8] - Unreleased
+## [1.6.8] - 2026-12-27
 
-Maintenance release. Corrects the handling of audio files larger than 2 GB.
+Maintenance release. Adds Linux packages for ARM, including the Raspberry Pi, and corrects the handling
+of audio files larger than 2 GB.
+
+### Added
+
+- Linux packages for ARM64 (`linux-aarch64`) and 32-bit ARM (`linux-armhf`, ARMv7), beside x86_64. All
+  are built for Debian 13. The ARM64 package is tested on a Raspberry Pi 4, the 32-bit package in
+  emulation only.
 
 ### Changed
 
 - AAC, M4A, Opus, Ogg Vorbis and WavPack files larger than 256 MB are read from disk during playback
   instead of being loaded into memory.
+- The title bar, `--version` and the About screen show the platform and architecture of the build, for
+  example `v1.6.8-linux-arm64`. Previously, they showed only the platform.
 
 ### Fixed
 

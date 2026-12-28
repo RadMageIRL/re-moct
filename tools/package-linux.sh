@@ -20,7 +20,8 @@ hardware=""
 case "$(dpkg --print-architecture)" in
   amd64) arch=x86_64 ;;
   arm64) arch=aarch64
-         hardware="It needs a 64-bit ARM processor (ARMv8-A) and a 64-bit system." ;;
+         hardware="It needs a 64-bit ARM processor (ARMv8-A) and a 64-bit system, such as Debian arm64 or
+Raspberry Pi OS (64-bit)." ;;
   armhf) arch=armhf
          hardware="It needs an ARMv7 processor with hardware floating point (Debian's armhf).
 ARMv6, as in the Raspberry Pi 1 and Zero, is not supported." ;;
@@ -107,6 +108,10 @@ $hardware}
        sudo cp -r bin share /usr/local/
 
    Keep bin/plugins next to the program: internet radio is in there.
+
+Over SSH, the terminal on your side draws the screen. "echo \$TERM" should print
+xterm-256color: the color themes need it. PuTTY has it under Connection > Data >
+Terminal-type string. README.md has more under "Over SSH".
 
 Sound goes through PulseAudio or PipeWire's PulseAudio service, or straight to ALSA.
 Desktop notifications need the libnotify-bin package.

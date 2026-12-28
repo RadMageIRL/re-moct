@@ -102,7 +102,7 @@ void AudioManager::endRecording() {
     }
 }
 
-void AudioManager::teardown() {
+void AudioManager::teardown(bool keep_live_device) {
     // Cancel any running BPM detection
     bpm_cancel_.store(true);
     if (bpm_thread_.joinable()) bpm_thread_.join();
@@ -114,8 +114,10 @@ void AudioManager::teardown() {
     xfade_pos_.store(0.0f);
     if (device_initialised_) {
         ma_device_stop(&device_);
-        ma_device_uninit(&device_);
-        device_initialised_ = false;
+        if (!(keep_live_device && live_device_)) {
+            ma_device_uninit(&device_);
+            device_initialised_ = false;
+        }
     }
     bit_perfect_active_.store(false);   // it was a statement about that device
     file_src_.reset();      // device is stopped above - no callback can be mid-read
@@ -260,6 +262,7 @@ bool AudioManager::play(const std::string& path) {
 }
 
 bool AudioManager::initDevice() {
+    live_device_ = false;
     // ── One-time audio-backend warm-up ──────────────────────────────────────
     // The very first ma_device_init in the process brings up the shared playback
     // backend (WASAPI/COM on Windows). When that first bring-up coincides with the
@@ -349,6 +352,38 @@ bool AudioManager::initDevice() {
     return true;
 }
 
+bool AudioManager::openLiveDevice() {
+    ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
+    cfg.playback.format   = ma_format_f32;
+    cfg.playback.channels = 2;
+    cfg.sampleRate        = 44100;
+    cfg.dataCallback      = &AudioManager::maDataCallback;
+    cfg.stopCallback      = &AudioManager::maStopCallback;
+    cfg.pUserData         = this;
+    if (has_selected_device_) cfg.playback.pDeviceID = &selected_device_id_;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = ma_device_init(nullptr, &cfg, &device_) == MA_SUCCESS;
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    Log::write("audio", ok ? "device opened in " + std::to_string(ms) + " ms" : "device could not be opened, " + std::to_string(ms) + " ms");
+    device_initialised_ = live_device_ = ok;
+    return ok;
+}
+
+void AudioManager::startLiveDevice() {
+    ma_device_set_master_volume(&device_, volume_.load());
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = ma_device_start(&device_) == MA_SUCCESS;
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    Log::write("audio", std::string(ok ? "device started in " : "device could not be started, ") + std::to_string(ms) + " ms");
+    if (ok) return;
+    // Opened a while ago, or for the station before: it may be gone by now. Once more, new.
+    ma_device_uninit(&device_);
+    device_initialised_ = false;
+    if (!openLiveDevice()) return;
+    ma_device_set_master_volume(&device_, volume_.load());
+    ma_device_start(&device_);
+}
+
 // ─── output device selection ─────────────────────────────────────────────────
 std::vector<AudioManager::DeviceInfo> AudioManager::enumerateDevices() const {
     std::vector<DeviceInfo> result;
@@ -415,21 +450,14 @@ void AudioManager::setDevice(const ma_device_id* id) {
         ma_device_stop(&device_);
         ma_device_uninit(&device_);
         device_initialised_ = false;
-
-        ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
-        cfg.playback.format   = ma_format_f32;
-        cfg.playback.channels = 2;
-        cfg.sampleRate        = 44100;
-        cfg.dataCallback      = &AudioManager::maDataCallback;
-        cfg.stopCallback      = &AudioManager::maStopCallback;
-        cfg.pUserData         = this;
-        if (has_selected_device_) cfg.playback.pDeviceID = &selected_device_id_;
-        if (ma_device_init(nullptr, &cfg, &device_) == MA_SUCCESS) {
-            device_initialised_ = true;
-            ma_device_set_master_volume(&device_, volume_.load());
-            ma_device_start(&device_);
-        }
+        if (openLiveDevice()) startLiveDevice();
         return;
+    }
+    // Opened for a station that is still connecting: it is opened again, on the new endpoint,
+    // when that one is there.
+    if (stream_connecting_.load() && device_initialised_ && live_device_) {
+        ma_device_uninit(&device_);
+        device_initialised_ = false;
     }
     // If currently playing, restart on new device
     if (state_.load() != PlaybackState::Stopped && file_src_) {
@@ -1366,18 +1394,8 @@ bool AudioManager::openCD(const std::string& drive_letter) {
 // Init the CD playback device. Caller holds state_mutex_ and owns cd_mode_ +
 // failure cleanup (see openCD). Returns false on ma_device_init failure.
 bool AudioManager::initCDDevice() {
-    ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
-    cfg.playback.format   = ma_format_f32;
-    cfg.playback.channels = 2;
-    cfg.sampleRate        = 44100;
-    cfg.dataCallback      = &AudioManager::maDataCallback;
-    cfg.stopCallback      = &AudioManager::maStopCallback;
-    cfg.pUserData         = this;
-    if (has_selected_device_) cfg.playback.pDeviceID = &selected_device_id_;
-    if (ma_device_init(nullptr, &cfg, &device_) != MA_SUCCESS) return false;
-    device_initialised_ = true;
-    ma_device_set_master_volume(&device_, volume_.load());
-    ma_device_start(&device_);
+    if (!openLiveDevice()) return false;
+    startLiveDevice();
     return true;
 }
 
@@ -1444,7 +1462,7 @@ void AudioManager::startStreamConnectLocked(const std::string& url) {
                                // sites need no hook: their stream never played, so
                                // nothing can be recording it (arming needs streamMode).
     stream_mode_.store(false);
-    teardown();        // stops + uninits device_ and file decoder_
+    teardown(true);    // stops device_ (and keeps it, when it is a station's) and the file decoder
     teardownNext();
     track_ended_flag_.store(false); track_end_advanced_.store(false);
     state_.store(PlaybackState::Stopped);
@@ -1462,6 +1480,7 @@ void AudioManager::startStreamConnectLocked(const std::string& url) {
         stream_connect_worker_gen_ = gen;
     }
     stream_connect_done_.store(false);
+    live_device_tried_ = false;
     stream_connecting_.store(true);
 
     // The prior worker (if any) has already finished by the time we get here
@@ -1478,13 +1497,25 @@ void AudioManager::startStreamConnectLocked(const std::string& url) {
             stream_connect_ok_ = ok;
         }
         stream_connect_done_.store(true);
+        std::lock_guard<std::mutex> lk(wake_mtx_);
+        if (wake_) wake_();              // or it would wait for the next tick
     });
 }
 
 // Called every tick from pollEvents (main thread). Picks up a finished connect
 // and brings the device up, discarding the result if a newer playback superseded it.
 void AudioManager::pollStreamConnect() {
-    if (!stream_connect_done_.exchange(false)) return;
+    if (!stream_connect_done_.exchange(false)) {
+        // Meanwhile, the device. Opening it takes its time, and it needs nothing of the
+        // connection. On this thread, as ever, and after the choice has been drawn.
+        if (!stream_connecting_.load() || live_device_tried_) return;
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        live_device_tried_ = true;
+        uint64_t wgen;
+        { std::lock_guard<std::mutex> lk(stream_connect_mtx_); wgen = stream_connect_worker_gen_; }
+        if (wgen == stream_connect_gen_.load() && !device_initialised_) openLiveDevice();
+        return;
+    }
 
     std::lock_guard<std::mutex> lock(state_mutex_);
 
@@ -1504,24 +1535,15 @@ void AudioManager::pollStreamConnect() {
         stream_plugin_.close();
     } else if (!ok) {
         stream_plugin_.close();
+        if (device_initialised_) { ma_device_uninit(&device_); device_initialised_ = false; }
         stream_mode_.store(false);
         state_.store(PlaybackState::Stopped);
         stream_just_failed_.store(true);
     } else {
-        // Publish: bring up the device on the main thread now that the stream is open.
-        ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
-        cfg.playback.format   = ma_format_f32;
-        cfg.playback.channels = 2;
-        cfg.sampleRate        = 44100;
-        cfg.dataCallback      = &AudioManager::maDataCallback;
-        cfg.stopCallback      = &AudioManager::maStopCallback;
-        cfg.pUserData         = this;
-        if (has_selected_device_) cfg.playback.pDeviceID = &selected_device_id_;
-        if (ma_device_init(nullptr, &cfg, &device_) == MA_SUCCESS) {
-            device_initialised_ = true;
+        // Publish: start the device on the main thread now that the stream is open.
+        if (device_initialised_ || openLiveDevice()) {
             stream_mode_.store(true);
-            ma_device_set_master_volume(&device_, volume_.load());
-            ma_device_start(&device_);
+            startLiveDevice();
             state_.store(PlaybackState::Playing);
             stream_just_connected_.store(true);
         } else {

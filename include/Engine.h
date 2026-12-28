@@ -53,6 +53,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <condition_variable>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -230,6 +231,9 @@ private:
     std::thread       clock_;
     std::atomic<bool> clock_run_ { false };
     int               period_ms_ = 10;
+    std::mutex              woken_mtx_;
+    std::condition_variable woken_cv_;
+    bool                    woken_ = false;       // guarded by woken_mtx_
     std::atomic<std::uint64_t> ticks_ { 0 }, clock_ticks_ { 0 }, advances_ { 0 }, clock_advances_ { 0 }, restarts_ { 0 };
     std::atomic<std::uint32_t> longest_tick_ms_ { 0 };
 };

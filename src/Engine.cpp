@@ -111,6 +111,7 @@ void Engine::tick() {
 void Engine::startClock(int period_ms) {
     if (clock_run_.exchange(true)) return;
     period_ms_ = period_ms > 0 ? period_ms : 10;
+    audio_.setWake([this] { { std::lock_guard<std::mutex> lk(woken_mtx_); woken_ = true; } woken_cv_.notify_one(); });
     clock_ = std::thread([this]() {
         t_on_clock = true;
         while (clock_run_.load(std::memory_order_acquire)) {
@@ -123,7 +124,10 @@ void Engine::startClock(int period_ms) {
                     clock_ticks_.fetch_add(1, std::memory_order_relaxed);
                 }
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(period_ms_));
+            // A station that is connected does not wait for the period to end.
+            std::unique_lock<std::mutex> lk(woken_mtx_);
+            woken_cv_.wait_for(lk, std::chrono::milliseconds(period_ms_), [this] { return woken_; });
+            woken_ = false;
         }
     });
 }
@@ -133,6 +137,7 @@ void Engine::startClock(int period_ms) {
 void Engine::stopClock() {
     if (!clock_run_.exchange(false)) return;
     if (clock_.joinable()) clock_.join();
+    audio_.setWake({});
 }
 
 // ── Preload-only callback (after crossfade swap) ──────────────────

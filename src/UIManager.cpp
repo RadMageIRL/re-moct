@@ -68,7 +68,7 @@
 // Version tag shown in the status line and About panel, single-sourced in Version.h.
 static const char* const kVersionTag = REMOCT_VERSION_TAG;
 
-// [THEME:name] cwd-line tag lifetime, in ~80ms loop ticks (timeout(80)):
+// [THEME:name] cwd-line tag lifetime, in ~80ms loop ticks (kTickMs):
 // bold up to the fade point, dimmed after it, removed at the end (~10s).
 static constexpr int kThemeTagFadeTick = 106;   // ~8.5s: bold -> dim
 static constexpr int kThemeTagGoneTick = 125;   // ~10s : removed
@@ -391,7 +391,7 @@ UIManager::UIManager(PlayerPort& player, DigiConfig& config,
 #endif
     keypad(stdscr, TRUE);
     curs_set(0);
-    timeout(80);
+    timeout(0);              // readKey() does the waiting
 #ifndef PDCURSES
     // ncurses waits ESCDELAY ms (default 1000!) after a lone ESC to disambiguate
     // it from an escape sequence (arrows / function keys are ESC-prefixed). That
@@ -1646,6 +1646,14 @@ void UIManager::settingsAdopted() {
     redraw_needed_.store(true);
 }
 
+int UIManager::readKey() {
+    const int ch = keyOrWake(input_wait_, kTickMs, ERR, [] { return getch(); });
+#ifdef _WIN32
+    if (ch == ERR) napms(1);     // what blinks is only drawn in here (PDC_napms)
+#endif
+    return ch;
+}
+
 void UIManager::run() {
     // The UI holds the engine's lock for all of its loop. It is given up only
     // for the wait for a key, below, which is when the engine's clock works.
@@ -2060,7 +2068,7 @@ void UIManager::run() {
         {
             // The engine's own clock works while the UI waits for a key.
             PlayerPort::Release waiting(audio_);
-            ch = getch();
+            ch = readKey();
         }
 
         // KEY_RESIZE or Ctrl+L: force layout recalculation and redraw

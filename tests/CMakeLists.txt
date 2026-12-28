@@ -670,6 +670,14 @@ target_link_libraries(cd_pipeline_test PRIVATE ${CDIO_LIBS})
 add_test(NAME cd_pipeline_test COMMAND cd_pipeline_test)
 set_tests_properties(cd_pipeline_test PROPERTIES TIMEOUT 120)
 
+# input_wait_test: a key or a word from another thread ends the wait of the UI loop at once
+# (include/InputWait.h). Header only; both jobs.
+add_executable(input_wait_test input_wait_test.cpp)
+target_include_directories(input_wait_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(input_wait_test PRIVATE $<$<PLATFORM_ID:Linux>:pthread> $<$<PLATFORM_ID:Windows>:user32>)
+add_test(NAME input_wait_test COMMAND input_wait_test)
+set_tests_properties(input_wait_test PROPERTIES TIMEOUT 120)
+
 if(WIN32)
     # xfade_handoff_test: the REAL AudioManager on generated WAVs through a real
     # (muted) device - the swap-adjacent file path Slice B restructures: gapless

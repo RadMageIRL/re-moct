@@ -4,6 +4,7 @@
 #include <memory>
 namespace cue { struct Album; }   // CueResolve.h; the browser holds one by pointer
 #include "EngineProtocol.h"
+#include "InputWait.h"
 #include "TextInput.h"
 #include "CursesSeam.h"
 #include <algorithm>
@@ -103,6 +104,9 @@ public:
 private:
     // Notifications seam (slice 7): injected fake in tests, core::notifier() in prod.
     core::INotify* notify_;
+    static constexpr int kTickMs = 80;
+    InputWait input_wait_;
+    int         readKey();            // a key as soon as there is one, or ERR after kTickMs
     void        manualNext();         // the case 'n' body, one home
     void        manualPrevious();     // the case 'p' body, one home
     // Same name/arity as the pre-slice-7 free function, so every toast call site
@@ -864,7 +868,7 @@ private:
 
     // [THEME:name] tag on the cwd line, shown on a theme switch (Ctrl+T / F8):
     // bold, then dimmed near the end, gone after ~10s. Counts ~80ms loop ticks
-    // (timeout(80)). Initialised past the timeout so it is hidden at startup.
+    // (kTickMs). Initialised past the timeout so it is hidden at startup.
     int         theme_tag_ticks_ = 125;
 
     // Cmdline status line (both platforms). On Linux it is also the toast echo

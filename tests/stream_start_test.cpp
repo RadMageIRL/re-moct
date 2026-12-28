@@ -71,7 +71,7 @@ int main() {
         std::vector<float> h; float x[512]; const uint32_t t0 = port::tickMs(); while (s.isPrebuffered() && port::tickMs() - t0 < 3000) { if (h.size() / 2 * 1000 / 44100 > (port::tickMs() - t0) * 4 + 50) { port::sleepMs(1); continue; } s.readFrames(x, 256); h.insert(h.end(), x, x + 512); }
         const double secs = (double)h.size() / 2 / 44100; if (secs <= 3.2 || secs >= 3.5) { ++g_fail; std::printf("FAIL %.3f s heard of 3.4  [%s]\n", secs, o.name); } if (secs > 3) CHECK(std::fabs(fx::pitch(h.data() + 44100, 88200, 2, 44100) - 440) < 1);
         // ── After an interruption more than three seconds are wanted, and with a new station three again ──
-        CHECK(v.send(o.every ? Bytes{} : part(*o.a, 3.4, 7.2, 20))); if (!o.every) { port::sleepMs(700); CHECK(!s.isPrebuffered()); CHECK(v.send(part(*o.a, 7.2, 8.4, 20))); CHECK(until([&] { return s.isPrebuffered(); }, 4000)); }
+        CHECK(v.send(o.every ? Bytes{} : part(*o.a, 3.4, 6.8, 20))); if (!o.every) { port::sleepMs(700); CHECK(!s.isPrebuffered()); CHECK(v.send(part(*o.a, 6.8, 7.6, 20))); CHECK(until([&] { return s.isPrebuffered(); }, 4000)); }
         const uint32_t c0 = port::tickMs(); s.close(); CHECK(port::tickMs() - c0 < 1500);       // the station is silent now
     }
 

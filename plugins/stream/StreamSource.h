@@ -33,6 +33,7 @@
 #include <memory>
 #include <deque>
 
+#include "SincResampler.h"
 #include "miniaudio.h"   // declarations only - MINIAUDIO_IMPLEMENTATION lives in AudioManager.cpp
 #include <fdk-aac/aacdecoder_lib.h>
 #include "AudioSniff.h"   // what the bytes are
@@ -515,7 +516,10 @@ private:
     int                     conv_in_rate_ = 0;
     int                     conv_in_ch_   = 0;
     int                     conv_in_order_ = 0;
-    std::vector<int16_t>    conv_out_;
+    std::vector<float>      conv_out_;
+    SincResampler           conv_rs_;              // when conv_own_
+    bool                    conv_own_     = false;
+    void ringWriteF(const float* data, uint32_t frames);
     // Any rate and channel count into the ring. vorbis_order: how more than two channels lie.
     void writePcm(const int16_t* pcm, uint32_t frames, int rate, int channels, bool vorbis_order = false);
     void endConverter();     // plays out what the resampler still holds

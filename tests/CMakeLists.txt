@@ -2067,3 +2067,36 @@ if(NOT WIN32)
 endif()
 add_test(NAME mb_lookup_test COMMAND mb_lookup_test)
 set_tests_properties(mb_lookup_test PROPERTIES TIMEOUT 240)
+# resampler_test: the converter between sample rates: quality, exact length and seeks, cost.
+add_executable(resampler_test
+    resampler_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/LocalFileSource.cpp
+    ${CMAKE_SOURCE_DIR}/src/AacDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/OpusDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/WavPackDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/VorbisDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/CustomBackends.cpp
+    ${CMAKE_SOURCE_DIR}/src/Mp4Chapters.cpp
+    ${CMAKE_SOURCE_DIR}/src/Log.cpp
+)
+target_include_directories(resampler_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib
+    ${FDKAAC_INCLUDE} ${OPUS_INCLUDE} ${OPUS_INCLUDE}/opus ${WAVPACK_INCLUDE}
+    ${LAME_INCLUDE} ${FLAC_INCLUDE} ${EBUR128_INCLUDE} ${TAGLIB_INCLUDE_DIRS})
+target_compile_definitions(resampler_test PRIVATE UNICODE _UNICODE
+    MA_ENABLE_ONLY_SPECIFIC_BACKENDS MA_ENABLE_NULL)
+target_link_libraries(resampler_test PRIVATE
+    ${TAGLIB_LIBRARIES} ${FDKAAC_LIB} ${OPUSENC_LIB} ${OPUSFILE_LIB} ${OPUS_LIB}
+    ${VORBISFILE_LIB} ${VORBISENC_LIB} ${VORBIS_LIB} ${LAME_LIB} ${FLAC_LIB} ${OGG_LIB} ${EBUR128_LIB} ${WAVPACK_LIB})
+if(WIN32)
+    target_link_libraries(resampler_test PRIVATE winmm ole32)
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(resampler_test PRIVATE Threads::Threads m)
+endif()
+if(WIN32 AND REMOCT_STATIC_PROBE)
+    target_compile_definitions(resampler_test PRIVATE FLAC__NO_DLL)
+endif()
+add_test(NAME resampler_test COMMAND resampler_test)
+set_tests_properties(resampler_test PROPERTIES TIMEOUT 120)
+

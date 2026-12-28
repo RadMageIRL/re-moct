@@ -2425,7 +2425,7 @@ std::string StreamSource::currentArtUrl() const {
 // ─── Decoder ──────────────────────────────────────────────────────────────────
 
 bool StreamSource::initDecoder() {
-    ma_decoder_config cfg = ma_decoder_config_init(ma_format_s16, CHANNELS, SAMPLE_RATE);
+    ma_decoder_config cfg = ma_decoder_config_init(ma_format_s16, CHANNELS, 0);      // the rate of the station: writePcm converts
     // Step 1: MP3 only. Forcing the backend skips format-sniffing, which would
     // otherwise try to seek a non-seekable network source.
     cfg.encodingFormat = ma_encoding_format_mp3;
@@ -2566,7 +2566,7 @@ bool StreamSource::producerWorker() {
             ma_decoder_read_pcm_frames(&decoder_, pcm.data(), CHUNK, &framesRead);
 
         if (framesRead > 0) {
-            ringWrite(pcm.data(), (int)framesRead * CHANNELS);
+            writePcm(pcm.data(), (uint32_t)framesRead, (int)decoder_.outputSampleRate, CHANNELS);
             playing_.store(true);
             const double bits = mp3_bits_, secs = mp3_secs_;
             mp3_bits_ = mp3_secs_ = 0;
@@ -2588,6 +2588,7 @@ bool StreamSource::producerWorker() {
         break;
     }
     uninitDecoder();
+    endConverter();
     return again;
 }
 
@@ -2759,36 +2760,45 @@ void StreamSource::writePcm(const int16_t* pcm, uint32_t frames, int rate, int c
     if (rate < 4000 || rate > 768000) { fatal_ = "an unusual sample rate"; return; }   // 1 Hz would become gigabytes
     if (conv_ready_ && (conv_in_rate_ != rate || conv_in_ch_ != channels || conv_in_order_ != (int)vorbis_order)) endConverter();
     if (rate == SAMPLE_RATE && channels == CHANNELS) { ringWrite(pcm, (int)frames * CHANNELS); return; }
-    if (!conv_ready_) {                                // off-rate or mono: to 44100/stereo via miniaudio
-        ma_data_converter_config c = ma_data_converter_config_init(
-            ma_format_s16, ma_format_s16, (ma_uint32)channels, (ma_uint32)CHANNELS, (ma_uint32)rate, (ma_uint32)SAMPLE_RATE);
+    if (!conv_ready_) {                                // off-rate or mono: to 44100/stereo
+        // miniaudio makes stereo of it, SincResampler the rate, unless nobody records at that rate.
+        const bool own = rate != SAMPLE_RATE && conv_rs_.prepare((uint32_t)rate, (uint32_t)SAMPLE_RATE);
+        ma_data_converter_config c = ma_data_converter_config_init(ma_format_s16, ma_format_f32, (ma_uint32)channels,
+            (ma_uint32)CHANNELS, (ma_uint32)rate, (ma_uint32)(own ? rate : SAMPLE_RATE));
         ma_channel map[MA_MAX_CHANNELS];
         if (vorbis_order && channels > 2) {
             ma_channel_map_init_standard(ma_standard_channel_map_vorbis, map, MA_MAX_CHANNELS, (ma_uint32)channels);
             c.pChannelMapIn = map;
         }
         if (ma_data_converter_init(&c, nullptr, &conv_) != MA_SUCCESS) return;
-        conv_ready_ = true;
+        conv_ready_ = true; conv_own_ = own;
         conv_in_rate_ = rate; conv_in_ch_ = channels; conv_in_order_ = vorbis_order;
         slog("resampler %d/%dch -> %d/%dch", rate, channels, SAMPLE_RATE, CHANNELS);
     }
     while (frames > 0) {
-        ma_uint64 in = frames, out = (ma_uint64)frames * SAMPLE_RATE / (ma_uint64)rate + 32;
+        ma_uint64 in = frames, out = (ma_uint64)frames * SAMPLE_RATE / (ma_uint64)rate + frames + 32;
         conv_out_.resize((size_t)out * CHANNELS);
         if (ma_data_converter_process_pcm_frames(&conv_, pcm, &in, conv_out_.data(), &out) != MA_SUCCESS || in == 0) return;
-        ringWrite(conv_out_.data(), (int)out * CHANNELS);
+        if (conv_own_) conv_rs_.push(conv_out_.data(), (size_t)out, [this](const float* p, uint32_t n) { ringWriteF(p, n); });
+        else ringWriteF(conv_out_.data(), (uint32_t)out);
         pcm += in * (ma_uint64)channels; frames -= (uint32_t)in;
+    }
+}
+
+void StreamSource::ringWriteF(const float* p, uint32_t frames) {
+    int16_t s[512 * 2];
+    while (frames) {
+        const uint32_t n = std::min(frames, 512u);
+        for (uint32_t i = 0; i < n * 2; ++i) s[i] = (int16_t)std::clamp(std::lrintf(p[i] * 32768.0f), -32768l, 32767l);
+        ringWrite(s, (int)n * CHANNELS);
+        p += n * 2; frames -= n;
     }
 }
 
 void StreamSource::endConverter() {
     if (!conv_ready_) return;
-    // The last samples are still inside the filter. A few zeros push them out.
-    ma_uint64 in = ma_data_converter_get_input_latency(&conv_), out = in * SAMPLE_RATE / (ma_uint64)conv_in_rate_ + 1;
-    std::vector<int16_t> zeros((size_t)in * (size_t)conv_in_ch_, 0);
-    conv_out_.resize((size_t)out * CHANNELS);
-    if (in && ma_data_converter_process_pcm_frames(&conv_, zeros.data(), &in, conv_out_.data(), &out) == MA_SUCCESS)
-        ringWrite(conv_out_.data(), (int)out * CHANNELS);
+    // The last samples are still inside the filter.
+    if (conv_own_) conv_rs_.finish([this](const float* p, uint32_t n) { ringWriteF(p, n); });
     ma_data_converter_uninit(&conv_, nullptr);
     conv_ready_ = false;
 }

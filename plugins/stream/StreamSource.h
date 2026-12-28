@@ -88,6 +88,9 @@ public:
     // can't be opened. Audio does not flow until PREBUFFER_SEC has accumulated.
     // (Deliberately NOT part of core::ISource - the async-connect orchestration
     // around this slow call belongs to AudioManager.)
+    // Another station was chosen, or none: an open() that is running comes back at once and fails.
+    // Holds until it is taken back, which the host does before the next open().
+    void cancelOpen(bool on);
     bool open(const std::string& url);
 
     // Prefer the iHeart web-player (ad-reduced "digital") rendition on the next
@@ -433,13 +436,11 @@ private:
     // (hInet_/hConn_ are HINTERNET). Linux (slice 3): hConn_ holds the curl
     // CONNECT_ONLY easy handle (CURL*) so the shared null-guards in rawRead()
     // and onRead() work unmodified; hInet_ stays inert nullptr.
-#ifdef _WIN32
-    HINTERNET               hInet_ = nullptr;
-    HINTERNET               hConn_ = nullptr;
-#else
-    void*                   hInet_ = nullptr;
-    void*                   hConn_ = nullptr;
-#endif
+    // Atomic, because on Windows interrupt() closes them from another thread. Whoever takes a
+    // handle out closes it.
+    std::atomic<void*>      hInet_{ nullptr };
+    std::atomic<void*>      hConn_{ nullptr };
+    void                    interrupt();
     // HLS keep-alive session (slice 4): backs the hlsHttpGet manifest/segment
     // one-shots via the core::IHttp seam. Same lifetime the raw hInet_ had for HLS -
     // created in hlsEnsureSession, dropped in disconnect(), so every re-handshake /
@@ -493,6 +494,7 @@ private:
         stop_.store(s);
         std::atomic_ref<int32_t>(http_cancel_).store(s ? 1 : 0, std::memory_order_release);
     }
+    std::atomic<bool>       cancel_open_ { false };
     std::atomic<bool>       prebuffered_ { false };
     std::atomic<int>        position_sec_{ 0 };
     std::atomic<uint64_t>   frames_drained_{ 0 };  // for position; advanced by readFrames

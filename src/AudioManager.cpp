@@ -48,6 +48,7 @@ std::string AudioManager::streamPluginError() const {
 AudioManager::~AudioManager() {
     bpm_cancel_.store(true);
     if (bpm_thread_.joinable()) bpm_thread_.join();
+    giveUpConnect();           // the program does not stay open for a silent station
     if (stream_connect_thread_.joinable()) stream_connect_thread_.join();
     endRecording();            // finalize an in-flight capture while the plugin
                                // and device still exist (R1); no-op when idle
@@ -201,7 +202,7 @@ bool AudioManager::play(const std::string& path) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     // Starting a file supersedes any in-flight stream connect (its result will be
     // discarded rather than clobbering this playback).
-    stream_connect_gen_.fetch_add(1);
+    giveUpConnect();
     // Exit stream mode if switching to file playback (clear the flag first so the
     // audio callback stops entering the stream branch, then join the producer).
     if (stream_mode_.load()) {
@@ -553,6 +554,7 @@ void AudioManager::togglePause() {
 
 void AudioManager::stop() {
     std::lock_guard<std::mutex> lock(state_mutex_);
+    giveUpConnect();             // a station that is still connecting must not begin after a stop
     if (cd_mode_.load()) {
         cd_source_.stop();
         cd_source_.close();
@@ -1321,6 +1323,7 @@ void AudioManager::resetEq() {
 // ─── CD Audio mode ────────────────────────────────────────────────────────────
 bool AudioManager::openCD(const std::string& drive_letter) {
     std::lock_guard<std::mutex> lock(state_mutex_);
+    giveUpConnect();
     // Exit stream mode if active before entering CD mode.
     if (stream_mode_.load()) {
         stream_mode_.store(false);
@@ -1387,8 +1390,20 @@ void AudioManager::closeCD() {
     }
 }
 
-// Non-blocking radio start. If a connect is already running, remember the latest
-// request (depth-1, latest-wins) instead of racing a second worker.
+// Something else is wanted than the station that is being connected to: its result will be
+// discarded, a station that waited behind it is forgotten, and its connection ends at once
+// instead of by its time limits. Caller holds state_mutex_ (or is the destructor).
+void AudioManager::giveUpConnect() {
+    stream_connect_gen_.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lk(stream_connect_mtx_);
+        stream_pending_has_ = false;
+    }
+    if (stream_connecting_.load()) stream_plugin_.setConfig("cancel_open", "1");
+}
+
+// Non-blocking radio start. If a connect is already running, it is given up and the latest
+// request remembered (depth-1, latest-wins) instead of racing a second worker.
 void AudioManager::beginStream(const std::string& url) {
     // Graceful failure (slice c): a missing/incompatible plugin means no streaming.
     // PluginSource::open() would no-op to false anyway, but guard early so we never
@@ -1401,6 +1416,11 @@ void AudioManager::beginStream(const std::string& url) {
     }
     std::lock_guard<std::mutex> lock(state_mutex_);
     if (stream_connecting_.load()) {
+        {   // the station that is being connected to, chosen once more: go on
+            std::lock_guard<std::mutex> lk(stream_connect_mtx_);
+            if (stream_connect_url_ == url && stream_connect_worker_gen_ == stream_connect_gen_.load()) return;
+        }
+        giveUpConnect();
         std::lock_guard<std::mutex> lk(stream_connect_mtx_);
         stream_pending_url_ = url;
         stream_pending_has_ = true;
@@ -1443,6 +1463,7 @@ void AudioManager::startStreamConnectLocked(const std::string& url) {
     // The prior worker (if any) has already finished by the time we get here
     // (stream_connecting_ was false), so this join is instant.
     if (stream_connect_thread_.joinable()) stream_connect_thread_.join();
+    stream_plugin_.setConfig("cancel_open", "0");
     stream_connect_thread_ = std::thread([this, url]() {
         // The slow part - connect + producer spawn - entirely off the UI thread.
         // The worker touches only stream_plugin_; the device is brought up later
@@ -1522,7 +1543,7 @@ void AudioManager::pollStreamConnect() {
 
 bool AudioManager::playCDTrack(int track_number) {
     if (!cd_mode_.load() || !cd_source_.isOpen()) return false;
-    stream_connect_gen_.fetch_add(1);   // supersede any in-flight stream connect
+    giveUpConnect();   // supersede any in-flight stream connect
     bool ok = cd_source_.playTrack(track_number);
     if (ok) {
         state_.store(PlaybackState::Playing);   // viz / BPM / UI gate on state_

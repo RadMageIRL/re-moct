@@ -301,7 +301,7 @@
 
 <!-- ── Sidebar ── -->
 <nav>
-  <div class="logo">RE-MOCT<span>v1.6.7</span></div>
+  <div class="logo">RE-MOCT<span>v1.6.8</span></div>
   <div class="nav-section">Overview</div>
   <a href="#intro">Introduction</a>
   <a href="#formats">Formats</a>
@@ -330,13 +330,12 @@
 <!-- ── Main ── -->
 <main>
 
-<h1>RE-MOCT <span class="version">v1.6.7</span></h1>
+<h1>RE-MOCT <span class="version">v1.6.8</span></h1>
 
 <div class="note" style="margin-bottom:24px">
-  <strong>1.6.7 released - a maintenance release: rip mode B (Local 2-pass) really compares its
-  two reads. Up to 1.6.6 its log said "passes identical" without having compared anything; the
-  ripped files themselves were not affected.</strong>
-  RE-MOCT runs on <strong>Windows</strong> and <strong>Linux</strong>. Grab a build from the
+  <strong>1.6.8 released - Linux packages for ARM, tested on a Raspberry Pi 4, and corrections for
+  audio files larger than 2 GB.</strong>
+  RE-MOCT runs on <strong>Windows</strong>, <strong>Linux</strong> and <strong>Raspberry Pi</strong>. Grab a build from the
   <a href="https://github.com/RadMageIRL/re-moct/releases">GitHub Releases page</a>, or build
   from source - see <a href="#build">Build</a>. Its streaming source ships as a loadable
   plugin, so an internet-radio fix can arrive as a rebuilt plugin with no host rebuild.
@@ -354,7 +353,7 @@
 <div class="hero">
   <div class="hero-line">
     <span class="left hl">CD Track 02 [F:]</span>
-    <span class="right">[REPEAT ALL] [SHUFFLE] [CD] [New Miserable Experience (1992)] [EQ] RE-MOCT v1.6.7</span>
+    <span class="right">[REPEAT ALL] [SHUFFLE] [CD] [New Miserable Experience (1992)] [EQ] RE-MOCT v1.6.8-win-x64</span>
   </div>
   <div class="hero-line" style="margin-top:2px">
     <span class="left dim">Playlist [12]&nbsp;&nbsp;46m 8s</span>
@@ -386,7 +385,7 @@
 <!-- ── Intro ── -->
 <h2 id="intro" class="section-anchor">Introduction</h2>
 
-<p>RE-MOCT (<em>Music On Console Terminal</em>) is a keyboard-driven terminal music player, CD ripper, and internet-radio client for <strong>Windows and Linux</strong>, inspired by MOC. It runs in a standard console window with a two-pane layout - file browser on the left, playlist on the right - and is designed for continuous, uninterrupted playback with minimal resource overhead.</p>
+<p>RE-MOCT (<em>Music On Console Terminal</em>) is a keyboard-driven terminal music player, CD ripper, and internet-radio client for <strong>Windows, Linux and Raspberry Pi</strong>, inspired by MOC. It runs in a standard console window with a two-pane layout - file browser on the left, playlist on the right - and is designed for continuous, uninterrupted playback with minimal resource overhead.</p>
 
 <p>It has two faces. <strong>Classic mode</strong> is a faithful, minimal MOC homage. Press <code>Ctrl+T</code> for <strong>Awesome mode</strong> - the remix, with a comet progress bar, a sub-cell block visualizer, and breathing animations (the 256-color visuals shine on a Linux terminal).</p>
 
@@ -415,7 +414,7 @@
 <h2 id="layout" class="section-anchor">Interface Layout</h2>
 
 <pre>┌─ RE-MOCT ─────────────────────────────────────────────────────────────────┐
-│  ► Artist - Title        [REPEAT ALL] [SHUFFLE] [CD] Album (Year)  v1.6.7 │
+│  ► Artist - Title        [REPEAT ALL] [SHUFFLE] [CD] Album (Year)  v1.6.8 │
 ├─ File Browser ───────────────────┬─ Playlist ─────────────────────────────┤
 │  [Drives]                        │  Playlist [14]  39m 40s                │
 │  [Recent]                        │  ► Green Day - Burnout           2:08  │
@@ -903,7 +902,7 @@ stat=c:\users\you\Music\UB40\Labour of Love\06 UB40 - Red, Red Wine.flac|33|1781
 <!-- ── Build ── -->
 <h2 id="build" class="section-anchor">Build</h2>
 
-<p>RE-MOCT builds on <strong>Windows</strong> (MSYS2 UCRT64) and <strong>Linux</strong> (Debian Trixie) with CMake + Ninja. Full, per-platform instructions - including the Debian <code>non-free</code> enablement for FDK-AAC - are in <a href="https://github.com/RadMageIRL/re-moct/blob/main/BUILD.md"><code>BUILD.md</code></a>. In short, once the toolchain and libraries are installed:</p>
+<p>RE-MOCT builds on <strong>Windows</strong> (MSYS2 UCRT64) and <strong>Linux</strong> (Debian Trixie; x86_64, ARM64 and ARMv7) with CMake + Ninja. Full, per-platform instructions - including the Debian <code>non-free</code> enablement for FDK-AAC - are in <a href="https://github.com/RadMageIRL/re-moct/blob/main/BUILD.md"><code>BUILD.md</code></a>. In short, once the toolchain and libraries are installed:</p>
 
 <pre>cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
@@ -912,7 +911,7 @@ ctest --test-dir build --output-on-failure</pre>
 <p>The single-header dependencies (miniaudio, nlohmann/json) and the vendored MD5 are checked into the repo - no separate download step. Binary output: <code>build/bin/remoct</code> (or <code>remoct.exe</code>), with the streaming plugin beside it in <code>build/bin/plugins/</code>.</p>
 
 <hr>
-<p style="font-size:11px; color:var(--muted); text-align:center">RE-MOCT v1.6.7 &nbsp;·&nbsp; C++20 &nbsp;·&nbsp; Built with PDCursesMod (Windows) / ncursesw (Linux), miniaudio, TagLib &nbsp;·&nbsp; <a href="https://github.com/RadMageIRL/re-moct" style="color:var(--accent)">github.com/RadMageIRL/re-moct</a></p>
+<p style="font-size:11px; color:var(--muted); text-align:center">RE-MOCT v1.6.8 &nbsp;·&nbsp; C++20 &nbsp;·&nbsp; Built with PDCursesMod (Windows) / ncursesw (Linux), miniaudio, TagLib &nbsp;·&nbsp; <a href="https://github.com/RadMageIRL/re-moct" style="color:var(--accent)">github.com/RadMageIRL/re-moct</a></p>
 
 </main>
 </div>

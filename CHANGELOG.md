@@ -7,12 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.7.0-dev.5] - Development, unreleased
 
-Improves support for audio files larger than 2 GB.
+Improves support for audio files larger than 2 GB and adds packages for Linux on ARM. These changes were
+released with 1.6.8.
+
+### Added
+
+- Linux packages for ARM64 (`linux-aarch64`) and 32-bit ARM (`linux-armhf`, ARMv7), beside x86_64. The
+  ARM64 package is tested on a Raspberry Pi 4, the 32-bit package in emulation only.
 
 ### Changed
 
 - AAC, M4A, Opus, Ogg Vorbis and WavPack files larger than 256 MB are read from disk during playback
   instead of being loaded into memory.
+- The title bar, `--version` and the About screen show the platform and architecture of the build, for
+  example `v1.7.0-dev.5-linux-arm64`. Previously, they showed only the platform.
 
 ### Fixed
 
@@ -157,6 +165,43 @@ development candidate, with no release tag, package or download.
 
 - The tags of a cue track cannot be edited, because the tags of the album file describe the whole album.
 - Lyrics files are not looked up for cue tracks.
+
+## [1.6.8] - 2026-12-27
+
+Maintenance release. Adds Linux packages for ARM, including the Raspberry Pi, and corrects the handling
+of audio files larger than 2 GB.
+
+### Added
+
+- Linux packages for ARM64 (`linux-aarch64`) and 32-bit ARM (`linux-armhf`, ARMv7), beside x86_64. All
+  are built for Debian 13. The ARM64 package is tested on a Raspberry Pi 4, the 32-bit package in
+  emulation only.
+
+### Changed
+
+- AAC, M4A, Opus, Ogg Vorbis and WavPack files larger than 256 MB are read from disk during playback
+  instead of being loaded into memory.
+- The title bar, `--version` and the About screen show the platform and architecture of the build, for
+  example `v1.6.8-linux-arm64`. Previously, they showed only the platform.
+
+### Fixed
+
+- 32-bit Linux: the duration of WAV files larger than 2 GB is reported correctly, and tags in files of
+  that size are read and written at the correct position.
+- RF64 and BW64 files, the WAV formats for more than 4 GB, report the correct duration.
+- Converting to WAV writes an RF64 file when the audio exceeds 4 GB. Previously, the file stated an
+  incorrect size.
+- M4A files longer than 27 hours state the correct duration.
+- The duration of raw AAC files is shown during playback.
+- Damaged or unsupported Ogg, MP4 and WavPack files are rejected immediately. Previously, they could be
+  searched for MP3 audio and played as noise.
+- Windows: opening an Ogg Vorbis file larger than 2 GB no longer stops the program from responding.
+
+### Limitations
+
+- Ogg Vorbis files larger than 2 GB cannot be played on Windows or 32-bit Linux.
+- Tags cannot be written to RF64 or BW64 files.
+- M4A output is limited to 4 GB.
 
 ## [1.6.7] - 2026-12-27
 

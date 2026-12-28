@@ -1,7 +1,7 @@
 # RE-MOCT - Music On Console Terminal
 
 **RE-MOCT** is a terminal music player, CD ripper, internet-radio client, and podcast
-client for **Windows and Linux**, written in C++20 on PDCursesMod (Windows) / ncursesw (Linux),
+client for **Windows, Linux and Raspberry Pi**, written in C++20 on PDCursesMod (Windows) / ncursesw (Linux),
 miniaudio, TagLib, libFLAC, LAME,
 libebur128, FDK-AAC, libopus, libvorbis, and libwavpack.
 
@@ -195,7 +195,7 @@ track and for a radio station, and images from earlier versions. The public feat
   remembered size, **Alt+Enter** borderless fullscreen (see [BUILD.md](BUILD.md))
 
 **Cross-platform & plugin architecture**
-- Runs on **Windows** (MSYS2 UCRT64) and **Linux** (Debian Trixie); every platform
+- Runs on **Windows** (MSYS2 UCRT64) and **Linux** (Debian Trixie; x86_64, ARM64 and ARMv7); every platform
   call sits behind a seam with a Windows and a Linux implementation
 - The streaming source is a **real loadable plugin** (`remoct_stream.{so,dll}`) driven
   through a frozen C ABI - a streaming fix ships as a rebuilt plugin, no host rebuild
@@ -207,10 +207,21 @@ with their SHA-256 checksums.
 
 - **Windows x64** (zip): unzip anywhere and run `remoct.exe`. There is no installer, and
   settings live in `%APPDATA%\RE-MOCT\`.
-- **Linux x86_64** (tar.gz, from 1.6.4): built and tested on **Debian 13 (Trixie)**. It
-  uses the system's libraries, so other distributions need the same library versions;
+- **Linux** (tar.gz): built and tested on **Debian 13 (Trixie)**, for three architectures.
+  They use the system's libraries, so other distributions need the same library versions;
   where they differ, build from source as below. `INSTALL.txt` inside lists the packages
   to install first.
+
+  | File name | System | Tested on |
+  |---|---|---|
+  | `...-linux-x86_64-debian13` | 64-bit PC, Debian `amd64` | PC |
+  | `...-linux-aarch64-debian13` | 64-bit ARM, Debian `arm64`, Raspberry Pi OS (64-bit) | Raspberry Pi 4 and emulation |
+  | `...-linux-armhf-debian13` | 32-bit ARM, Debian `armhf` | emulation only |
+
+  The 32-bit ARM build needs an ARMv7 processor with hardware floating point. ARMv6, as in
+  the Raspberry Pi 1, Zero and Zero W, is not supported. `dpkg --print-architecture` prints
+  the name in the second column. If a Raspberry Pi 3 or later says `armhf`, its system is
+  32-bit, and the 64-bit system is the better choice: the 32-bit Raspberry Pi OS is not tested.
 
 ## Build
 
@@ -390,6 +401,23 @@ RE-MOCT renders through your **terminal emulator**, so it uses **the terminal's 
 - The terminal font must also carry **box-drawing and block glyphs**, or the panel
   borders and the visualizer render as empty boxes. This is a separate requirement from
   the optional Nerd icons - mainstream Nerd Fonts include all of it.
+
+### Over SSH (a Raspberry Pi or another Linux computer)
+
+The terminal on your side draws the screen, so the font and the settings that count are the
+ones there. The sound comes out of the computer RE-MOCT runs on.
+
+- **Terminal type.** `echo $TERM` should print `xterm-256color`. The color themes need 256
+  colors and a palette that programs can change, and among the common terminal types only
+  this one reports both. With `xterm`, and inside `tmux` or `screen`, RE-MOCT uses the
+  nearest of the basic colors instead.
+- **UTF-8 locale.** `locale charmap` should print `UTF-8`.
+- **Windows Terminal** with the built-in `ssh` shows borders, icons and themes correctly.
+  Choose a Nerd Font in its profile.
+- **PuTTY** reports itself as `xterm`. Enter `xterm-256color` under Connection > Data >
+  Terminal-type string, and choose a Nerd Font. If borders appear as letters, turn on
+  "Enable VT100 line drawing even in UTF-8 mode" in the Translation panel. Its colors can
+  still differ; Windows Terminal is the better choice.
 
 ### Both platforms
 

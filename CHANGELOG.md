@@ -36,6 +36,9 @@ mode on devices that accept the requested format.
   as before` and the tracks stayed untitled.
 - Discs with a track titled `error` are found.
 - Ejecting or changing a disc no longer waits for a lookup in progress.
+- The BPM of a CD track is determined once. Previously, the analysis was repeated continuously, and the
+  value of the previous track or position could remain for up to 20 seconds.
+- A file played directly after a CD shows its own BPM. Previously, it could show that of the CD.
 
 ### Notes
 

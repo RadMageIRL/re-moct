@@ -88,9 +88,12 @@ public:
     // A track is over when it has been HEARD, not when it has been read: the
     // reader is done about 1.3 s before the last sample leaves the ring. The
     // reader's flag is asked first - once it is set, nothing more is written, so
-    // an empty ring after it is really the end and not a drive that is late.
+    // an empty ring after it is really the end and not a drive that is late. It is
+    // asked again after the ring: a jump out of the tail takes the flag back before
+    // it empties the ring, so an empty ring with the flag still up is the end.
     bool isPlaying() const {
-        return playing_.load() && !(read_to_end_.load() && ringAvailable() == 0);
+        return playing_.load() &&
+               !(read_to_end_.load() && ringAvailable() == 0 && read_to_end_.load());
     }
 
     // TOC
@@ -137,8 +140,7 @@ public:
         playing_.store(false);
         if (reader_thread_.joinable()) reader_thread_.join();
         current_track_.store(kNoTrack);
-        ring_write_.store(0);
-        ring_read_.store(0);
+        dropRing();
     }
     void pause(bool p) { paused_.store(p); }
     bool paused() const { return paused_.load(); }
@@ -217,11 +219,24 @@ private:
     std::atomic<uint32_t>   track_end_lba_  { 0 };
     std::atomic<uint32_t>   current_lba_    { 0 };
 
-    // Ring buffer (raw 16-bit stereo samples, interleaved)
+    // Ring buffer (raw 16-bit stereo samples, interleaved). The three positions count
+    // samples and only ever grow; the place in the ring is the position modulo its
+    // size. Each is written by one side only, so no side can undo the other's step:
+    //   ring_write_  the reader thread
+    //   ring_read_   the audio callback, after it has copied: what lies before it may
+    //                be written over
+    //   ring_drop_   whoever changes the place on the disc: what lies before it is not
+    //                to be heard any more
+    // A jump used to set both ends to 0 while the callback was copying. The callback
+    // then stored its own old position, and up to 2.7 s of the old place were heard.
     static constexpr int RING_SIZE = SECTOR_SAMPLES * RING_SECTORS * 2;
     std::vector<int16_t>    ring_;
-    std::atomic<int>        ring_write_     { 0 };
-    std::atomic<int>        ring_read_      { 0 };
+    std::atomic<uint64_t>   ring_write_     { 0 };
+    std::atomic<uint64_t>   ring_read_      { 0 };
+    std::atomic<uint64_t>   ring_drop_      { 0 };
+    // A jump or a change of track is under way. The callback is silent, also while the
+    // jump waits for a read of the drive to come back.
+    std::atomic<bool>       flushing_       { false };
 
     // Background reader thread
     std::thread             reader_thread_;
@@ -231,7 +246,9 @@ private:
 
     static int  lookupDriveOffset(const std::string& model);
 
-    int  ringAvailable() const;
+    int  ringAvailable() const;                 // still to be heard
+    int  ringRoom() const;                      // may be written
+    void dropRing();                            // only while no reader thread writes
     void ringWrite(const int16_t* data, int samples);
     int  ringRead(int16_t* dst, int samples);
 };

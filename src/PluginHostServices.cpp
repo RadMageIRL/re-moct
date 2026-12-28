@@ -38,8 +38,10 @@ void svc_session_close(RemoctHttpSession* s) noexcept {
     delete reinterpret_cast<HostHttpSession*>(s);        // delete nullptr is safe
 }
 
-void svc_fetch(RemoctHttpSession* s, const RemoctHttpReq* req,
-               RemoctHttpResp* out) noexcept {
+using OnData = int32_t (*)(void* user, const char* data, size_t len);
+
+void svc_fetch_pieces(RemoctHttpSession* s, const RemoctHttpReq* req, OnData on_data, void* user,
+                      RemoctHttpResp* out) noexcept {
     if (!out) return;
     *out = RemoctHttpResp{};                             // ok=0 default
     if (!s || !req) return;
@@ -69,6 +71,7 @@ void svc_fetch(RemoctHttpSession* s, const RemoctHttpReq* req,
         hq.reject_truncated = req->reject_truncated != 0;
         hq.cancel           = req->cancel;   // const int32_t* -> const int32_t*,
                                              // ZERO bridging (unified type)
+        if (on_data) hq.on_data = [&](const char* p, std::size_t n) { return on_data(user, p, n) != 0; };
 
         HttpResponse res = hs->sess->fetch(hq);
 
@@ -109,6 +112,10 @@ void svc_fetch(RemoctHttpSession* s, const RemoctHttpReq* req,
     }
 }
 
+void svc_fetch(RemoctHttpSession* s, const RemoctHttpReq* req, RemoctHttpResp* out) noexcept {
+    svc_fetch_pieces(s, req, nullptr, nullptr, out);
+}
+
 // Host-owned malloc'd fields freed by the host here - the plugin copies out first,
 // then calls this; nobody frees across the boundary.
 void svc_response_free(RemoctHttpResp* resp) noexcept {
@@ -132,6 +139,7 @@ HostServices::HostServices(IHttp& http) : http_(&http) {
     table_.http_fetch         = &svc_fetch;
     table_.http_response_free = &svc_response_free;
     table_.log                = &svc_log;
+    table_.http_fetch_pieces  = &svc_fetch_pieces;
 }
 
 } // namespace core

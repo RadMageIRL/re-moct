@@ -5,9 +5,15 @@
 // core::HttpRequest share `const int32_t*` - no reinterpret, unified in slice b).
 #include "HostServiceHttp.h"
 
+#include <cstddef>
 #include <vector>
 
 namespace plugin {
+
+bool HostServiceSession::streams() const {
+    return hs_ && hs_->struct_size >= offsetof(RemoctHostServices, http_fetch_pieces) + sizeof(hs_->http_fetch_pieces)
+        && hs_->http_fetch_pieces;
+}
 
 core::HttpResponse HostServiceSession::fetch(const core::HttpRequest& req) {
     core::HttpResponse res;
@@ -44,7 +50,13 @@ core::HttpResponse HostServiceSession::fetch(const core::HttpRequest& req) {
     r.cancel           = req.cancel;   // const int32_t* -> const int32_t*, verbatim
 
     RemoctHttpResp out{};
-    hs_->http_fetch(s_, &r, &out);
+    if (req.on_data && streams())
+        hs_->http_fetch_pieces(s_, &r, [](void* user, const char* p, size_t n) -> int32_t {
+            try { return (*static_cast<const std::function<bool(const char*, std::size_t)>*>(user))(p, n) ? 1 : 0; }
+            catch (...) { return 0; }                        // no exception crosses the boundary
+        }, const_cast<void*>(static_cast<const void*>(&req.on_data)), &out);
+    else
+        hs_->http_fetch(s_, &r, &out);
 
     res.ok         = out.ok         != 0;
     res.cancelled  = out.cancelled  != 0;

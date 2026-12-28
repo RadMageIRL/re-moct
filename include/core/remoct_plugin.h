@@ -144,6 +144,14 @@ typedef struct RemoctHostServices {
      * deep log stays PLUGIN-owned (it resolves its own dir) - this is only the
      * host's operational log. */
     void  (*log)(void* host_ctx, const char* msg);
+
+    /* Appended for 1.7.0 (struct_size-gated, may be NULL). As http_fetch, but the body of a
+     * 2xx answer goes to on_data in pieces, in order, on the calling thread, and out->body
+     * stays empty. on_data returns 0 to end the transfer, which then counts as broken off.
+     * Every other answer has its body in *out as usual. */
+    void  (*http_fetch_pieces)(RemoctHttpSession* s, const RemoctHttpReq* req,
+                               int32_t (*on_data)(void* user, const char* data, size_t len),
+                               void* user, RemoctHttpResp* out);
 } RemoctHostServices;
 
 /* ── The plugin descriptor ───────────────────────────────────────────────────

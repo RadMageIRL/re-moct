@@ -35,6 +35,7 @@ public:
     HostServiceSession& operator=(const HostServiceSession&) = delete;
 
     core::HttpResponse fetch(const core::HttpRequest& req) override;
+    bool streams() const override;             // false with a host older than 1.7.0
 
 private:
     const RemoctHostServices* hs_;

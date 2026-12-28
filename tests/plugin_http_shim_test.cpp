@@ -12,8 +12,11 @@
 #include "HostServiceHttp.h"
 #include "core/IHttp.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdio>
+#include <memory>
 #include <cstring>
 #include <string>
 
@@ -26,6 +29,19 @@ static int g_fail = 0;
 // Minimal fake transport: records the last request, returns a canned response,
 // and (optionally) honors the cancel token like a real per-chunk poll would.
 struct FakeHttp final : core::IHttp {
+    // A session that hands over a body in pieces of five bytes.
+    struct Pieces final : core::IHttpSession {
+        FakeHttp& f; explicit Pieces(FakeHttp& h) : f(h) {}
+        core::HttpResponse fetch(const core::HttpRequest& q) override {
+            core::HttpResponse r = f.fetch(q);
+            if (!q.on_data || r.status != 200) return r;
+            const std::string b = std::move(r.body); r.body.clear();
+            for (size_t i = 0; i < b.size(); i += 5) if (!q.on_data(b.data() + i, std::min<size_t>(5, b.size() - i))) { r.read_error = true; break; }
+            return r;
+        }
+        bool streams() const override { return true; }
+    };
+    std::unique_ptr<core::IHttpSession> openSession(const core::HttpSessionConfig&) override { return std::make_unique<Pieces>(*this); }
     core::HttpRequest  last;
     core::HttpResponse next;
     bool               poll_cancel = false;
@@ -38,7 +54,6 @@ struct FakeHttp final : core::IHttp {
         }
         return next;
     }
-    // openSession uses the IHttp default forwarder -> our fetch().
 };
 
 int main() {
@@ -138,6 +153,28 @@ int main() {
         fake.next.ok = true; fake.next.status = 404;
         const core::HttpResponse r = back.fetch(rq);
         CHECK(r.ok && r.status == 404 && r.cert == F::None, "a status is left alone");
+    }
+
+    // ── a body in pieces, and a host that does not have that service yet ──
+    {
+        plugin::HostServiceHttp back(t);
+        auto sess = back.openSession({});
+        CHECK(sess && sess->streams(), "the session streams");
+        fake.next = core::HttpResponse{}; fake.next.ok = true; fake.next.status = 200; fake.next.body = "SEGMENT-BYTES";
+        core::HttpRequest rq; rq.url = "https://origin/seg"; std::string got; int calls = 0;
+        rq.on_data = [&](const char* p, std::size_t n) { got.append(p, n); ++calls; return true; };
+        core::HttpResponse r = sess->fetch(rq);
+        CHECK(got == "SEGMENT-BYTES" && calls == 3 && r.ok && r.body.empty(), "all of it in order, and not twice");
+        rq.on_data = [&](const char*, std::size_t) { return false; };
+        CHECK(sess->fetch(rq).read_error, "ended by the plugin: broken off");
+        rq.on_data = [&](const char*, std::size_t) -> bool { throw 1; };
+        CHECK(sess->fetch(rq).read_error, "no exception crosses the boundary");
+        got.clear(); rq.on_data = [&](const char* p, std::size_t n) { got.append(p, n); return true; };
+        fake.next.status = 404; r = sess->fetch(rq);
+        CHECK(got.empty() && r.status == 404 && r.body == "SEGMENT-BYTES", "an error page is not audio");
+        RemoctHostServices old = *t; old.struct_size = (uint32_t)offsetof(RemoctHostServices, http_fetch_pieces);
+        plugin::HostServiceHttp was(&old); auto olds = was.openSession({}); fake.next.status = 200; r = olds->fetch(rq);
+        CHECK(!olds->streams() && got.empty() && r.body == "SEGMENT-BYTES", "an older host: the body as a whole");
     }
 
     t->http_session_close(s);

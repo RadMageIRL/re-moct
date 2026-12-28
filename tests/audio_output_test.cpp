@@ -105,7 +105,14 @@ struct Disc final : core::ICdDevice {
 };
 struct Drives final : core::ICdIo { std::unique_ptr<core::ICdDevice> open(const std::string&) override { return std::make_unique<Disc>(); } };
 struct NoHttp final : core::IHttp { core::HttpResponse fetch(const core::HttpRequest&) override { return {}; } };
-static int32_t yes(void*, const char*) { return 0; }
+// "silent" in the address: the station never answers, and open() comes back when it is given up.
+static std::atomic<bool> g_cancel{ false }; static std::atomic<int> g_opened{ 0 }, g_waiting{ 0 };
+static int32_t tune(void*, const char* url) {
+    ++g_opened; if (std::string(url).find("silent") == std::string::npos) return 0;
+    ++g_waiting; for (int i = 0; i < 8000 && !g_cancel; i += 5) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    --g_waiting; return 1;
+}
+static void config(void*, const char* k, const char* v) { if (std::string(k) == "cancel_open") g_cancel = v[0] == '1'; }
 static uint32_t station(void*, float* d, uint32_t n) { std::fill(d, d + n * 2, LEVEL / 32768.0f); return n; }
 namespace core {
 ICdIo& cdio() { static Drives d; return d; }
@@ -115,9 +122,9 @@ std::unique_ptr<LoadedPlugin> loadPlugin(const std::string&, PluginLoad* out, IP
     static RemoctPlugin p {}; static int self;
     p.abi_version = REMOCT_ABI_VERSION; p.struct_size = (uint32_t)sizeof p; p.name = "station";
     p.create = [](const RemoctHostServices*, void*) -> void* { return &self; }; p.destroy = [](void*) {};
-    p.open = yes; p.read_frames = station; p.close = [](void*) {};
+    p.open = tune; p.read_frames = station; p.close = [](void*) {};
     p.set_paused = [](void*, int32_t) {}; p.is_buffering = [](void*) -> int32_t { return 0; };
-    p.position_sec = [](void*) { return 0.0; }; p.set_config = [](void*, const char*, const char*) {};
+    p.position_sec = [](void*) { return 0.0; }; p.set_config = config;
     if (out) *out = PluginLoad::Ok;
     return std::make_unique<LoadedPlugin>(nullptr, &p);
 }
@@ -248,6 +255,22 @@ int main() {
       a.cd_source_.pause(true); g = a.cd_source_.positionSec(); nap(60); CHECK(a.cd_source_.positionSec() == g); a.seekBy(5); CHECK(within((float)(a.cd_source_.positionSec() - g), 5, 0.03f)); a.cd_source_.pause(false); CHECK(within((float)(heard() - g), 5, 0.12f));
       a.seekBy(-1000); CHECK(heard() < 0.1); a.seekBy(1000); CHECK(heard() > end - 1.1);
       a.stop(); }
+
+    // ── 6. A station that does not answer holds nobody up ──
+    { const char *silent = "http://silent.invalid/a", *good = "http://station.invalid/live";
+      auto t0 = std::chrono::steady_clock::now(); auto quick = [&] { return std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(1500); };
+      auto dead = [&](AudioManager& a) { g_opened = 0; a.takeStreamFailed(); a.takeStreamConnected(); a.play(silent); CHECK(until([] { return g_waiting == 1; })); t0 = std::chrono::steady_clock::now(); };
+      auto calm = [&](AudioManager& a) { CHECK(until([&] { a.pollEvents(); return !a.streamConnecting(); })); CHECK(quick()); };
+      { AudioManager a; dead(a); a.play(good); CHECK(until([&] { a.pollEvents(); return a.streamMode(); })); CHECK(quick());
+        CHECK(!a.takeStreamFailed()); CHECK(a.takeStreamConnected()); CHECK(g_opened == 2);                    // and nothing is said about the one that was left
+        dead(a); a.play("http://silent.invalid/b"); a.play(good); CHECK(until([&] { a.pollEvents(); return a.streamMode(); })); CHECK(quick() && g_opened == 2);   // the last one counts
+        dead(a); a.stop(); calm(a); CHECK(!a.streamMode() && !a.takeStreamFailed() && a.state() == PlaybackState::Stopped && g_opened == 1); CHECK(g_out.open.empty());
+        dead(a); a.play(good); a.play(one); calm(a); for (int i = 0; i < 20; ++i) { a.pollEvents(); nap(5); }                     // a file, while another station waits its turn
+        CHECK(!a.streamMode() && a.state() == PlaybackState::Playing && g_opened == 1 && !a.takeStreamFailed());
+        dead(a); a.play(silent); nap(100); CHECK(g_waiting == 1 && g_opened == 1);                                                // chosen twice: it goes on
+        a.play(good); CHECK(until([&] { a.pollEvents(); return a.streamMode(); })); a.stop(); }
+      { auto a = std::make_unique<AudioManager>(); dead(*a); a.reset(); CHECK(quick()); }                                          // the program ends
+      { AudioManager a; dead(a); CHECK(a.openCD("F") && a.playCDTrack(1)); calm(a); CHECK(!a.streamMode() && !a.takeStreamFailed()); a.stop(); } }
 
     CHECK(g_out.open.empty());
     if (g_fail) { std::printf("audio_output_test: %d FAILURE(S)\n", g_fail); return 1; }

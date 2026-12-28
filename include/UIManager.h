@@ -622,6 +622,7 @@ private:
     }
     MBLookup    mb_lookup_;
     std::atomic<bool> mb_fetching_ { false };
+    int         mb_attempt_shown_ = 0;   // UI thread only
     std::string mb_error_;    // protected by mb_mutex_
     MBRelease   mb_release_;  // cached full release for ripping, protected by mb_mutex_
     std::mutex  mb_mutex_;

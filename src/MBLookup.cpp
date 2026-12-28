@@ -1,6 +1,7 @@
 #include "MBLookup.h"
 #include "StringUtils.h"
 #include "core/IHttp.h"
+#include "Log.h"
 
 
 #include "json.hpp"
@@ -102,15 +103,71 @@ std::string MBLookup::computeDiscId(int first_track, int last_track,
     return mb_base64(digest, 20);
 }
 
-// ─── HTTP GET via the core::IHttp seam (WinINet impl) ─────────────────────────
-// Parity with the former inline WinINet GET: same 4 MB safety cap, HTTP status
-// ignored (a partial/failed body fails JSON parsing gracefully downstream), and the
-// default UA + redirect-follow. Transport now lives behind core::http().
-std::string MBLookup::httpGet(const std::string& url) {
-    core::HttpRequest req;
-    req.url      = url;
-    req.max_body = 4u * 1024 * 1024;   // 4 MB safety cap (unchanged)
-    return core::http().fetch(req).body;
+// ─── The requests, through core::http() ───────────────────────────────────────
+bool MBLookup::nap(Job& job, int ms) {
+    for (; ms > 0 && !job.stopped(); ms -= 50)
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::min(ms, 50)));
+    return !job.stopped();
+}
+
+bool MBLookup::pace(Job& job) {
+    using namespace std::chrono;
+    for (;;) {
+        if (job.stopped()) return false;
+        int64_t wait;
+        {
+            std::lock_guard<std::mutex> lk(rate_mutex_);
+            const auto now = steady_clock::now();
+            wait = 1000 - duration_cast<milliseconds>(now - last_request_).count();
+            if (wait <= 0) { last_request_ = now; return true; }
+        }
+        if (!nap(job, (int)wait)) return false;
+    }
+}
+
+MBLookup::Answer MBLookup::get(Job& job, const char* what, const std::string& url, int attempts) {
+    using namespace std::chrono;
+    static constexpr const char* kName[] = { "answered", "unknown there", "busy", "no answer", "incomplete answer",
+                                             "certificate refused", "request refused", "cancelled" };
+    const auto begun = steady_clock::now();
+    Answer a;
+    for (a.tries = 1;; ++a.tries) {
+        job.attempt.store(a.tries);
+        if (!pace(job)) { a.fault = MBFault::Cancelled; return a; }
+        core::HttpRequest req;
+        req.url        = url;
+        req.max_body   = 4u * 1024 * 1024;   // safety cap
+        req.timeout_ms = kTimeoutMs;
+        req.cancel     = &job.stop;
+        const auto t0 = steady_clock::now();
+        core::HttpResponse r = core::http().fetch(req);
+        { std::lock_guard<std::mutex> lk(rate_mutex_); last_request_ = steady_clock::now(); }
+        a.fault  = mbFault(r);
+        a.status = r.status;
+        a.body   = std::move(r.body);
+        if (a.fault == MBFault::None && !nlohmann::json::accept(a.body)) a.fault = MBFault::Garbled;
+        Log::writef("mb", "%s: attempt %d/%d: %s, HTTP %ld, %d bytes, %d ms", what, a.tries, attempts,
+                    kName[(int)a.fault], a.status, (int)a.body.size(),
+                    (int)duration_cast<milliseconds>(steady_clock::now() - t0).count());
+        if (!mbTemporary(a.fault) || a.tries >= attempts) return a;
+        // 1.5 s, then 3 s. MusicBrainz names no time; it asks for one request a second at most.
+        const int wait = 1500 * a.tries;
+        if (duration_cast<milliseconds>(steady_clock::now() - begun).count() + wait > kGiveUpMs) return a;
+        if (!nap(job, wait)) { a.fault = MBFault::Cancelled; return a; }
+    }
+}
+
+std::string MBLookup::faultText(const Answer& a, const std::string& missing) {
+    const std::string tried = a.tries > 1 ? " (" + std::to_string(a.tries) + " attempts)" : "";
+    switch (a.fault) {
+    case MBFault::Missing:     return missing;
+    case MBFault::Busy:        return "MusicBrainz is busy" + tried + ", try again shortly";
+    case MBFault::Network:     return "No answer from MusicBrainz" + tried + ", try again shortly";
+    case MBFault::Garbled:     return "Incomplete answer from MusicBrainz" + tried + ", try again shortly";
+    case MBFault::Certificate: return "The certificate of MusicBrainz was not accepted";
+    case MBFault::Refused:     return "MusicBrainz refused the request (HTTP " + std::to_string(a.status) + ")";
+    default:                   return "";
+    }
 }
 
 // ─── JSON parsing ─────────────────────────────────────────────────────────────
@@ -185,54 +242,28 @@ std::vector<MBRelease> MBLookup::parseDiscIdJson(const std::string& json_str,
     return out;
 }
 
-// ─── Worker thread ────────────────────────────────────────────────────────────
-void MBLookup::worker(int first_track, int last_track,
-                       std::vector<uint32_t> offsets, MBDiscIdCallback cb) {
-    // Rate limiting - enforce 1 req/sec
-    {
-        std::lock_guard<std::mutex> lk(rate_mutex_);
-        auto now     = std::chrono::steady_clock::now();
-        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                           now - last_request_).count();
-        if (elapsed < 1000)
-            std::this_thread::sleep_for(std::chrono::milliseconds(1000 - elapsed));
-    }
-
-    if (cancel_.load()) { active_.store(false); return; }
-
-    std::string disc_id = computeDiscId(first_track, last_track, offsets);
-    std::string url = "https://musicbrainz.org/ws/2/discid/" + disc_id +
-                      "?fmt=json&inc=recordings+artist-credits";
-
-    std::string body = httpGet(url);
-
-    {
-        std::lock_guard<std::mutex> lk(rate_mutex_);
-        last_request_ = std::chrono::steady_clock::now();
-    }
-
-    if (cancel_.load()) { active_.store(false); return; }
-
-    if (body.empty()) {
-        if (cb) cb(false, {}, "Network error or no response");
-        active_.store(false);
-        return;
-    }
-
-    // Check for 404 / error in response
-    if (body.find("\"error\"") != std::string::npos) {
-        if (cb) cb(false, {}, "Disc not found in MusicBrainz database");
-        active_.store(false);
+// ─── Disc ID ──────────────────────────────────────────────────────────────────
+void MBLookup::discIdWorker(Job& job, const std::string& disc_id, const MBDiscIdCallback& cb) {
+    const Answer a = get(job, ("disc " + disc_id).c_str(),
+                         "https://musicbrainz.org/ws/2/discid/" + disc_id +
+                         "?fmt=json&inc=recordings+artist-credits", kAttempts);
+    const std::string missing = "This disc is not in MusicBrainz (Ctrl+F searches by name)";
+    if (a.fault != MBFault::None) {
+        job.deliver([&] { cb(false, {}, faultText(a, missing)); });
         return;
     }
 
     std::size_t dropped = 0;
-    std::vector<MBRelease> releases = parseDiscIdJson(body, &dropped);
+    std::vector<MBRelease> releases = parseDiscIdJson(a.body, &dropped);
     if (releases.empty()) {
-        if (cb) cb(false, {}, "Could not parse MusicBrainz response");
-        active_.store(false);
+        // A disc that somebody has only sent in the track list of comes without releases.
+        const auto j = nlohmann::json::parse(a.body, nullptr, false);
+        const bool some = j.is_object() && j.contains("releases") && !j["releases"].empty();
+        Log::writef("mb", "disc %s: no release in the answer%s", disc_id.c_str(), some ? " could be read" : "");
+        job.deliver([&] { cb(false, {}, some ? "Could not read the MusicBrainz answer" : missing); });
         return;
     }
+    Log::writef("mb", "disc %s: %d release(s)", disc_id.c_str(), (int)(releases.size() + dropped));
 
     // NO SILENT CAP. If the disc resolved to more releases than the list will
     // show, the list says so rather than looking complete.
@@ -240,30 +271,57 @@ void MBLookup::worker(int first_track, int last_track,
     if (dropped)
         note = "showing " + std::to_string(releases.size()) + " of "
              + std::to_string(releases.size() + dropped) + " matching releases";
+    job.deliver([&] { cb(true, std::move(releases), note); });
+}
 
-    if (cb) cb(true, std::move(releases), note);
-    active_.store(false);
+// ─── One request at a time ────────────────────────────────────────────────────
+void MBLookup::Job::deliver(const std::function<void()>& cb) {
+    std::lock_guard<std::mutex> lk(m);
+    if (cancelled) return;
+    done.store(true);          // before the callback: who sees its result can ask again
+    cb();
+}
+
+bool MBLookup::start(std::function<void(Job&)> work) {
+    if (isActive()) return false;
+    cancel();                  // the one before is answered: only its thread is put aside
+    reap(false);
+    job_    = std::make_shared<Job>();
+    thread_ = std::thread([job = job_, work = std::move(work)] {
+        work(*job);
+        job->done.store(true);
+        job->ended.store(true);
+    });
+    return true;
+}
+
+void MBLookup::cancel() {
+    if (!job_) return;
+    {
+        std::lock_guard<std::mutex> lk(job_->m);   // a callback that is running is waited for
+        job_->cancelled = true;
+    }
+    std::atomic_ref<int32_t>(job_->stop).store(1, std::memory_order_release);
+    old_.emplace_back(std::move(job_), std::move(thread_));
+    job_.reset();
+}
+
+void MBLookup::reap(bool wait) {
+    for (std::size_t i = 0; i < old_.size();) {
+        if (!wait && !old_[i].first->ended.load()) { ++i; continue; }
+        if (old_[i].second.joinable()) old_[i].second.join();
+        old_.erase(old_.begin() + (std::ptrdiff_t)i);
+    }
 }
 
 // ─── Public API ──────────────────────────────────────────────────────────────
 bool MBLookup::lookup(int first_track, int last_track,
                       const std::vector<uint32_t>& offsets, MBDiscIdCallback cb) {
-    if (active_.load()) return false;
-    active_.store(true);
-    cancel_.store(false);
-    if (thread_.joinable()) thread_.join();
-    thread_ = std::thread(&MBLookup::worker, this,
-                          first_track, last_track, offsets, cb);
-    return true;
+    return start([id = computeDiscId(first_track, last_track, offsets), cb = std::move(cb)](Job& job) {
+        discIdWorker(job, id, cb);
+    });
 }
 
-void MBLookup::cancel() {
-    cancel_.store(true);
-    if (thread_.joinable()) thread_.join();
-    active_.store(false);
-}
-
-// ─── URL encoding ─────────────────────────────────────────────────────────────
 std::string MBLookup::urlEncode(const std::string& s) {
     std::ostringstream out;
     out << std::hex << std::uppercase;
@@ -344,19 +402,8 @@ std::vector<MBSearchResult> MBLookup::parseDiscogsJson(const std::string& json_s
 }
 
 // ─── Text search worker ───────────────────────────────────────────────────────
-void MBLookup::searchWorker(std::string artist, std::string album,
-                             MBSearchCallback cb) {
-    // Rate-limit
-    {
-        std::lock_guard<std::mutex> lk(rate_mutex_);
-        auto now     = std::chrono::steady_clock::now();
-        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                           now - last_request_).count();
-        if (elapsed < 1000)
-            std::this_thread::sleep_for(std::chrono::milliseconds(1000 - elapsed));
-    }
-    if (cancel_.load()) { active_.store(false); return; }
-
+void MBLookup::searchWorker(Job& job, const std::string& artist, const std::string& album,
+                             const MBSearchCallback& cb) {
     // Build MB search URL
     // Lucene query: artist:"<artist>" AND release:"<album>"
     std::string query = "artist:\"" + artist + "\" AND release:\"" + album + "\"";
@@ -364,76 +411,41 @@ void MBLookup::searchWorker(std::string artist, std::string album,
                         + urlEncode(query)
                         + "&fmt=json&limit=12&inc=artist-credits+labels";
 
-    std::string body = httpGet(url);
-    {
-        std::lock_guard<std::mutex> lk(rate_mutex_);
-        last_request_ = std::chrono::steady_clock::now();
-    }
-
-    if (cancel_.load()) { active_.store(false); return; }
-
     std::vector<MBSearchResult> results;
     std::string source = "MusicBrainz";
-
-    if (!body.empty() && body.find("\"error\"") == std::string::npos)
-        results = parseSearchJson(body);
+    const Answer a = get(job, "search", url, kAttempts);
+    if (a.fault == MBFault::Cancelled) return;
+    if (a.fault == MBFault::None) results = parseSearchJson(a.body);
 
     // ── Discogs fallback if MB returned nothing ───────────────────────────────
-    if (results.empty() && !cancel_.load()) {
-        // Brief extra rate-limit pause before hitting a different API
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-
+    if (results.empty()) {
         std::string durl = "https://api.discogs.com/database/search?artist="
                          + urlEncode(artist)
                          + "&release_title=" + urlEncode(album)
                          + "&type=release&per_page=8";
-
-        std::string dbody = httpGet(durl);
-        if (!dbody.empty())
-            results = parseDiscogsJson(dbody);
-
-        if (!results.empty())
-            source = "Discogs";
+        const Answer d = get(job, "search at Discogs", durl, 1);
+        if (d.fault == MBFault::None) results = parseDiscogsJson(d.body);
+        // "Discogs" alone says that MusicBrainz knows nothing. When it did not answer, that.
+        source = mbTemporary(a.fault) ? faultText(a, "") : "Discogs";
     }
 
     if (results.empty()) {
-        if (cb) cb(false, {}, "No results found on MusicBrainz or Discogs");
+        const std::string why = mbTemporary(a.fault) ? source : "No results found on MusicBrainz or Discogs";
+        job.deliver([&] { cb(false, {}, why); });
     } else {
-        if (cb) cb(true, std::move(results), source);
+        job.deliver([&] { cb(true, std::move(results), source); });
     }
-    active_.store(false);
 }
 
 // ─── MBID direct-fetch worker ─────────────────────────────────────────────────
-void MBLookup::mbidWorker(std::string mbid, MBCallback cb) {
-    {
-        std::lock_guard<std::mutex> lk(rate_mutex_);
-        auto now     = std::chrono::steady_clock::now();
-        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                           now - last_request_).count();
-        if (elapsed < 500)
-            std::this_thread::sleep_for(std::chrono::milliseconds(500 - elapsed));
-    }
-    if (cancel_.load()) { active_.store(false); return; }
-
-    std::string url = "https://musicbrainz.org/ws/2/release/" + mbid
-                    + "?fmt=json&inc=recordings+artist-credits";
-    std::string body = httpGet(url);
-    {
-        std::lock_guard<std::mutex> lk(rate_mutex_);
-        last_request_ = std::chrono::steady_clock::now();
-    }
-
-    if (body.empty()) {
-        if (cb) cb(false, {}, "Network error fetching release");
-        active_.store(false);
+void MBLookup::mbidWorker(Job& job, const std::string& mbid, const MBCallback& cb) {
+    const Answer a = get(job, ("release " + mbid).c_str(), "https://musicbrainz.org/ws/2/release/" + mbid
+                         + "?fmt=json&inc=recordings+artist-credits", kAttempts);
+    if (a.fault != MBFault::None) {
+        job.deliver([&] { cb(false, {}, faultText(a, "This release is not in MusicBrainz any more")); });
         return;
     }
-    if (body.find("\"error\"") != std::string::npos) {
-        if (cb) cb(false, {}, "Release MBID not found");
-        active_.store(false);
-        return;
-    }
+    const std::string& body = a.body;
     // Parse the single-release response directly (no wrapping needed)
     MBRelease release;
     try {
@@ -474,52 +486,31 @@ void MBLookup::mbidWorker(std::string mbid, MBCallback cb) {
             }
         }
     } catch (const std::exception& e) {
-        if (cb) cb(false, {}, std::string("Parse error: ") + e.what());
-        active_.store(false);
+        job.deliver([&] { cb(false, {}, std::string("Parse error: ") + e.what()); });
         return;
     } catch (...) {
-        if (cb) cb(false, {}, "Could not parse release data");
-        active_.store(false);
+        job.deliver([&] { cb(false, {}, "Could not parse release data"); });
         return;
     }
     if (release.title.empty()) {
-        if (cb) cb(false, {}, "Could not parse release data");
-        active_.store(false);
+        job.deliver([&] { cb(false, {}, "Could not parse release data"); });
         return;
     }
-    if (cb) cb(true, release, "");
-    active_.store(false);
+    job.deliver([&] { cb(true, release, ""); });
 }
 
-// ─── Public: search ──────────────────────────────────────────────────────────
+// ─── Public: the other three ─────────────────────────────────────────────────
 bool MBLookup::search(const std::string& artist, const std::string& album,
                       MBSearchCallback cb) {
-    if (active_.load()) return false;
-    active_.store(true);
-    cancel_.store(false);
-    if (thread_.joinable()) thread_.join();
-    thread_ = std::thread(&MBLookup::searchWorker, this, artist, album, cb);
-    return true;
+    return start([artist, album, cb = std::move(cb)](Job& job) { searchWorker(job, artist, album, cb); });
 }
 
-// ─── Public: lookupByMbid ────────────────────────────────────────────────────
 bool MBLookup::lookupByMbid(const std::string& mbid, MBCallback cb) {
-    if (active_.load()) return false;
-    active_.store(true);
-    cancel_.store(false);
-    if (thread_.joinable()) thread_.join();
-    thread_ = std::thread(&MBLookup::mbidWorker, this, mbid, cb);
-    return true;
+    return start([mbid, cb = std::move(cb)](Job& job) { mbidWorker(job, mbid, cb); });
 }
 
-// ─── Public: lookupDiscogsRelease ────────────────────────────────────────────
 bool MBLookup::lookupDiscogsRelease(const std::string& discogs_id, MBCallback cb) {
-    if (active_.load()) return false;
-    active_.store(true);
-    cancel_.store(false);
-    if (thread_.joinable()) thread_.join();
-    thread_ = std::thread(&MBLookup::discogsReleaseWorker, this, discogs_id, cb);
-    return true;
+    return start([discogs_id, cb = std::move(cb)](Job& job) { discogsReleaseWorker(job, discogs_id, cb); });
 }
 
 // ─── Discogs release-detail worker ───────────────────────────────────────────
@@ -536,29 +527,18 @@ bool MBLookup::lookupDiscogsRelease(const std::string& discogs_id, MBCallback cb
 //   • the release-level artist name often carries a " (N)" disambiguator that
 //     Discogs appends for duplicate names - stripped for display.
 //   • per-track artists exist on compilations - captured when present.
-void MBLookup::discogsReleaseWorker(std::string discogs_id, MBCallback cb) {
-    {
-        std::lock_guard<std::mutex> lk(rate_mutex_);
-        auto now     = std::chrono::steady_clock::now();
-        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                           now - last_request_).count();
-        if (elapsed < 1000)   // Discogs throttles harder than MB; pace at 1s
-            std::this_thread::sleep_for(std::chrono::milliseconds(1000 - elapsed));
-    }
-    if (cancel_.load()) { active_.store(false); return; }
-
-    std::string url  = "https://api.discogs.com/releases/" + discogs_id;
-    std::string body = httpGet(url);
-    {
-        std::lock_guard<std::mutex> lk(rate_mutex_);
-        last_request_ = std::chrono::steady_clock::now();
-    }
-
-    if (body.empty()) {
-        if (cb) cb(false, {}, "Network error fetching Discogs release");
-        active_.store(false);
+void MBLookup::discogsReleaseWorker(Job& job, const std::string& discogs_id, const MBCallback& cb) {
+    const Answer a = get(job, ("Discogs release " + discogs_id).c_str(),
+                         "https://api.discogs.com/releases/" + discogs_id, 1);
+    if (a.fault != MBFault::None) {
+        const char* why = a.fault == MBFault::Missing ? "This release is not in Discogs any more"
+                        : a.fault == MBFault::Busy    ? "Discogs is busy, try again shortly"
+                        : a.fault == MBFault::Certificate ? "The certificate of Discogs was not accepted"
+                        : a.fault == MBFault::Refused ? "Discogs refused the request" : "No answer from Discogs, try again shortly";
+        job.deliver([&] { cb(false, {}, why); });
         return;
     }
+    const std::string& body = a.body;
 
     MBRelease release;
     try {
@@ -567,8 +547,7 @@ void MBLookup::discogsReleaseWorker(std::string discogs_id, MBCallback cb) {
         // Discogs 404 / error payloads carry a "message" and no tracklist.
         if (!j.contains("tracklist") || !j["tracklist"].is_array()) {
             std::string msg = j.value("message", "Discogs release has no tracklist");
-            if (cb) cb(false, {}, msg);
-            active_.store(false);
+            job.deliver([&] { cb(false, {}, msg); });
             return;
         }
 
@@ -625,22 +604,18 @@ void MBLookup::discogsReleaseWorker(std::string discogs_id, MBCallback cb) {
                 release.tracks.push_back(std::move(mt));
         }
     } catch (const std::exception& e) {
-        if (cb) cb(false, {}, std::string("Parse error: ") + e.what());
-        active_.store(false);
+        job.deliver([&] { cb(false, {}, std::string("Parse error: ") + e.what()); });
         return;
     } catch (...) {
-        if (cb) cb(false, {}, "Could not parse Discogs release");
-        active_.store(false);
+        job.deliver([&] { cb(false, {}, "Could not parse Discogs release"); });
         return;
     }
 
     if (release.tracks.empty()) {
-        if (cb) cb(false, {}, "Discogs release had no usable tracks");
-        active_.store(false);
+        job.deliver([&] { cb(false, {}, "Discogs release had no usable tracks"); });
         return;
     }
 
-    if (cb) cb(true, release, "");
-    active_.store(false);
+    job.deliver([&] { cb(true, release, ""); });
 }
 

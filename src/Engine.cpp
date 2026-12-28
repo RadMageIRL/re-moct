@@ -732,7 +732,7 @@ engineproto::Reply Engine::execute(const engineproto::Command& c) {
         case Cmd::SeekTo:
             if (audio_.streamMode())     { r.result = Result::Refused; r.message = "a station can not be sought"; }
             else if (st == PlaybackState::Stopped) { r.result = Result::Refused; r.message = "nothing is playing"; }
-            else if (audio_.cdMode())    audio_.seekBy(c.number - (double)audio_.cdPositionSec());
+            else if (audio_.cdMode())    audio_.seekBy(c.number - audio_.cdSource().positionSec());
             else                         audio_.seekTo(c.number);
             break;
         case Cmd::SeekBy:

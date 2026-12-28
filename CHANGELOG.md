@@ -129,8 +129,8 @@ are the same as in 1.6.9.
 - **Radio stations start sooner.** How much depends on the station. MP3 stations gain most: decoding
   starts with the first data instead of after 16 KB, which was one second at 128 kbit/s and four at
   32 kbit/s.
-- Choosing another station, a file or a CD while a station is still connecting takes effect immediately.
-  Previously, it waited for the connection attempt to end, up to 8 seconds.
+- Choosing another station, a file or a CD while a station is still connecting takes effect within about
+  a second. Previously, it waited for the connection attempt to end, up to 8 seconds.
 - iHeart stations start before their title is requested. Previously, a slow title service delayed the start.
 - After an interruption, a radio station collects up to 5.5 seconds of audio before it continues, instead
   of always 3. This avoids repeated interruptions on unreliable connections.

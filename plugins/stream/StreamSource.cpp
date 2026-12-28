@@ -1038,7 +1038,8 @@ bool StreamSource::hlsPollMedia() {
     // the song start. Gated on hls_priming_ so normal (non-connect) polls are untouched.
     if (hls_priming_)
         hls_prime_boundary_ = hlsFirstMusicBoundary(body);
-    if (is_iheart_) updateIHeartNowPlaying(body);   // reconcile manifest + trackHistory
+    if (is_iheart_ && hls_priming_ && !heard_) iheart_wait_ = body;                      // the first one: after the first sound
+    else if (is_iheart_) { iheart_wait_.clear(); updateIHeartNowPlaying(body); }         // reconcile manifest + trackHistory
     // Diagnostic: live-edge offset. newest = last seq advertised in the manifest;
     // next_play ≈ the segment we're about to play (front of pending). edgeLag is
     // how many segments behind the live edge our audio is - watch this across an
@@ -1271,13 +1272,14 @@ bool StreamSource::hlsConnect() {
     // station switch. resolve() is url-aware, so switching re-resolves cleanly.
     is_iheart_          = IHeartRadio::isIHeartUrl(url_);
     last_iheart_poll_   = 0;
+    iheart_wait_.clear();
     iheart_th_cache_.clear();
     iheart_th_ended_    = -1;
     ih_sm_.reset();
     if (is_iheart_) {
         iheart_.setLogger([](const std::string& s){ slog("%s", s.c_str()); });
-        iheart_.resolve(url_);   // sidecar-first; cheap; gives us stationName() for the ad label
-        station_id_.store(iheart_.stationId(), std::memory_order_release);
+        // The name and the history of the station come with updateIHeartNowPlaying(): up to three
+        // requests to other servers, and at a start the listener waits for none of them.
     }
     // Resolve + initial poll. If a requested DIGITAL attempt fails at any step, fall
     // back to the raw broadcast URL once, so a changed/blocked handshake degrades to
@@ -1334,9 +1336,7 @@ bool StreamSource::hlsConnect() {
     icy_metaint_ = 0;                   // HLS metadata isn't ICY - readAudio passes straight through
     icy_counter_ = 0;
     raw_buf_.clear(); raw_pos_ = 0;
-    if (is_iheart_)
-        slog("hlsConnect: iHeart station - manifest-primary now-playing (station=\"%s\")",
-             iheart_.stationName().c_str());
+    if (is_iheart_) slog("hlsConnect: iHeart station - manifest-primary now-playing");
     slog("hlsConnect: primed pending=%zu variant=%s",
          hls_.pending.size(), hls_.variant_url.c_str());
     return true;
@@ -1489,7 +1489,9 @@ void StreamSource::updateIHeartNowPlaying(const std::string& body) {
         last_iheart_poll_ = nowtick;
         long ended = -1;
         IHeartRadio::PollDiag thDiag;
-        iheart_th_cache_ = iheart_.resolve(url_) ? iheart_.pollNowPlaying(&ended, &thDiag) : std::string();
+        const bool known = iheart_.resolve(url_);      // sidecar first; gives stationName() for the ad label
+        station_id_.store(iheart_.stationId(), std::memory_order_release);
+        iheart_th_cache_ = known ? iheart_.pollNowPlaying(&ended, &thDiag) : std::string();
         iheart_th_ended_ = ended;
         iheart_th_diag_  = thDiag;   // cache beside th/thEnded so the Record reads a consistent snapshot every tick
         // currentTrackMeta: the web player's own now-playing source. Polled while the
@@ -1821,6 +1823,13 @@ size_t StreamSource::hlsReadId3(const std::vector<uint8_t>& seg) {
 
 uint32_t StreamSource::hlsRawRead(void* dst, uint32_t want) {
     for (;;) {
+        // The titles that the start did not wait for. By now five seconds are there to be played,
+        // or everything that the start asked for has been, so these requests are not heard.
+        if (!iheart_wait_.empty() && (ringAvailable() >= 5 * SAMPLE_RATE * CHANNELS || (prebuffered_.load() && hls_.seg_pos >= hls_.seg.size()))) {
+            const std::string body = std::move(iheart_wait_);
+            iheart_wait_.clear();
+            updateIHeartNowPlaying(body);
+        }
         // 1. Serve from the current segment if bytes remain.
         if (hls_.seg_pos < hls_.seg.size()) {
             uint32_t avail = (uint32_t)(hls_.seg.size() - hls_.seg_pos);

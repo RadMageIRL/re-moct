@@ -389,6 +389,7 @@ private:
     uint32_t            stg_armed_tick_ = 0;            // tick the staging peek armed (for elapsed-since-arm logging)
     void serviceStaging();                             // coordinator-only: arm/watch/tear down the lane
     uint32_t    last_iheart_poll_ = 0;      // trackHistory poll throttle (port::tickMs)
+    std::string             iheart_wait_;      // the playlist of the start, until its titles are read
     std::string iheart_th_cache_;           // cached trackHistory result between throttled polls
     long        iheart_th_ended_  = -1;     // cached trackHistory staleness (now - endTime)
     IHeartRadio::PollDiag iheart_th_diag_;  // cached poll guard-diag between throttled polls (scope iheart-deeplog-guarddiag)

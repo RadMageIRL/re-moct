@@ -5,6 +5,13 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0-dev.8-x.detach.9] - Experimental, unreleased
+
+Includes all changes from 1.7.0-dev.8, with a faster start of HLS and iHeart stations, cleaner sample rate
+conversion, and the corrected BPM of CDs.
+
+Compatible with the x.detach.4 engine. No additional experimental features or protocol changes.
+
 ## [1.7.0-dev.7-x.detach.8] - Experimental, unreleased
 
 Includes all changes from 1.7.0-dev.7, with a faster start of radio stations and corrected CD and radio
@@ -117,6 +124,39 @@ The experimental executable, `remoct-x`, uses independent configuration and runt
 - Headless system media controls, media keys, Discord integration and CD playback are not yet supported.
 
 See `docs/detach-engine.md` for architecture and implementation details.
+
+## [1.7.0-dev.8] - Development, unreleased
+
+Shortens the start of radio stations further, above all of HLS stations such as those of iHeart, and
+converts audio at other sample rates without audible residue.
+
+### Changed
+
+- **HLS and iHeart stations start sooner.** The connection to the server that holds the audio is made
+  while the playlists are still being requested, and AAC audio plays while the rest of a segment is
+  arriving. Previously, each step waited for the one before it, and a segment had to be complete.
+- **Changing between stations of the same provider is faster.** The connections of the last station are
+  used for the next one if it is chosen within 30 seconds.
+- The audio device is opened while a station is connecting, and stays open when another station follows.
+- The interface reacts at once to a key and to a station that has connected. Previously, it looked for
+  them at fixed intervals of up to 80 ms.
+- **Files and stations that are not at 44.1 kHz sound cleaner.** The previous sample rate conversion
+  added audible distortion to high frequencies. Audio at 44.1 kHz is not changed.
+- After an interruption, a radio station collects 0.75 seconds more audio than before it, instead of
+  1.5. The maximum is still 5.5 seconds.
+- The Windows program is compiled with optimization. Internal checks remain active.
+
+### Fixed
+
+- The BPM of a CD track is determined once. Previously, the analysis was repeated continuously, and the
+  value of the previous track or position could remain for up to 20 seconds.
+- A file played directly after a CD shows its own BPM. Previously, it could show that of the CD.
+- On Windows, a radio segment that was cut off during the transfer is requested again. Previously, the
+  part that had arrived was taken for the whole segment.
+
+### Notes
+
+- The daily log contains the time that opening and starting the audio device took.
 
 ## [1.7.0-dev.7] - Development, unreleased
 

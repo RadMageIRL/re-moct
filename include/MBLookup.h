@@ -1,11 +1,15 @@
 #pragma once
 
+#include "core/IHttp.h"
+
 #include <string>
 #include <vector>
 #include <atomic>
 #include <thread>
 #include <mutex>
 #include <functional>
+#include <memory>
+#include <cstdint>
 #include <chrono>
 
 // ─── MusicBrainz DiscID + metadata lookup ────────────────────────────────────
@@ -332,6 +336,26 @@ using MBCallback = std::function<void(bool ok, const MBRelease& result, const st
 using MBDiscIdCallback =
     std::function<void(bool ok, std::vector<MBRelease> results, const std::string& note)>;
 
+// ─── Why a request brought nothing ───────────────────────────────────────────
+// "This disc is not known" and "nobody could say just now" are different answers. The
+// second goes away by itself: MusicBrainz answers 503 not only to a client that asks too
+// often but also when the service as a whole is busy.
+enum class MBFault { None, Missing, Busy, Network, Garbled, Certificate, Refused, Cancelled };
+
+inline MBFault mbFault(const core::HttpResponse& r) {
+    if (r.cancelled)                         return MBFault::Cancelled;
+    if (r.cert != core::CertFault::None)     return MBFault::Certificate;
+    if (!r.ok || r.read_error)               return MBFault::Network;
+    if (r.status == 404)                     return MBFault::Missing;
+    if (r.status == 408 || r.status == 429 || r.status >= 500) return MBFault::Busy;
+    if (r.status >= 400)                     return MBFault::Refused;
+    return r.body.empty() ? MBFault::Network : r.truncated ? MBFault::Garbled : MBFault::None;
+}
+// Worth asking again.
+inline bool mbTemporary(MBFault f) {
+    return f == MBFault::Busy || f == MBFault::Network || f == MBFault::Garbled;
+}
+
 // How many candidates the disc-ID lookup will keep. Matches parseSearchJson's
 // cap so both lists behave alike. Truncation is REPORTED, never silent.
 inline constexpr std::size_t kMaxDiscIdCandidates = 12;
@@ -356,7 +380,7 @@ using MBSearchCallback = std::function<void(bool ok,
 class MBLookup {
 public:
     MBLookup() = default;
-    ~MBLookup() { cancel(); }
+    ~MBLookup() { cancel(); reap(true); }
 
     // Start async DiscID lookup. Returns false if already in progress.
     // toc_offsets: sector offsets for each track (1-based), plus lead-out as last entry.
@@ -384,8 +408,18 @@ public:
     // Returns false if already in progress.
     bool lookupDiscogsRelease(const std::string& discogs_id, MBCallback cb);
 
-    bool isActive() const { return active_.load(); }
+    // These two and the calls above belong to one thread, the interface's.
+    bool isActive() const { return job_ && !job_->done.load(); }
+    // Which attempt is running, 1 for the first; 0 when nothing runs.
+    int  attempt()  const { return isActive() ? job_->attempt.load() : 0; }
+    // The callback is not called any more once this returns. It does not wait for the
+    // network: the worker ends by itself, and is waited for when this object goes.
     void cancel();
+
+    // A request MusicBrainz did not answer is made this many times in all, seconds apart.
+    static constexpr int kAttempts  = 3;
+    static constexpr int kTimeoutMs = 10000;   // connecting, or a stall while reading
+    static constexpr int kGiveUpMs  = 20000;   // no new attempt later than this
 
     // Compute DiscID from TOC data (public for testing)
     static std::string computeDiscId(int first_track, int last_track,
@@ -400,27 +434,44 @@ public:
     static void sha1(const uint8_t* data, size_t len, uint8_t out[20]);
 
 private:
-    std::atomic<bool>   active_  { false };
-    std::atomic<bool>   cancel_  { false };
-    std::thread         thread_;
+    // One request of the interface, shared by it and the worker.
+    struct Job {
+        std::mutex        m;                    // held while the callback runs
+        bool              cancelled = false;    // under m
+        int32_t           stop      = 0;        // the same for the transport, through atomic_ref
+        std::atomic<bool> done      { false };  // answered: the next one may start
+        std::atomic<bool> ended     { false };  // the thread has nothing left to do
+        std::atomic<int>  attempt   { 1 };
+        bool stopped() const { return core::httpCancelRequested(&stop); }
+        // Calls the callback unless the interface has cancelled.
+        void deliver(const std::function<void()>& cb);
+    };
+    struct Answer { MBFault fault = MBFault::None; long status = 0; int tries = 0; std::string body; };
+
+    std::shared_ptr<Job>                                    job_;
+    std::thread                                             thread_;
+    std::vector<std::pair<std::shared_ptr<Job>, std::thread>> old_;   // cancelled, not yet ended
+
+    bool start(std::function<void(Job&)> work);
+    void reap(bool wait);
 
     static std::chrono::steady_clock::time_point last_request_;
     static std::mutex                            rate_mutex_;
 
-    // DiscID worker (existing)
-    void worker(int first_track, int last_track,
-                std::vector<uint32_t> offsets, MBDiscIdCallback cb);
-
-    // Text search worker
-    void searchWorker(std::string artist, std::string album, MBSearchCallback cb);
-
-    // MBID direct fetch worker
-    void mbidWorker(std::string mbid, MBCallback cb);
-
+    static void discIdWorker(Job& job, const std::string& disc_id, const MBDiscIdCallback& cb);
+    static void searchWorker(Job& job, const std::string& artist, const std::string& album,
+                             const MBSearchCallback& cb);
+    static void mbidWorker(Job& job, const std::string& mbid, const MBCallback& cb);
     // Discogs release-detail fetch worker (parses tracklist)
-    void discogsReleaseWorker(std::string discogs_id, MBCallback cb);
+    static void discogsReleaseWorker(Job& job, const std::string& discogs_id, const MBCallback& cb);
 
-    static std::string httpGet(const std::string& url);
+    // Waits for this request's turn, one a second. False when cancelled meanwhile.
+    static bool        pace(Job& job);
+    static bool        nap(Job& job, int ms);
+    // One request, made again up to `attempts` times while what is wrong is temporary.
+    // Every attempt is in the log, with what came of it and how long it took.
+    static Answer      get(Job& job, const char* what, const std::string& url, int attempts);
+    static std::string faultText(const Answer& a, const std::string& missing);
     // Every release in the disc-ID response, in the order the server returned
     // them. `truncated_out` receives the number dropped by the cap, so the
     // caller can say so rather than showing a silently shortened list.

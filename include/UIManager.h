@@ -583,6 +583,7 @@ private:
     }
     MBLookup    mb_lookup_;
     std::atomic<bool> mb_fetching_ { false };
+    int         mb_attempt_shown_ = 0;   // UI thread only
     std::string mb_error_;    // protected by mb_mutex_
     MBRelease   mb_release_;  // cached full release for ripping, protected by mb_mutex_
     std::mutex  mb_mutex_;
@@ -591,6 +592,15 @@ private:
     // ever be touched by the UI thread (its entries_ vector is unsynchronised),
     // so worker callbacks never call playlist_ methods directly.
     std::atomic<bool> mb_titles_pending_ { false };
+    std::string       mb_disc_id_;   // the loaded disc, for the lookup workers: under mb_mutex_
+    // Under mb_mutex_, first thing in a worker's callback: the answer to a question about a
+    // disc that is not the loaded one any more. It is dropped.
+    bool lateAnswer(const std::string& asked_for) {
+        if (asked_for == mb_disc_id_) return false;
+        mb_fetching_.store(false);
+        mb_search_.searching = false;
+        return true;
+    }
     // Returns the pick it applied, so the run loop can open the medium stage
     // when the disc was assumed rather than determined. Computing it twice would
     // be two chances to disagree.

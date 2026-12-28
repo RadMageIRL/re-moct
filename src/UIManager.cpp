@@ -1328,6 +1328,7 @@ void UIManager::ejectDrive(const std::string& drive_entry) {
             mb_error_.clear();
             mb_release_ = {};
             mb_release_disc_id_.clear();   // the stamp describes the release; it goes too
+            mb_disc_id_.clear();
             // Disc-scoped: a medium chosen for THIS disc says nothing about the next
             // one, and a stale override would silently mislabel it.
             mb_disc_override_ = 0;
@@ -1443,6 +1444,7 @@ bool UIManager::reopenCDForAction(const std::string& drive) {
         mb_error_.clear();
         mb_release_ = {};
         mb_release_disc_id_.clear();   // the stamp describes the release; it goes too
+        mb_disc_id_.clear();
         // Disc-scoped: a medium chosen for THIS disc says nothing about the next
         // one, and a stale override would silently mislabel it.
         mb_disc_override_ = 0;
@@ -1838,6 +1840,7 @@ void UIManager::run() {
                 mb_error_.clear();
                 mb_release_ = {};
                 mb_release_disc_id_.clear();   // the stamp describes the release; it goes too
+                mb_disc_id_.clear();
                 // Disc-scoped: a medium chosen for THIS disc says nothing about the next
                 // one, and a stale override would silently mislabel it.
                 mb_disc_override_ = 0;
@@ -1851,6 +1854,8 @@ void UIManager::run() {
         }
         if (playlist_.drainPending())
             redraw_needed_.store(true);
+        // A lookup that asks again shows it in the header.
+        if (const int n = mb_lookup_.attempt(); n != mb_attempt_shown_) { mb_attempt_shown_ = n; redraw_needed_.store(true); }
         // Clear MB error message after ~5 seconds (62 ticks * 80ms)
         static int mb_err_ticks = 0;
         {
@@ -2908,15 +2913,10 @@ void UIManager::adoptReleaseLocked(const MBRelease& rel) {
     // through here - ^R auto-apply, the picker, both ^F fetches - so there is
     // one place the stamp can be forgotten, and it is this one.
     //
-    // Reads tocOffsets() and calls computeDiscId with the arguments the ^R
-    // lookup already passes. Neither is modified; this is a read of the disc-ID
-    // math, not a change to it.
-    mb_release_disc_id_.clear();
-    const auto& cd = audio_.cdSource();
-    if (!cd.tracks().empty())
-        mb_release_disc_id_ = MBLookup::computeDiscId(cd.tracks().front().number,
-                                                      cd.tracks().back().number,
-                                                      cd.tocOffsets());
+    // Not from the drive: this may run on a worker, and once playback has stopped the drive
+    // is closed and has no tracks to compute an ID from. The release then belonged to no
+    // disc, and the next track that was played threw it away again.
+    mb_release_disc_id_ = mb_disc_id_;
 }
 
 // ─── Is the loaded disc the one the release was adopted for? ─────────────────
@@ -2943,7 +2943,16 @@ void UIManager::dropReleaseIfDiscChanged() {
                                          cd.tracks().back().number,
                                          cd.tocOffsets());
     }
-    bool dropped = false;
+    bool dropped = false, other = false;
+    {
+        std::lock_guard<std::mutex> lk(mb_mutex_);
+        other = mb_disc_id_ != loaded;
+        mb_disc_id_ = loaded;
+        // Releases to choose from were found for the disc before.
+        if (other) { mb_pick_.cands.clear(); mb_pick_open_pending_.store(false); mb_error_.clear(); }
+    }
+    // An answer that is still on its way was asked for the disc before.
+    if (other && mb_fetching_.exchange(false)) mb_lookup_.cancel();
     {
         std::lock_guard<std::mutex> lk(mb_mutex_);
         const bool have_release = !mb_release_.title.empty() || !mb_release_.mb_id.empty();
@@ -3461,7 +3470,10 @@ void UIManager::drawTitleBar() {
     // not "CD is the active source" (cdMode). A stopped-but-loaded disc keeps its
     // tag + album so stop() no longer visibly forgets the disc.
     if (!cd_drive_letter_.empty()) modes += " [CD]";
-    if (mb_fetching_.load())  modes += " [MB...]";
+    if (mb_fetching_.load()) {
+        const int n = mb_lookup_.attempt();
+        modes += n > 1 ? " [MB " + std::to_string(n) + "/" + std::to_string(MBLookup::kAttempts) + "...]" : " [MB...]";
+    }
     else if (!cd_drive_letter_.empty()) {
         // P4: composed here, from the raw release plus the resolved disc, so
         // every path that can load metadata produces the SAME text. Track count
@@ -6297,9 +6309,11 @@ void UIManager::drawCmdLine() {
         return;
     }
     if (!mb_error_snap.empty()) {
-        wattron(win_cmdline_, COLOR_PAIR(CP_STATUS_OK) | A_BOLD);
+        // Unknown is an answer; "try again" is a fault, and drawn as one.
+        const short pair = mb_error_snap.find("try again") != std::string::npos ? CP_STATUS_ERR : CP_STATUS_OK;
+        wattron(win_cmdline_, COLOR_PAIR(pair) | A_BOLD);
         mvwaddnstr(win_cmdline_, 0, 1, ("MB: " + mb_error_snap).c_str(), screen_cols_ - 2);
-        wattroff(win_cmdline_, COLOR_PAIR(CP_STATUS_OK) | A_BOLD);
+        wattroff(win_cmdline_, COLOR_PAIR(pair) | A_BOLD);
         wnoutrefresh(win_cmdline_);
         return;
     }
@@ -8670,15 +8684,19 @@ void UIManager::handleInput(int ch) {
                 int last  = cd.tracks().back().number;
                 const int n_phys = (int)cd.tracks().size();
                 auto offsets = cd.tocOffsets();
+                std::string disc;
+                { std::lock_guard<std::mutex> lk(mb_mutex_); disc = mb_disc_id_; mb_error_.clear(); }
                 mb_lookup_.lookup(first, last, offsets,
-                    [this, n_phys](bool ok, std::vector<MBRelease> rels,
+                    [this, n_phys, disc](bool ok, std::vector<MBRelease> rels,
                                    const std::string& note) {
                         // All writes to UIManager state from worker thread
                         // must be under mb_mutex_ to prevent races with UI reads
                         std::lock_guard<std::mutex> lk(mb_mutex_);
+                        if (lateAnswer(disc)) return;
                         mb_fetching_.store(false);
                         if (!ok || rels.empty()) {
                             mb_error_ = ok ? "No releases matched this disc" : note;
+                            mb_status_.clear();   // it is drawn before the error
                             redraw_needed_.store(true);
                             return;
                         }
@@ -10731,6 +10749,8 @@ void UIManager::activateDrive(const std::string& drive_entry) {
             pl_cursor_ = 0; pl_scroll_ = 0;
             last_playlist_current_for_sync_ = 0;
             right_pane_ = RightPane::Playlist;
+            // The same disc in new rows: they get its titles again.
+            { std::lock_guard<std::mutex> lk(mb_mutex_); if (!mb_release_.title.empty()) mb_titles_pending_.store(true); }
             return;
         }
         // Fall through to normal browse if CD open failed
@@ -10762,6 +10782,8 @@ void UIManager::activateDrive(const std::string& drive_entry) {
             pl_cursor_ = 0; pl_scroll_ = 0;
             last_playlist_current_for_sync_ = 0;
             right_pane_ = RightPane::Playlist;
+            // The same disc in new rows: they get its titles again.
+            { std::lock_guard<std::mutex> lk(mb_mutex_); if (!mb_release_.title.empty()) mb_titles_pending_.store(true); }
             return;
         }
         return;   // CD open failed - don't try to browse a device node as a dir
@@ -13954,7 +13976,7 @@ void UIManager::handleMBSearchInput(int ch) {
             // writes mb_search_.results under this same mutex, so we must hold
             // it while reading to avoid a data race on the vector/strings.
             bool        p_discogs = false;
-            std::string p_mbid, p_title, p_artist, p_date;
+            std::string p_mbid, p_title, p_artist, p_date, disc;
             {
                 std::lock_guard<std::mutex> lk(mb_mutex_);
                 if (s.list_cursor < 0 || s.list_cursor >= (int)s.results.size()) return;
@@ -13963,6 +13985,7 @@ void UIManager::handleMBSearchInput(int ch) {
                 p_title   = s.results[(size_t)s.list_cursor].title;
                 p_artist  = s.results[(size_t)s.list_cursor].artist;
                 p_date    = s.results[(size_t)s.list_cursor].date;
+                disc      = mb_disc_id_;
             }
 
             // Cancel any running worker - all result data safely copied above.
@@ -13982,8 +14005,9 @@ void UIManager::handleMBSearchInput(int ch) {
                 redraw_needed_.store(true);
 
                 bool started = mb_lookup_.lookupDiscogsRelease(discogs_id,
-                    [this](bool ok, const MBRelease& rel, const std::string& err) {
+                    [this, disc](bool ok, const MBRelease& rel, const std::string& err) {
                         std::lock_guard<std::mutex> lk(mb_mutex_);
+                        if (lateAnswer(disc)) return;
                         mb_search_.searching = false;
                         if (!ok) {
                             mb_status_       = "Discogs fetch failed: " + err;
@@ -14018,8 +14042,9 @@ void UIManager::handleMBSearchInput(int ch) {
             redraw_needed_.store(true);
 
             bool started = mb_lookup_.lookupByMbid(p_mbid,
-                [this](bool ok, const MBRelease& rel, const std::string& err) {
+                [this, disc](bool ok, const MBRelease& rel, const std::string& err) {
                     std::lock_guard<std::mutex> lk(mb_mutex_);
+                    if (lateAnswer(disc)) return;
                     mb_search_.searching = false;
                     if (!ok) {
                         mb_status_       = "MB fetch failed: " + err;
@@ -14067,7 +14092,7 @@ void UIManager::handleMBSearchInput(int ch) {
                         std::lock_guard<std::mutex> lk(mb_mutex_);
                         mb_search_.searching = false;
                         if (!ok) {
-                            mb_search_.status_msg = "No results found on MusicBrainz or Discogs.";
+                            mb_search_.status_msg = info + ".";
                             mb_status_      = mb_search_.status_msg;
                             mb_status_ticks_ = 0;
                         } else {
@@ -14077,7 +14102,7 @@ void UIManager::handleMBSearchInput(int ch) {
                             bool discogs = !mb_search_.results.empty()
                                          && mb_search_.results[0].from_discogs;
                             mb_search_.status_msg = discogs
-                                ? "MusicBrainz: no match. Showing Discogs results:"
+                                ? (info == "Discogs" ? "MusicBrainz: no match." : info + ".") + " Showing Discogs results:"
                                 : "MusicBrainz results (" + info + "):";
                         }
                         redraw_needed_.store(true);
@@ -14103,7 +14128,7 @@ void UIManager::handleMBSearchInput(int ch) {
                     std::lock_guard<std::mutex> lk(mb_mutex_);
                     mb_search_.searching = false;
                     if (!ok) {
-                        mb_search_.status_msg = "No results found on MusicBrainz or Discogs.";
+                        mb_search_.status_msg = info + ".";
                         mb_status_       = mb_search_.status_msg;
                         mb_status_ticks_ = 0;
                     } else {
@@ -14113,7 +14138,7 @@ void UIManager::handleMBSearchInput(int ch) {
                         bool discogs = !mb_search_.results.empty()
                                       && mb_search_.results[0].from_discogs;
                         mb_search_.status_msg = discogs
-                            ? "MusicBrainz: no match. Showing Discogs results:"
+                            ? (info == "Discogs" ? "MusicBrainz: no match." : info + ".") + " Showing Discogs results:"
                             : "MusicBrainz results (" + info + "):";
                     }
                     redraw_needed_.store(true);

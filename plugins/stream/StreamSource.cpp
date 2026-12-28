@@ -98,6 +98,7 @@ bool StreamSource::open(const std::string& url) {
     url_ = url;
     setLastError("");
     setStop(false);                // clears stop_ + the HTTP-cancel mirror
+    if (cancel_open_.load()) { setStop(true); return false; }    // given up before it began
     paused_.store(false);
     prebuffered_.store(false);
     playing_.store(false);
@@ -400,16 +401,31 @@ void StreamSource::producerMain() {
 
 void StreamSource::close() {
     setStop(true);                 // sets stop_ + the HTTP-cancel mirror
-    // The producer owns the WinINet handles and decoder; it exits within one
-    // read chunk because onRead() returns MA_AT_END as soon as stop_ is set,
-    // then tears its own resources down. (Promptly interrupting a fully stalled
-    // connection is a later hardening item - see note in producerWorker.)
+    // The producer owns the decoder and tears down what it holds; it looks at stop_ after every
+    // read. A read that waits for the network is ended here, or the next station would wait
+    // for the last one: one block of it, and up to 8 s when it had gone silent.
+    interrupt();
     if (producer_thread_.joinable()) producer_thread_.join();
     // A second session may still be opening on a thread of its own, and that thread uses this object.
     while (stg_opening_.load()) { staging_->setStop(true); port::sleepMs(5); }
     station_id_.store(0, std::memory_order_release);
     playing_.store(false);
     prebuffered_.store(false);
+}
+
+void StreamSource::cancelOpen(bool on) {
+    cancel_open_.store(on);
+    if (on) { setStop(true); interrupt(); }
+}
+
+// Ends a network call of another thread. stop_ is set before, so nobody opens a new connection.
+// WinINet returns from a call when its handle is closed. libcurl must not be touched from
+// outside; there every wait looks at stop_ itself, ten times a second.
+void StreamSource::interrupt() {
+#ifdef _WIN32
+    if (void* h = hConn_.exchange(nullptr)) InternetCloseHandle(h);
+    if (void* h = hInet_.exchange(nullptr)) InternetCloseHandle(h);
+#endif
 }
 
 // ─── Connection ───────────────────────────────────────────────────────────────
@@ -430,6 +446,22 @@ void icyEnsureCurlInit() {
         curl_global_init(CURL_GLOBAL_DEFAULT);
         tlschain::logTo() = +[](const std::string& s) { slog("tls: %s", s.c_str()); };
     });
+}
+
+// Names already looked up, for all connections of this process: a station that redirects asked for
+// the same name again at every step, and so did every return to it. libcurl forgets a name after
+// 60 s. Never destroyed, because a connection can outlive every static object.
+CURLSH* icyNames() {
+    struct Names { CURLSH* s = curl_share_init(); std::mutex m; };
+    static Names& n = *new Names;
+    static const bool ready = [] {
+        if (!n.s) return false;
+        curl_share_setopt(n.s, CURLSHOPT_USERDATA, &n.m);
+        curl_share_setopt(n.s, CURLSHOPT_LOCKFUNC, +[](CURL*, curl_lock_data, curl_lock_access, void* m) { static_cast<std::mutex*>(m)->lock(); });
+        curl_share_setopt(n.s, CURLSHOPT_UNLOCKFUNC, +[](CURL*, curl_lock_data, void* m) { static_cast<std::mutex*>(m)->unlock(); });
+        return curl_share_setopt(n.s, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS) == CURLSHE_OK;
+    }();
+    return ready ? n.s : nullptr;
 }
 
 // Wait one slice for the connection's socket. Timeout/EINTR both mean "try the
@@ -480,11 +512,17 @@ bool icyHop(const std::string& url, const std::atomic<bool>& stop, IcyHop& out) 
     curl_easy_setopt(h, CURLOPT_CONNECT_ONLY, 1L);        // TCP + TLS (for https), no HTTP
     curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, (long)kConnectTimeoutMs);  // the WinINet CONNECT_TIMEOUT twin
     curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+    if (CURLSH* names = icyNames()) curl_easy_setopt(h, CURLOPT_SHARE, names);
     // ALPN OFF: with it on, a CDN edge (cloudflare) negotiates HTTP/2 and the
     // hand-written HTTP/1.x request below is protocol garbage on that
     // connection - the server just closes. Without ALPN it must assume
     // HTTP/1.1. (Probe finding, 2026-07-03 - see the design doc.)
     curl_easy_setopt(h, CURLOPT_SSL_ENABLE_ALPN, 0L);
+    // libcurl asks this while it connects: a station that does not answer can be left at once.
+    curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(h, CURLOPT_XFERINFODATA, const_cast<std::atomic<bool>*>(&stop));
+    curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION, +[](void* s, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+        return static_cast<const std::atomic<bool>*>(s)->load() ? 1 : 0; });
     tlschain::Report chain;
     CURLcode rc = tlschain::perform(h, [&] { return stop.load(); }, nullptr, &chain);
     if (rc != CURLE_OK) {
@@ -649,18 +687,22 @@ bool StreamSource::connect() {
 #ifdef _WIN32
     // ── ICY/continuous transport: raw WinINet, permanently outside the IHttp
     //    seam by design. The block below is the baseline, verbatim. ──────────
-    hInet_ = InternetOpenA("RE-MOCT/" REMOCT_VERSION " (https://github.com/RadMageIRL/re-moct)",
+    HINTERNET inet = InternetOpenA("RE-MOCT/" REMOCT_VERSION " (https://github.com/RadMageIRL/re-moct)",
                            INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
-    if (!hInet_) return false;
+    if (!inet) return false;
+    // Stored before stop_ is read: interrupt() sets stop_ first and takes the handle then, so
+    // one of the two sees the other.
+    if (void* old = hInet_.exchange(inet)) InternetCloseHandle(old);
+    if (stop_.load()) return false;      // disconnect() is the caller's, as for every failure
 
     // Bound the connect/receive so a dead or wedged station can't block the
     // connect worker (and thus a queued station switch) indefinitely. RECEIVE is
     // the mid-stream read-idle bound and is now named as such: one DWORD used to
     // set all three, so this bound could not be moved without moving connect too.
     DWORD to_conn = kConnectTimeoutMs, to_recv = kIcyReadIdleMs, to_send = kHandshakeIoMs;
-    InternetSetOptionA(hInet_, INTERNET_OPTION_CONNECT_TIMEOUT, &to_conn, sizeof(to_conn));
-    InternetSetOptionA(hInet_, INTERNET_OPTION_RECEIVE_TIMEOUT, &to_recv, sizeof(to_recv));
-    InternetSetOptionA(hInet_, INTERNET_OPTION_SEND_TIMEOUT,    &to_send, sizeof(to_send));
+    InternetSetOptionA(inet, INTERNET_OPTION_CONNECT_TIMEOUT, &to_conn, sizeof(to_conn));
+    InternetSetOptionA(inet, INTERNET_OPTION_RECEIVE_TIMEOUT, &to_recv, sizeof(to_recv));
+    InternetSetOptionA(inet, INTERNET_OPTION_SEND_TIMEOUT,    &to_send, sizeof(to_send));
 
     // InternetOpenUrlA parses the scheme; https is negotiated with TLS automatically
     // (same path the MusicBrainz/Discogs lookups already use).
@@ -668,34 +710,34 @@ bool StreamSource::connect() {
                   INTERNET_FLAG_PRAGMA_NOCACHE | INTERNET_FLAG_KEEP_CONNECTION;
     // Ask the server to interleave Shoutcast/Icecast now-playing metadata.
     const char* icy_hdr = "Icy-MetaData: 1\r\n";
-    InternetSetStatusCallbackA(hInet_, &tellStep);
+    InternetSetStatusCallbackA(inet, &tellStep);
     start_.mark();
-    hConn_ = InternetOpenUrlA(hInet_, core::urlWithoutFragment(url_).c_str(), icy_hdr, (DWORD)-1L, flags, (DWORD_PTR)&start_);
-    InternetSetStatusCallbackA(hConn_ ? hConn_ : hInet_, nullptr);      // the steps end here
-    if (!hConn_) {
+    HINTERNET conn = InternetOpenUrlA(inet, core::urlWithoutFragment(url_).c_str(), icy_hdr, (DWORD)-1L, flags, (DWORD_PTR)&start_);
+    if (conn) InternetSetStatusCallbackA(conn, nullptr);      // the steps end here
+    if (!conn) {
         const DWORD err = GetLastError();
         why_ = core::certFaultText(core::certFaultFromWinInet(err));
         slog("connect: failed, error %lu", (unsigned long)err);
-        InternetCloseHandle(hInet_);
-        hInet_ = nullptr;
         return false;
     }
+    if (void* old = hConn_.exchange(conn)) InternetCloseHandle(old);
+    if (stop_.load()) return false;
 
     // An error page is no audio. Shoutcast 1 answers "ICY 200 OK", which has no usable
     // status here, so only a clear error counts.
     DWORD status = 0, slen = sizeof(status), sidx = 0;
-    if (HttpQueryInfoA(hConn_, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &slen, &sidx) &&
+    if (HttpQueryInfoA(conn, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &slen, &sidx) &&
         status >= 400 && status < 600) {
         why_ = "the station answered HTTP " + std::to_string(status);
         slog("connect: HTTP %lu", (unsigned long)status);
-        return false;                    // disconnect() is the caller's, as for every failure
+        return false;
     }
 
     // icy-metaint = audio bytes between metadata blocks (absent/0 = no metadata).
     icy_metaint_ = 0;
     char  qbuf[64] = "icy-metaint";
     DWORD qlen = sizeof(qbuf), qidx = 0;
-    if (HttpQueryInfoA(hConn_, HTTP_QUERY_CUSTOM, qbuf, &qlen, &qidx))
+    if (HttpQueryInfoA(conn, HTTP_QUERY_CUSTOM, qbuf, &qlen, &qidx))
         icy_metaint_ = atoi(qbuf);
     icy_ = icy_metaint_ > 0;
     advertised_kbps_ = 0;
@@ -703,7 +745,7 @@ bool StreamSource::connect() {
         char  v[64] = "";
         std::snprintf(v, sizeof(v), "%s", h);
         DWORD vlen = sizeof(v) - 1, vidx = 0;
-        if (!HttpQueryInfoA(hConn_, HTTP_QUERY_CUSTOM, v, &vlen, &vidx)) {
+        if (!HttpQueryInfoA(conn, HTTP_QUERY_CUSTOM, v, &vlen, &vidx)) {
             if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) icy_ = true;     // a long name is a name
             continue;
         }
@@ -712,7 +754,7 @@ bool StreamSource::connect() {
     }
     char  tbuf[128] = "";
     DWORD tlen = sizeof(tbuf), tidx = 0;
-    content_type_ = HttpQueryInfoA(hConn_, HTTP_QUERY_CONTENT_TYPE, tbuf, &tlen, &tidx) ? tbuf : "";
+    content_type_ = HttpQueryInfoA(conn, HTTP_QUERY_CONTENT_TYPE, tbuf, &tlen, &tidx) ? tbuf : "";
     peek_.clear(); peek_pos_ = 0;
     icy_counter_ = icy_metaint_;
     raw_buf_.clear();
@@ -763,11 +805,10 @@ bool StreamSource::connect() {
 
 void StreamSource::disconnect() {
 #ifdef _WIN32
-    if (hConn_) { InternetCloseHandle(hConn_); hConn_ = nullptr; }
-    if (hInet_) { InternetCloseHandle(hInet_); hInet_ = nullptr; }
+    interrupt();
 #else
     // Slice 3: hConn_ holds the ICY twin's CURL easy handle (hInet_ is inert).
-    if (hConn_) { curl_easy_cleanup(static_cast<CURL*>(hConn_)); hConn_ = nullptr; }
+    if (void* h = hConn_.exchange(nullptr)) curl_easy_cleanup(static_cast<CURL*>(h));
 #endif
     hlsForgetKeys();
     hls_session_.reset();   // HLS: drop the keep-alive session (fresh one per
@@ -1949,7 +1990,7 @@ uint32_t StreamSource::rawRead(void* dst, uint32_t want) {
     // vs <=8 s baseline - a named accepted-better delta. ────────────────────
     if (raw_pos_ >= raw_buf_.size()) {
         if (stop_.load() || hConn_ == nullptr) return 0;
-        CURL* h = static_cast<CURL*>(hConn_);
+        CURL* h = static_cast<CURL*>(hConn_.load());
         raw_buf_.assign(8192, 0);
         size_t got = 0;
         uint32_t start = port::tickMs();

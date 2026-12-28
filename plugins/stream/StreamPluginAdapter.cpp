@@ -99,7 +99,11 @@ std::size_t sp_last_error(void* self, char* b, std::size_t c) noexcept {
 void sp_set_config(void* self, const char* key, const char* value) noexcept {
     if (!key) return;
     const bool on = value && value[0] == '1';
-    if (std::strcmp(key, "prefer_digital") == 0)
+    if (std::strcmp(key, "cancel_open") == 0)
+        // The host has given up the station that open() is still connecting to (another thread
+        // is in it). An older plugin does not know the key, and open() ends by its time limits.
+        inst(self)->src.cancelOpen(on);
+    else if (std::strcmp(key, "prefer_digital") == 0)
         inst(self)->src.setPreferDigital(on);
     else if (std::strcmp(key, "deeplog") == 0)
         // Deep-log toggle crosses the ABI here (was UIManager -> IHeartDeepLog::

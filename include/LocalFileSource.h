@@ -49,6 +49,7 @@
 
 #include "core/ISource.h"
 #include "TrackInfo.h"
+#include "SincResampler.h"
 #include "miniaudio.h"   // declarations only - MINIAUDIO_IMPLEMENTATION lives in AudioManager.cpp
 
 #include <atomic>
@@ -85,7 +86,7 @@ public:
     const TrackInfo&   info() const { return info_; }   // TagLib metadata, upfront
     const std::string& path() const { return path_; }
     uint32_t channels()   const { return core_ ? core_->dec.outputChannels   : 0; }  // always 2 (forced)
-    uint32_t sampleRate() const { return core_ ? core_->dec.outputSampleRate : 0; }  // always 44100 (forced)
+    uint32_t sampleRate() const { return core_ ? core_->rate : 0; }  // always 44100 (converted)
 
     // RAW seek, no reservoir priming - the baseline's repeat-one loop
     // (ma_decoder_seek_to_pcm_frame(0) on the audio thread) and the setDevice
@@ -111,8 +112,17 @@ private:
     // The decoder, at a fixed heap address for as long as any source refers to
     // it. Uninitialised by the last owner going away.
     struct Core {
-        ma_decoder dec {};
-        bool       ready = false;
+        ma_decoder    dec {};                 // f32, stereo, at the rate of the file
+        bool          ready = false;
+        uint32_t      rate  = 0;              // what comes out of read()
+        SincResampler rs;                     // only when the file has another rate
+        std::atomic<uint64_t> at { 0 };       // next frame of read(), in frames of rate
+
+        uint64_t read(float* dst, uint64_t frames);
+        // The next frame is `frame`. warm: so many seconds before it are decoded and thrown away.
+        void     seek(uint64_t frame, double warm = 0);
+        uint64_t cursor();
+        bool     length(uint64_t& frames);
         ~Core() { if (ready) ma_decoder_uninit(&dec); }
         Core() = default;
         Core(const Core&)            = delete;

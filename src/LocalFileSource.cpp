@@ -163,17 +163,13 @@ static bool own_container(const std::string& path) {
     return !std::memcmp(h, "OggS", 4) || !std::memcmp(h, "wvpk", 4) || !std::memcmp(h + 4, "ftyp", 4);
 }
 
-static bool open_decoder(const std::string& path, ma_decoder& dec,
-                         ma_uint32 hint_channels = 0, ma_uint32 hint_rate = 0) {
-    (void)hint_channels; (void)hint_rate;
-    // Force a fixed 44100/2 output, exactly like the stream and CD paths. ma_decoder
-    // upmixes/resamples the source to it, so the playback device is ALWAYS 44100/2 and
-    // a file's odd native format (e.g. a 24000 Hz mono audiobook) never becomes the
-    // device format. Opening the device at a file's quirky native rate/channels was
-    // the cause of the chirp-then-silence on a cold first play of such a file. The
-    // non-zero channels/rate also keep miniaudio off the format-sniffer path that can
-    // crash on files with bad/dual ID3 tags (previously done via TagLib hints).
-    ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 2, 44100);
+static bool open_decoder(const std::string& path, ma_decoder& dec, ma_uint32 rate = 0) {
+    // Stereo f32 at the rate of the file; Core turns it into the rate of the output, exactly like
+    // the stream and CD paths. The playback device is ALWAYS 44100/2, and a file's odd native
+    // format (e.g. a 24000 Hz mono audiobook) never becomes the device format. Opening the device
+    // at a file's quirky native rate/channels was the cause of the chirp-then-silence on a cold
+    // first play of such a file. rate: another than the file's, only where Core cannot convert.
+    ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 2, rate);
     // Plug in the custom backends (FDK-AAC, Opus, WavPack - CustomBackends.cpp)
     // so .aac/.m4a/.mp4/.opus/.wv decode through the same pipeline. Each fails
     // fast for non-matching input, so flac/mp3/wav still use miniaudio's built-ins.
@@ -203,6 +199,41 @@ static void prime_decoder(ma_decoder& dec) {
 }
 
 // ─── LocalFileSource ──────────────────────────────────────────────────────────
+
+uint64_t LocalFileSource::Core::read(float* dst, uint64_t frames) {
+    ma_uint64 got = 0;
+    if (!rs.ready()) ma_decoder_read_pcm_frames(&dec, dst, frames, &got);
+    else got = rs.process(dst, (uint32_t)frames, [this](float* to, uint32_t n) {
+        ma_uint64 g = 0; ma_decoder_read_pcm_frames(&dec, to, n, &g); return (uint32_t)g; });
+    at.fetch_add(got, std::memory_order_relaxed);
+    return got;
+}
+
+void LocalFileSource::Core::seek(uint64_t frame, double warm) {
+    ma_uint64 to = rs.ready() ? rs.start(frame) : frame;        // in frames of the file
+    ma_uint64 skip = std::min<ma_uint64>(to, (ma_uint64)(warm * (double)dec.outputSampleRate));
+    ma_decoder_seek_to_pcm_frame(&dec, to - skip);
+    float scratch[2048];
+    while (skip > 0) {
+        ma_uint64 got = 0;
+        if (ma_decoder_read_pcm_frames(&dec, scratch, std::min<ma_uint64>(skip, 1024), &got) != MA_SUCCESS || got == 0) break;
+        skip -= got;
+    }
+    at.store(frame, std::memory_order_relaxed);
+}
+
+// Without a converter the decoder knows best, for it may have stopped short of a seek.
+uint64_t LocalFileSource::Core::cursor() {
+    if (rs.ready()) return at.load(std::memory_order_relaxed);
+    ma_uint64 c = 0; ma_decoder_get_cursor_in_pcm_frames(&dec, &c); return c;
+}
+
+bool LocalFileSource::Core::length(uint64_t& frames) {
+    ma_uint64 n = 0;
+    if (ma_decoder_get_length_in_pcm_frames(&dec, &n) != MA_SUCCESS) return false;
+    frames = rs.ready() ? rs.outFrames(n) : n;
+    return true;
+}
 
 // A virtual track shows the sheet's words over the file's own tags: the tags
 // describe the album image, the sheet describes the track. What the sheet does
@@ -240,15 +271,21 @@ bool LocalFileSource::open(const std::string& path) {
     auto core = std::make_shared<Core>();
     if (!open_decoder(phys, core->dec)) return false;
     core->ready = true;                 // from here ~Core uninitialises it
+    core->rate  = 44100;
+    if (core->dec.outputSampleRate != core->rate && !core->rs.prepare(core->dec.outputSampleRate, core->rate)) {
+        ma_decoder_uninit(&core->dec); core->ready = false;          // a rate nobody records at: miniaudio converts
+        if (!open_decoder(phys, core->dec, core->rate)) return false;
+        core->ready = true;
+    }
     if (core->dec.outputChannels == 0 || core->dec.outputSampleRate == 0) return false;
     prime_decoder(core->dec);
+    core->seek(0);
     populate_track_info(info_, phys);
     // A length the tag reader does not know, the decoder may. Not of an MP3 file: it would be
     // decoded to its end for that.
     if (info_.duration_sec == 0 && fs::path(phys).extension() != ".mp3") {
-        ma_uint64 frames = 0;
-        if (ma_decoder_get_length_in_pcm_frames(&core->dec, &frames) == MA_SUCCESS)
-            info_.duration_sec = (int)std::min<ma_uint64>(frames / core->dec.outputSampleRate, INT_MAX);
+        uint64_t frames = 0;
+        if (core->length(frames)) info_.duration_sec = (int)std::min<uint64_t>(frames / core->rate, INT_MAX);
     }
     file_info_ = info_;
     core_  = std::move(core);
@@ -298,11 +335,8 @@ void LocalFileSource::close() {
 
 uint32_t LocalFileSource::readFrames(float* dst, uint32_t frame_count) {
     if (!ready_) return 0;
-    ma_uint64 got = 0;
-    if (!region_) {
-        ma_decoder_read_pcm_frames(&core_->dec, dst, frame_count, &got);
-        return (uint32_t)got;
-    }
+    uint64_t got = 0;
+    if (!region_) return (uint32_t)core_->read(dst, frame_count);
     // A region: never read past its end. A counter and a compare, nothing that
     // can block; a short return is the end of the track, per the contract.
     if (align_pending_) {
@@ -313,30 +347,26 @@ uint32_t LocalFileSource::readFrames(float* dst, uint32_t frame_count) {
         // seek the repeat-one loop makes on this thread, rather than play the
         // wrong part of the file.
         align_pending_ = false;
-        ma_uint64 at = 0;
-        ma_decoder_get_cursor_in_pcm_frames(&core_->dec, &at);
-        if (at != (ma_uint64)start_) ma_decoder_seek_to_pcm_frame(&core_->dec, (ma_uint64)start_);
+        if (core_->cursor() != start_) core_->seek(start_);
     }
     const uint64_t cur = cur_.load(std::memory_order_relaxed);
-    ma_uint64 want = frame_count;
+    uint64_t want = frame_count;
     if (end_ != 0) {
         if (cur >= end_) return 0;
-        if (end_ - cur < want) want = (ma_uint64)(end_ - cur);
+        if (end_ - cur < want) want = end_ - cur;
     }
-    ma_decoder_read_pcm_frames(&core_->dec, dst, want, &got);
+    got = core_->read(dst, want);
     cur_.store(cur + got, std::memory_order_relaxed);
     return (uint32_t)got;
 }
 
 double LocalFileSource::positionSec() const {
-    if (!ready_ || core_->dec.outputSampleRate == 0) return 0.0;
+    if (!ready_ || core_->rate == 0) return 0.0;
     if (region_) {
         const uint64_t cur = cur_.load(std::memory_order_relaxed);
-        return cur > start_ ? (double)(cur - start_) / (double)core_->dec.outputSampleRate : 0.0;
+        return cur > start_ ? (double)(cur - start_) / (double)core_->rate : 0.0;
     }
-    ma_uint64 cursor = 0;
-    ma_decoder_get_cursor_in_pcm_frames(&core_->dec, &cursor);
-    return (double)cursor / (double)core_->dec.outputSampleRate;
+    return (double)core_->cursor() / (double)core_->rate;
 }
 
 void LocalFileSource::seekToFrame(uint64_t frame) {
@@ -345,11 +375,11 @@ void LocalFileSource::seekToFrame(uint64_t frame) {
         uint64_t abs = start_ + frame;
         if (end_ != 0 && abs > end_) abs = end_;
         align_pending_ = false;
-        ma_decoder_seek_to_pcm_frame(&core_->dec, (ma_uint64)abs);
+        core_->seek(abs);
         cur_.store(abs, std::memory_order_relaxed);
         return;
     }
-    ma_decoder_seek_to_pcm_frame(&core_->dec, (ma_uint64)frame);
+    core_->seek(frame);
 }
 
 // Seek to an absolute frame of the file, landing a little before it and
@@ -359,36 +389,17 @@ void LocalFileSource::seekToFrame(uint64_t frame) {
 // Harmless for FLAC (it just discards a few already-clean frames). Runs while
 // the device is stopped, so the few-ms extra decode is inaudible.
 bool LocalFileSource::primedSeekAbs(uint64_t target) {
-    ma_decoder& dec = core_->dec;
-    const ma_uint32 rate = dec.outputSampleRate;
-    const ma_uint32 ch   = dec.outputChannels ? dec.outputChannels : 2;
-    const ma_uint64 frame = (ma_uint64)target;
-    const ma_uint64 prime = (ma_uint64)(0.18 * (double)rate);   // ~180ms of context
-    ma_uint64 land    = (frame > prime) ? (frame - prime) : 0;
-    ma_uint64 to_skip = frame - land;
-
-    ma_decoder_seek_to_pcm_frame(&dec, land);
-    if (to_skip > 0) {
-        float scratch[2048];
-        const ma_uint64 cap = (ch > 0) ? (2048u / ch) : 1024u;   // frames/read for this channel count
-        while (to_skip > 0) {
-            ma_uint64 want = std::min<ma_uint64>(to_skip, cap);
-            ma_uint64 got  = 0;
-            if (ma_decoder_read_pcm_frames(&dec, scratch, want, &got) != MA_SUCCESS || got == 0)
-                break;                                            // EOF/short read - stop priming
-            to_skip -= got;
-        }
-    }
+    core_->seek(target, 0.18);          // ~180 ms of context
     if (region_) {
         align_pending_ = false;
-        cur_.store((uint64_t)(frame - to_skip), std::memory_order_relaxed);
+        cur_.store(target, std::memory_order_relaxed);
     }
     return true;
 }
 
 bool LocalFileSource::seekTo(double seconds) {
-    if (!ready_ || core_->dec.outputSampleRate == 0) return false;
-    const ma_uint32 rate = core_->dec.outputSampleRate;
+    if (!ready_ || core_->rate == 0) return false;
+    const ma_uint32 rate = core_->rate;
     if (seconds < 0.0) seconds = 0.0;
     ma_uint64 frame = (ma_uint64)(seconds * (double)rate);
     if (region_) {

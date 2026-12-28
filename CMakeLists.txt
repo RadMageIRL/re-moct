@@ -16,6 +16,15 @@ if(WIN32)
     list(APPEND CMAKE_PREFIX_PATH "${MSYS2_PREFIX}")
 endif()
 
+# The Windows release is built without a build type, so that assertions stay on (BUILD.md). It is
+# optimized all the same. The checks of the standard library, an index outside a vector for
+# example, are on by themselves only without optimization, so they are asked for here.
+if(MINGW AND NOT CMAKE_BUILD_TYPE)
+    add_compile_options(-O2)
+    add_compile_definitions(_GLIBCXX_ASSERTIONS)
+    message(STATUS "optimized (-O2), with assertions and the checks of the standard library")
+endif()
+
 # ── Phase 0 static-link probe (experimental/win-pdcurses) ──────────────────
 # Toggle with -DREMOCT_STATIC_PROBE=ON. Prefers static .a archives over the
 # MSYS2 import stubs (.dll.a) so curses + codecs + GCC runtime fold into the

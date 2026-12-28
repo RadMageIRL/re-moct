@@ -97,9 +97,10 @@ cmake -S . -B build-release -G Ninja -DREMOCT_PDCURSES=ON -DREMOCT_STATIC_PROBE=
 cmake --build build-release
 ```
 
-`CMAKE_BUILD_TYPE` is left empty on purpose, so assertions stay on. The configure output
-must say `curses: PDCursesMod wingui (vendored, static) - Option C` and
-`STATIC PROBE: preferring .a archives`; without both it is a different build.
+`CMAKE_BUILD_TYPE` is left empty on purpose, so assertions stay on. The build is optimized with
+`-O2` all the same, and the checks of the standard library stay on as well. The configure output
+must say `optimized (-O2), with assertions`, `curses: PDCursesMod wingui (vendored, static) - Option C` and
+`STATIC PROBE: preferring .a archives`; without all three it is a different build.
 `REMOCT_STATIC_PROBE` folds TagLib, LAME, FLAC, the Xiph codecs, WavPack, zlib and the
 GCC runtime into `remoct.exe`, so the only DLLs it loads besides Windows' own are
 `libfdk-aac-2.dll` and `libebur128.dll` ([THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)

@@ -2234,6 +2234,15 @@ ma_result StreamSource::onRead(ma_decoder* dec, void* out, size_t toRead, size_t
     if (self->stop_.load() || (self->mode_ == Mode::Continuous && self->hConn_ == nullptr))
         return MA_AT_END;
 
+    // The decoder asks for more before every frame as long as it has less than 16 KB. Waiting for
+    // the network each time kept those 16 KB unplayed: one second at 128 kbit/s, four at 32. It
+    // got whole frames only, so it can decode what it has, and is told that there is no more yet.
+    // What it has follows from the room it offers. Asked again with the same, it does need more.
+    constexpr size_t ROOM = 64 * 1024, KEEPS = 16 * 1024;    // MA_DR_MP3_DATA_CHUNK_SIZE, ..._MIN_...
+    const size_t held = toRead < ROOM && toRead > ROOM - KEEPS ? ROOM - toRead : 0;
+    if (self->mp3_ok_ == 0 && held && held != self->mp3_held_) { self->mp3_held_ = held; return MA_SUCCESS; }
+    self->mp3_held_ = 0;
+
     while (self->mp3_ok_ == 0) {
         if (self->mp3_turn_) return MA_AT_END;               // play out what is there; see mp3Scan
         uint8_t in[8192];

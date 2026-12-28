@@ -7,14 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.6.9] - Unreleased
 
-Maintenance release. Corrects the volume of CD and radio playback, and bit-perfect mode on devices that
-accept the requested format.
+Maintenance release. Corrects the volume of CD and radio playback, CD metadata lookup, and bit-perfect
+mode on devices that accept the requested format.
 
 ### Changed
 
 - **CDs and radio are louder at the same volume setting below 100%.** They now play at the level shown,
   as files always have. At 50% the difference is 6 dB, at 25% it is 12 dB. At 100% nothing changes, and
   above 100% they are quieter than before.
+- **CD metadata lookup repeats a failed request by itself.** If MusicBrainz is busy, does not answer or
+  sends an incomplete answer, `Ctrl+R` tries up to three times within about 20 seconds. The header shows
+  the attempt, for example `[MB 2/3...]`. A disc that MusicBrainz does not know is asked for only once.
 
 ### Fixed
 
@@ -24,6 +27,15 @@ accept the requested format.
   requested format. This affected versions 1.6.2 to 1.6.8. The setting is off by default.
 - In bit-perfect mode, the status line shows `=` only for 44.1 kHz files played at 100% volume without
   equalizer, ReplayGain or balance. In all other cases it shows what changes the audio, such as `-> dsp`.
+- A busy MusicBrainz server is no longer reported as `Disc not found`. The messages now distinguish an
+  unknown disc from a temporary failure.
+- Metadata is only applied to the disc it was requested for, also when the disc changes during the lookup.
+- Metadata that arrives after playback was stopped is kept. Previously, it was discarded when the CD was
+  played again.
+- A CD that is loaded again from `[Drives]` keeps its titles. Previously, `Ctrl+R` reported `same release
+  as before` and the tracks stayed untitled.
+- Discs with a track titled `error` are found.
+- Ejecting or changing a disc no longer waits for a lookup in progress.
 
 ### Notes
 
@@ -31,6 +43,7 @@ accept the requested format.
   70% becomes 49%. The volume of files is unchanged.
 - The spectrum display no longer depends on the volume during CD and radio playback, as with files.
 - Recordings and rips are not affected. They never contained the volume setting.
+- The daily log contains one `[mb]` line for each metadata request, with its result and duration.
 
 ### Limitations
 

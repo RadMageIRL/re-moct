@@ -89,14 +89,16 @@ static void hookUninit(ma_device* d) { g_out.open.erase(d); ma_device_uninit(d);
 
 // ── The drive, the radio station, HTTP ────────────────────────────────────────
 static constexpr int16_t LEVEL = 8192;                       // 0.25: room for a volume of 200%
+// Left says the place on the disc, one more in every sector; right is the constant level.
+static constexpr uint32_t DISC_SECTORS = 75 * 400;
 struct Disc final : core::ICdDevice {
     bool readToc(core::CdToc& t) override {
-        t.first = 1; t.last = 1; const uint32_t at[] = { 150, 150 + 75 * 60 };
+        t.first = 1; t.last = 1; const uint32_t at[] = { 150, 150 + DISC_SECTORS };
         for (int i = 0; i < 2; ++i) { auto& e = t.entries[(size_t)i]; e.track = i ? 0xAA : 1; e.msf[0] = (uint8_t)(at[i] / 4500); e.msf[1] = (uint8_t)(at[i] % 4500 / 75); e.msf[2] = (uint8_t)(at[i] % 75); }
         return true;
     }
     bool lastSessionFirstTrack(uint8_t& o) override { o = 1; return true; }
-    bool readRaw(uint32_t, uint32_t, bool, void* out, std::size_t size, std::size_t& got) override { auto* p = static_cast<int16_t*>(out); std::fill(p, p + size / 2, LEVEL); got = size; return true; }
+    bool readRaw(uint32_t lba, uint32_t, bool, void* out, std::size_t size, std::size_t& got) override { auto* p = static_cast<int16_t*>(out); for (std::size_t i = 0; i < size / 2; i += 2) { p[i] = (int16_t)(lba + i / 1176 + 1); p[i + 1] = LEVEL; } got = size; return true; }
     void setSpeed(uint16_t) override {}
     bool mediaPresent() override { return true; }
     std::string model() override { return "IMITATION DRIVE"; }
@@ -228,6 +230,24 @@ int main() {
       auto at = [](const std::vector<float>& w, size_t i, float vol) { return (int)std::lround(w[i * 2] * 32768.0f / vol); };
       const int first = at(x, 0, 1) - 1;                      // the count begins again after 30000
       CHECK(first >= 0 && at(y, 8191, 0.5f) == (first + 16383) % 30000 + 1 && at(z, 16383, 1) == (first + 32767) % 30000 + 1); a.stop(); }
+
+    // ── 5. A jump on a CD is as long as it says, counted from what is heard ──
+    { AudioManager a; a.setVolume(1.0f); g_out.clear(Answer::Exact); CHECK(a.openCD("F") && a.playCDTrack(1)); still(a);
+      // Seconds from the start of the track of the next sample. What miniaudio kept of the period before is passed by.
+      auto heard = [&] { pull(a, 1024); float x = 0; for (int i = 0; i < 4000 && x == 0; ++i) { x = pull(a, 64)[0]; if (x == 0) nap(1); } return (x * 32768.0 - 1) / 75.0; };
+      auto ahead = [&] { until([&] { return a.cd_source_.ringAvailable() > CDSource::RING_SECTORS * 1176 / 2; }); };   // the reader is as far in front as it gets
+      const double end = DISC_SECTORS / 75.0;
+      for (double from : { 0.0, 3.0, 60.4, 199.9, 390.0 }) for (double by : { 5.0, -5.0, 1.0, -1.0, 2.5, 30.0, -30.0, 120.0, -120.0 }) {
+          a.cd_source_.seekTo(from); heard(); ahead(); const double h = heard(), shown = a.cd_source_.positionSec();
+          if (std::fabs(h - shown) > 0.1) { ++g_fail; std::printf("FAIL at %.1f s: shown %.2f, heard %.2f\n", from, shown, h); }
+          ahead(); a.seekBy(by); const double to = heard(), want = std::clamp(h + by, 0.0, end);
+          if (std::fabs(to - want) > 0.12) { ++g_fail; std::printf("FAIL a jump of %+.1f s from %.2f lands at %.2f, expected %.2f\n", by, h, to, want); }
+      }
+      a.cd_source_.seekTo(100); double h = heard(); for (int i = 0; i < 10; ++i) { heard(); ahead(); a.seekBy(5); } double g = heard(); CHECK(within((float)(g - h), 50, 0.4f));   // ten in a row, and what is heard between them
+      for (int i = 0; i < 10; ++i) { heard(); ahead(); a.seekBy(-5); } CHECK(within((float)(heard() - h), 0, 0.7f));                                          // and back again
+      a.cd_source_.pause(true); g = a.cd_source_.positionSec(); nap(60); CHECK(a.cd_source_.positionSec() == g); a.seekBy(5); CHECK(within((float)(a.cd_source_.positionSec() - g), 5, 0.03f)); a.cd_source_.pause(false); CHECK(within((float)(heard() - g), 5, 0.12f));
+      a.seekBy(-1000); CHECK(heard() < 0.1); a.seekBy(1000); CHECK(heard() > end - 1.1);
+      a.stop(); }
 
     CHECK(g_out.open.empty());
     if (g_fail) { std::printf("audio_output_test: %d FAILURE(S)\n", g_fail); return 1; }

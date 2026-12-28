@@ -172,8 +172,8 @@ public:
     uint32_t readFrames(float* dst, uint32_t frame_count) override;
 
     // ── core::ISource (Phase 2 slice A) ─────────────────────────────────────
-    // Seekable, finite, device-backed. Position/duration are per current track,
-    // whole seconds widened to double per the interface.
+    // Seekable, finite, device-backed. Position/duration are per current track. The
+    // position is that of the last sample heard; the duration is in whole seconds.
     core::SourceCaps caps() const override {
         return { .seekable = true, .finite = true, .live = false };
     }
@@ -234,6 +234,8 @@ private:
     std::atomic<uint64_t>   ring_write_     { 0 };
     std::atomic<uint64_t>   ring_read_      { 0 };
     std::atomic<uint64_t>   ring_drop_      { 0 };
+    // Place on the disc (samples from LBA 0) minus position in the ring, since the last jump.
+    std::atomic<int64_t>    heard_origin_   { 0 };
     // A jump or a change of track is under way. The callback is silent, also while the
     // jump waits for a read of the drive to come back.
     std::atomic<bool>       flushing_       { false };
@@ -247,6 +249,7 @@ private:
     static int  lookupDriveOffset(const std::string& model);
 
     int  ringAvailable() const;                 // still to be heard
+    void heardFrom(uint32_t lba);               // after a jump: what the next sample in the ring is
     int  ringRoom() const;                      // may be written
     void dropRing();                            // only while no reader thread writes
     void ringWrite(const int16_t* data, int samples);

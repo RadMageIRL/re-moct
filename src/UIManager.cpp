@@ -6062,10 +6062,10 @@ void UIManager::drawProgress() {
         // ASCII "->" and "=", not an arrow glyph: this row is drawn with the
         // NARROW curses calls, which do not decode UTF-8 (the 1.6.1 fold work).
         const uint32_t out_rate = audio_.endpointMixRate();
-        if (audio_.bitPerfectActive()) {
-            rate += " =";                            // verified exact, nothing between
-        } else if (audio_.bitPerfectRequested() && audio_.dspActive()) {
+        if (audio_.bitPerfectRequested() && (audio_.dspActive() || audio_.volume() != 1.0f)) {
             rate += " -> dsp";                       // scaling: no claim can hold
+        } else if (audio_.bitPerfectActive() && track.sample_rate == 44100) {
+            rate += " =";                            // the device as asked; other rates were converted to 44.1 before
         } else if (out_rate > 0 && (int)out_rate != track.sample_rate) {
             rate += " -> " + std::to_string(out_rate / 1000);   // "44.1 kHz -> 48"
         }

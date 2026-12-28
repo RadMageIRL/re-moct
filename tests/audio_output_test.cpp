@@ -48,7 +48,7 @@ static int g_fail = 0;
 enum class Answer { Exact, Converts, RefusesExclusive, RefusesAll };
 static struct Output {
     Answer answer = Answer::Exact;
-    int exclusive = 0, shared = 0, starts = 0;
+    int exclusive = 0, shared = 0, starts = 0, refuse_start = 0;
     std::set<ma_device*> open;
     void clear(Answer a) { answer = a; exclusive = shared = starts = 0; }
 } g_out;
@@ -76,6 +76,7 @@ static ma_result hookStart(ma_device* d) {
     // somewhere else waits for ever at its first start: say so here instead of hanging.
     if (!g_out.open.count(d)) { std::printf("FAIL: a device is started at another address than it was opened at\n"); std::fflush(stdout); std::_Exit(1); }
     ++g_out.starts;
+    if (g_out.refuse_start > 0) { --g_out.refuse_start; return MA_DEVICE_NOT_STARTED; }
     return ma_device_start(d);
 }
 static void hookUninit(ma_device* d) { g_out.open.erase(d); ma_device_uninit(d); }
@@ -272,6 +273,26 @@ int main() {
         a.play(good); CHECK(until([&] { a.pollEvents(); return a.streamMode(); })); a.stop(); }
       { auto a = std::make_unique<AudioManager>(); dead(*a); a.reset(); CHECK(quick()); }                                          // the program ends
       { AudioManager a; dead(a); CHECK(a.openCD("F") && a.playCDTrack(1)); calm(a); CHECK(!a.streamMode() && !a.takeStreamFailed()); a.stop(); } }
+
+    // ── 7. The device of a station: opened while the connection is made, kept for the next one ──
+    { const char *silent = "http://silent.invalid/a", *good = "http://station.invalid/live";
+      auto on = [&](AudioManager& a) { return until([&] { a.pollEvents(); return a.streamMode(); }); };
+      { AudioManager a; std::atomic<int> woken{ 0 }; a.setWake([&] { ++woken; }); g_out.clear(Answer::Exact); g_opened = 0; a.play(silent); CHECK(until([] { return g_waiting == 1; })); a.pollEvents();
+        CHECK(g_out.open.size() == 1 && g_out.shared == 1 && g_out.starts == 0 && !a.streamMode() && a.state() != PlaybackState::Playing);      // open, and nothing sounds
+        for (int i = 0; i < 5; ++i) a.pollEvents();
+        CHECK(g_out.shared == 1); a.setDevice(nullptr); CHECK(g_out.open.empty());                             // another output is chosen meanwhile
+        a.play(good); CHECK(until([&] { return woken >= 1; })); CHECK(on(a)); CHECK(g_out.starts == 1 && g_out.open.size() == 1);
+        const int opened = g_out.shared; a.setVolume(0.5f); a.play(good); CHECK(on(a)); CHECK(g_out.shared == opened && g_out.starts == 2);   // the next station: the same device
+        still(a); CHECK(until([&] { return within(level(a), 0.125f, 1e-4f); })); a.setVolume(1.0f);
+        a.play(one); CHECK(g_out.open.size() == 1 && g_out.shared == opened + 1); a.play(good); CHECK(on(a)); CHECK(g_out.shared == opened + 2);   // a file has its own
+        a.play(silent); CHECK(until([] { return g_waiting == 1; })); a.pollEvents(); CHECK(ma_device_get_state(&a.device_) == ma_device_state_stopped);
+        a.stop(); CHECK(g_out.open.empty()); CHECK(until([&] { a.pollEvents(); return !a.streamConnecting(); })); CHECK(g_out.open.empty()); a.setWake({}); }
+      { AudioManager a; g_opened = 0; a.play(silent); CHECK(until([] { return g_waiting == 1; })); a.pollEvents(); g_cancel = true;                 // the station fails: the device goes
+        CHECK(until([&] { a.pollEvents(); return a.takeStreamFailed(); })); CHECK(g_out.open.empty() && a.state() == PlaybackState::Stopped); }
+      { AudioManager a; g_out.clear(Answer::RefusesAll); a.play(good); until([&] { a.pollEvents(); return !a.streamConnecting(); }); CHECK(!a.streamMode() && a.takeStreamFailed() && g_out.open.empty());   // no device at all
+        g_out.clear(Answer::Exact); a.play(good); CHECK(on(a)); CHECK(a.openCD("F") && a.playCDTrack(1)); CHECK(g_out.open.size() == 1); a.play(good); CHECK(on(a)); CHECK(g_out.open.size() == 1);
+        g_out.refuse_start = 1; a.play(good); CHECK(on(a)); CHECK(ma_device_get_state(&a.device_) == ma_device_state_started);                  // gone in the meantime: opened again
+        a.stop(); } }
 
     CHECK(g_out.open.empty());
     if (g_fail) { std::printf("audio_output_test: %d FAILURE(S)\n", g_fail); return 1; }

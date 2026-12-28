@@ -121,6 +121,9 @@ public:
     int copySamples(float* dst, int n) const;
 
     void pollEvents();
+    // Called on a worker thread when pollEvents() has something to do that should not wait for
+    // the next tick: a station is connected, or could not be. Set before playback begins.
+    void setWake(std::function<void()> f) { std::lock_guard<std::mutex> lk(wake_mtx_); wake_ = std::move(f); }
     void setTrackEndCallback(TrackEndCallback cb)    { on_track_end_    = std::move(cb); }
     void setPreloadNextCallback(TrackEndCallback cb) { on_preload_next_ = std::move(cb); }
     void signalTrackEnd() { track_ended_flag_.store(true); }
@@ -255,6 +258,12 @@ private:
     std::unique_ptr<LocalFileSource> file_src_;
     ma_device   device_  {};
     bool device_initialised_  = false;
+    // Radio and CD play through a device of one kind: stereo, f32, 44.1 kHz, shared. For a
+    // station it is opened while the connection is made, and kept when another one follows.
+    bool live_device_         = false;    // device_ is of that kind
+    bool live_device_tried_   = false;    // for the station that is being connected to
+    bool openLiveDevice();                // opened, not started
+    void startLiveDevice();
 
     // Init the ma_device_ for CD playback (44100Hz stereo f32, Red Book). Returns
     // false on ma_device_init failure. Extracted from openCD() (Slice 3) so the
@@ -365,6 +374,8 @@ private:
     std::atomic<uint64_t>      stream_connect_gen_  { 0 };     // bumped by every playback start
     std::atomic<bool>          stream_just_connected_{ false };// UI toast latch
     std::atomic<bool>          stream_just_failed_   { false };// UI toast latch
+    std::mutex                 wake_mtx_;
+    std::function<void()>      wake_;                          // guarded; see setWake
     std::mutex                 stream_connect_mtx_;            // guards the strings + flags below
     std::string                stream_connect_url_;            // url the worker is opening
     bool                       stream_connect_ok_ = false;     // worker result
@@ -452,7 +463,7 @@ private:
     mutable std::atomic<uint32_t> endpoint_rate_ { 0 };   // cache; 0 = not yet queried
     int          selected_device_idx_ = -1;  // -1 = default
 
-    void teardown();
+    void teardown(bool keep_live_device = false);
     bool initDevice();
 
     static void maDataCallback(ma_device*, void*, const void*, ma_uint32);

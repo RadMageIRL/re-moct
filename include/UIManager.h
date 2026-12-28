@@ -2,6 +2,7 @@
 #include <utility>
 #include <memory>
 namespace cue { struct Album; }   // CueResolve.h; the browser holds one by pointer
+#include "InputWait.h"
 #include "StandIn.h"
 #include "TextInput.h"
 #include "CursesSeam.h"
@@ -122,7 +123,9 @@ private:
     std::unique_ptr<StandIn> stand_in_;   // Linux, while run() runs; null = nobody
     void show();                       // doupdate()
     void show(WINDOW* w);              // wrefresh(w)
-    int  readKey();                    // getch()
+    static constexpr int kTickMs = 80;
+    InputWait input_wait_;
+    int  readKey();                    // a key, or ERR after kTickMs or when another thread wakes the loop
     // updateScrobbler tail: publish now-playing to the OS on a real change
     // (the resolved Discord-feed values, reused - no second assembler).
     void publishMedia(const std::string& artist, const std::string& track,
@@ -926,7 +929,7 @@ private:
 
     // [THEME:name] tag on the cwd line, shown on a theme switch (Ctrl+T / F8):
     // bold, then dimmed near the end, gone after ~10s. Counts ~80ms loop ticks
-    // (timeout(80)). Initialised past the timeout so it is hidden at startup.
+    // (kTickMs). Initialised past the timeout so it is hidden at startup.
     int         theme_tag_ticks_ = 125;
 
     // Cmdline status line (both platforms). On Linux it is also the toast echo

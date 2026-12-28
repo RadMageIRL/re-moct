@@ -66,7 +66,7 @@
 // Version tag shown in the status line and About panel, single-sourced in Version.h.
 static const char* const kVersionTag = REMOCT_VERSION_TAG;
 
-// [THEME:name] cwd-line tag lifetime, in ~80ms loop ticks (timeout(80)):
+// [THEME:name] cwd-line tag lifetime, in ~80ms loop ticks (kTickMs):
 // bold up to the fade point, dimmed after it, removed at the end (~10s).
 static constexpr int kThemeTagFadeTick = 106;   // ~8.5s: bold -> dim
 static constexpr int kThemeTagGoneTick = 125;   // ~10s : removed
@@ -394,7 +394,7 @@ UIManager::UIManager(PlaylistManager& playlist, AudioManager& audio, CdDeck& dec
 #endif
     keypad(stdscr, TRUE);
     curs_set(0);
-    timeout(80);
+    timeout(0);              // readKey() does the waiting
 #ifndef PDCURSES
     // ncurses waits ESCDELAY ms (default 1000!) after a lone ESC to disambiguate
     // it from an escape sequence (arrows / function keys are ESC-prefixed). That
@@ -1826,16 +1826,24 @@ void UIManager::playbackHeldUp() {
 // Every write to the terminal, and the read of a key, which can write as well.
 void UIManager::show()          { StandIn::Away a(stand_in_.get()); doupdate(); }
 void UIManager::show(WINDOW* w) { StandIn::Away a(stand_in_.get()); wrefresh(w); }
-int  UIManager::readKey()       { StandIn::Away a(stand_in_.get()); return getch(); }
+int  UIManager::readKey() {
+    StandIn::Away a(stand_in_.get());
+    const int ch = keyOrWake(input_wait_, kTickMs, ERR, [] { return getch(); });
+#ifdef _WIN32
+    if (ch == ERR) napms(1);     // what blinks is only drawn in here (PDC_napms)
+#endif
+    return ch;
+}
 
 void UIManager::run() {
     last_playlist_current_for_sync_ = (int)playlist_.current();
     // Directory watch - poll every ~2s for changes
     constexpr int DIR_POLL_INTERVAL = 25;
+    audio_.setWake([this] { input_wait_.wake(); });
     try { dir_mtime_ = fs::last_write_time(current_dir_); } catch (...) {}
 
 #ifndef _WIN32
-    // Longer than getch()'s own 80 ms by far, so in ordinary use it never runs.
+    // Longer than readKey()'s own 80 ms by far, so in ordinary use it never runs.
     // Not on Windows: the program paints its own window there and is not held up.
     stand_in_ = std::make_unique<StandIn>([this] { playbackHeldUp(); },
                                           StandIn::ms(400), StandIn::ms(80));
@@ -2366,6 +2374,7 @@ void UIManager::run() {
         tickFrame();
     }
     stand_in_.reset();
+    audio_.setWake({});
 }
 
 // wingui-move-repaint: one frame of the main loop's post-input body - advance the

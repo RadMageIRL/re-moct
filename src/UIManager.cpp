@@ -6706,6 +6706,7 @@ void UIManager::drainEngineNotices() {
             case services::Notice::Kind::PlaylistsNotSaved:
                 showTrackToast("The playlists could not be saved", n.text, "");
                 break;
+            case services::Notice::Kind::AtStart: sayAtStart(n.text); break;
             case services::Notice::Kind::SleepTimerFired:
             case services::Notice::Kind::PlaylistLoaded:
                 redraw_needed_.store(true);

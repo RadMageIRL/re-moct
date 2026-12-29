@@ -315,6 +315,9 @@ static void everybodyOnce(World& w) {
     int na = 0, nb = 0, nl = 0; for (int i = 0; i < 40; ++i) { a->pump(); b->pump(); nap(15); na += fired(a->takeNotices()); nb += fired(b->takeNotices()); Engine::Guard g(*w.engine); nl += fired(w.local->takeNotices()); }
     CHECK(na == 1 && nb == 1 && nl == 1);
     auto late = w.attach(); CHECK(late != nullptr); if (late) { for (int i = 0; i < 5; ++i) { late->pump(); nap(10); } CHECK(late->takeNotices().empty()); }      // what was before it came is not told to it
+    // What nobody could be told when the engine began: the next one that comes, and only that one.
+    { { Engine::Guard g(*w.engine); w.engine->say_at_start = "from the start"; } auto first = w.attach(), second = w.attach(); CHECK(first && second); if (!first || !second) return; const auto x = first->takeNotices();
+      CHECK(x.size() == 1 && x[0].kind == services::Notice::Kind::AtStart && x[0].text == "from the start" && second->takeNotices().empty()); first.reset(); second.reset(); for (int i = 0; i < 100 && w.server->clients() > 3; ++i) nap(10); }
     b->command(Cmd::SetVolume, 0.0); a->pump(); nap(20); a->pump(); nap(20); a->pump(); CHECK(a->volume() == 0.0f && a->clients() == 3);
 }
 

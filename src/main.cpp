@@ -513,6 +513,7 @@ int main(int argc, char* argv[]) {
         Playlists& lists = engine.lists();
         const plstart::Started started = plstart::open(lists, config, engine.deck());
         if (!started.say.empty()) Log::write("lists", started.say);
+        if (daemon_mode) engine.say_at_start = started.say;
 
         // ── The playback engine (experimental-detachengine, step B2a) ──────
         // What plays when a track ends, and the arming of the next track, are the

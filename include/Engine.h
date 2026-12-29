@@ -144,6 +144,9 @@ public:
     // spectrum. The caller holds the lock.
     PlayerState playerState();
     int copySamples(float* dst, int n) { return audio_.copySamples(dst, n); }
+    // Something from the start of an engine with no UI, for the first interface that comes.
+    std::string say_at_start;
+
     // The settings file (set by the program): its number, which moves when anybody
     // wrote it; somebody else wrote it; write what is unwritten now.
     std::function<std::uint64_t()> settings_revision;

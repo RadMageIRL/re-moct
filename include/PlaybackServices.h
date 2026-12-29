@@ -94,7 +94,8 @@ struct Notice {
         CdMissing,                  // a CD track of the playlist was asked for and its disc is in no drive. text: the album, if it is known. text2: the entry
         CdSwapped,                  // another disc is in the drive than the loaded one; it is the loaded one now. text: the drive
         PlaylistsNotSaved,          // the playlists could not be written to disk; it is tried again. text: why
-        Last = PlaylistsNotSaved,   // (the highest number: a client knows none above it)
+        AtStart,                    // from before anybody was attached; told once, to the first interface that comes. text
+        Last = AtStart,   // (the highest number: a client knows none above it)
     };
     Kind        kind;
     std::string text;               // free for the kind's own use (TrackCounted: the title)

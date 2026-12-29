@@ -341,8 +341,11 @@ void EngineServer::ask(const std::shared_ptr<Client>& c, playerwire::Ask& a) {
             Engine::Guard g(engine_);
             if (a.cover && engine_.cover_wanted) engine_.cover_wanted();
             st = engine_.playerState();
-            // What happened before it came is not told to it.
-            if (!c->had_frame) { c->had_frame = true; c->notices = engine_.services().noticeCount(); }
+            // What happened before it came is not told to it, but for what nobody could be told at the start.
+            if (!c->had_frame) {
+                c->had_frame = true; c->notices = engine_.services().noticeCount();
+                if (!engine_.say_at_start.empty()) { notices.push_back({ services::Notice::Kind::AtStart, engine_.say_at_start, "", "" }); engine_.say_at_start.clear(); }
+            }
             else notices = engine_.services().noticesSince(c->notices);
             if (a.viz) n = engine_.copySamples(x.data(), kVizSamples);
         }

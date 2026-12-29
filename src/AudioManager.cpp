@@ -200,7 +200,7 @@ bool AudioManager::play(const std::string& path) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     // Starting a file supersedes any in-flight stream connect (its result will be
     // discarded rather than clobbering this playback).
-    stream_connect_gen_.fetch_add(1);
+    giveUpConnect();
     // Exit stream mode if switching to file playback (clear the flag first so the
     // audio callback stops entering the stream branch, then join the producer).
     if (stream_mode_.load()) {
@@ -537,6 +537,7 @@ void AudioManager::togglePause() {
 
 void AudioManager::stop() {
     std::lock_guard<std::mutex> lock(state_mutex_);
+    giveUpConnect();             // a station that is still connecting must not begin after a stop
     if (cd_mode_.load()) {
         cd_source_.stop();
         cd_source_.close();
@@ -1297,6 +1298,7 @@ void AudioManager::resetEq() {
 // ─── CD Audio mode ────────────────────────────────────────────────────────────
 bool AudioManager::openCD(const std::string& drive_letter) {
     std::lock_guard<std::mutex> lock(state_mutex_);
+    giveUpConnect();
     // Exit stream mode if active before entering CD mode.
     if (stream_mode_.load()) {
         stream_mode_.store(false);
@@ -1361,6 +1363,14 @@ void AudioManager::closeCD() {
         ma_device_uninit(&device_);
         device_initialised_ = false;
     }
+}
+
+// Something else is wanted than the station that is being connected to: its result will be
+// discarded, and a station that waited behind it is forgotten. Caller holds state_mutex_.
+void AudioManager::giveUpConnect() {
+    stream_connect_gen_.fetch_add(1);
+    std::lock_guard<std::mutex> lk(stream_connect_mtx_);
+    stream_pending_has_ = false;
 }
 
 // Non-blocking radio start. If a connect is already running, remember the latest
@@ -1498,7 +1508,7 @@ void AudioManager::pollStreamConnect() {
 
 bool AudioManager::playCDTrack(int track_number) {
     if (!cd_mode_.load() || !cd_source_.isOpen()) return false;
-    stream_connect_gen_.fetch_add(1);   // supersede any in-flight stream connect
+    giveUpConnect();   // supersede any in-flight stream connect
     bool ok = cd_source_.playTrack(track_number);
     if (ok) {
         state_.store(PlaybackState::Playing);   // viz / BPM / UI gate on state_

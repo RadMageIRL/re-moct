@@ -365,6 +365,7 @@ private:
     bool                       stream_pending_has_ = false;
     std::thread                stream_connect_thread_;
     void startStreamConnectLocked(const std::string& url);     // state_mutex_ must be held
+    void giveUpConnect();                                      // state_mutex_ must be held
     void pollStreamConnect();                                  // main thread; from pollEvents
     std::atomic<bool>          replaygain_enabled_ { false };
     std::atomic<float>         replaygain_gain_    { 1.0f };

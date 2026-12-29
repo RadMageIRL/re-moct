@@ -105,7 +105,13 @@ struct Disc final : core::ICdDevice {
 };
 struct Drives final : core::ICdIo { std::unique_ptr<core::ICdDevice> open(const std::string&) override { return std::make_unique<Disc>(); } };
 struct NoHttp final : core::IHttp { core::HttpResponse fetch(const core::HttpRequest&) override { return {}; } };
-static int32_t yes(void*, const char*) { return 0; }
+// "slow" in the address: the station answers when the test lets it.
+static std::atomic<bool> g_answer{ false }; static std::atomic<int> g_opened{ 0 }, g_waiting{ 0 };
+static int32_t tune(void*, const char* url) {
+    ++g_opened; if (std::string(url).find("slow") == std::string::npos) return 0;
+    ++g_waiting; for (int i = 0; i < 20000 && !g_answer; i += 5) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    --g_waiting; return 0;
+}
 static uint32_t station(void*, float* d, uint32_t n) { std::fill(d, d + n * 2, LEVEL / 32768.0f); return n; }
 namespace core {
 ICdIo& cdio() { static Drives d; return d; }
@@ -115,7 +121,7 @@ std::unique_ptr<LoadedPlugin> loadPlugin(const std::string&, PluginLoad* out, IP
     static RemoctPlugin p {}; static int self;
     p.abi_version = REMOCT_ABI_VERSION; p.struct_size = (uint32_t)sizeof p; p.name = "station";
     p.create = [](const RemoctHostServices*, void*) -> void* { return &self; }; p.destroy = [](void*) {};
-    p.open = yes; p.read_frames = station; p.close = [](void*) {};
+    p.open = tune; p.read_frames = station; p.close = [](void*) {};
     p.set_paused = [](void*, int32_t) {}; p.is_buffering = [](void*) -> int32_t { return 0; };
     p.position_sec = [](void*) { return 0.0; }; p.set_config = [](void*, const char*, const char*) {};
     if (out) *out = PluginLoad::Ok;
@@ -249,6 +255,19 @@ int main() {
       a.cd_source_.pause(true); g = a.cd_source_.positionSec(); nap(60); CHECK(a.cd_source_.positionSec() == g); a.seekBy(5); CHECK(within((float)(a.cd_source_.positionSec() - g), 5, 0.03f)); a.cd_source_.pause(false); CHECK(within((float)(heard() - g), 5, 0.12f));
       a.seekBy(-1000); CHECK(heard() < 0.1); a.seekBy(1000); CHECK(heard() > end - 1.1 || a.cd_source_.positionSec() > end - 1.1);
       a.stop(); }
+
+    // ── 6. A station that answers late replaces nothing that was started meanwhile ──
+    { const char *slow = "http://slow.invalid/a", *good = "http://station.invalid/live"; g_out.clear(Answer::Exact);
+      auto begin = [&](AudioManager& a) { g_answer = false; g_opened = 0; a.takeStreamFailed(); a.takeStreamConnected(); a.play(slow); CHECK(until([] { return g_waiting == 1; })); };
+      auto late  = [&](AudioManager& a) { g_answer = true; CHECK(until([&] { a.pollEvents(); return !a.streamConnecting(); })); for (int i = 0; i < 20; ++i) { a.pollEvents(); nap(5); } };
+      auto file  = [&](AudioManager& a) { return !a.streamMode() && a.state() == PlaybackState::Playing && a.currentTrack().path == one && !a.takeStreamConnected() && !a.takeStreamFailed(); };
+      { AudioManager a; begin(a); CHECK(a.play(one)); late(a); CHECK(file(a) && g_opened == 1);                       // a file after the station
+        begin(a); a.play(good); CHECK(a.play(one)); late(a); CHECK(file(a) && g_opened == 1);                         // a second station had been waiting behind the first
+        begin(a); a.stop(); late(a); CHECK(!a.streamMode() && a.state() == PlaybackState::Stopped && g_opened == 1);  // stopped before it answered
+        CHECK(g_out.open.empty());
+        begin(a); CHECK(a.openCD("F") && a.playCDTrack(1)); late(a); CHECK(a.cdMode() && !a.streamMode() && a.state() == PlaybackState::Playing);
+        begin(a); a.play(one); a.play(good); g_answer = true; CHECK(until([&] { a.pollEvents(); return a.streamMode(); })); CHECK(g_opened == 2);   // what was chosen last is what plays
+        a.stop(); } }
 
     CHECK(g_out.open.empty());
     if (g_fail) { std::printf("audio_output_test: %d FAILURE(S)\n", g_fail); return 1; }

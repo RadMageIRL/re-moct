@@ -429,7 +429,9 @@ ones there. The sound comes out of the computer RE-MOCT runs on.
   Choose a Nerd Font in its profile.
 - **PuTTY** reports itself as `xterm`. Enter `xterm-256color` under Connection > Data >
   Terminal-type string, and choose a Nerd Font. If borders appear as letters, turn on
-  "Enable VT100 line drawing even in UTF-8 mode" in the Translation panel. Its colors can
+  "Enable VT100 line drawing even in UTF-8 mode" in the Translation panel. Leave "The
+  Function keys and keypad" in the Keyboard panel at its default; "SCO" and "VT100+" do not
+  work with all function keys. Its colors can
   still differ; Windows Terminal is the better choice.
 
 ### Both platforms

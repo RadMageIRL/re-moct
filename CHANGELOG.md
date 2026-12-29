@@ -5,6 +5,41 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.10] - Unreleased
+
+Maintenance release. Corrects keys over PuTTY, `screen` and `tmux` that triggered other shortcuts, CD
+seeking, and two radio faults.
+
+### Fixed
+
+- **A key that the terminal type does not describe no longer triggers shortcuts.** RE-MOCT read each
+  character of such a key as a shortcut. This affected, for example, `Ctrl+Right` over PuTTY and in
+  `screen`, which cleared the playlist and stopped playback. These keys now do nothing.
+- **`Home` and `End` work over PuTTY.** Previously, they moved the playback position back, as did
+  `Ctrl+Left`.
+- **`F2` and `F3` work over PuTTY with its default keyboard settings.** Previously, the keys `F1` to `F4`
+  closed a pane, moved the playback position back or reloaded the theme. The PuTTY settings "Linux",
+  "VT400", "Xterm R6" and "Xterm 216+" also work.
+- `Alt` with a letter acts as `Esc` only. Previously, the letter also triggered its shortcut, and `Alt+C`
+  cleared the playlist.
+- A CD seek moves by the distance shown. Previously, it went up to 1.6 seconds too far forward, and the
+  position display was ahead of the audio by the same amount.
+- Seeking on a CD, or starting another CD track, silences the previous position immediately. Previously,
+  it could be heard until the drive had finished its current read, and occasionally up to 2.7 seconds of
+  it followed.
+- When a drive returns less audio than requested during CD playback, the missing part is played as silence.
+  Previously, audio from an earlier read could be repeated.
+- A station that connects late no longer replaces a file or CD that was started in the meantime, and no
+  longer starts after playback was stopped.
+- On Windows, a radio segment that was cut off during the transfer is requested again. Previously, the
+  part that had arrived was taken for the whole segment.
+
+### Limitations
+
+- With the PuTTY setting "SCO" the function keys have no effect, and with "VT100+" only `F1` to `F4` do.
+  Their other sequences have a different meaning in other terminals.
+- The ARM packages of this version are tested in emulation only. 1.6.8 was tested on a Raspberry Pi 4.
+
 ## [1.6.9] - 2026-12-28
 
 Maintenance release. Corrects the volume of CD and radio playback, CD metadata lookup, the BPM of CDs,

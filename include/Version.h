@@ -9,7 +9,7 @@
 //
 // This is the copyright/product version only. The plugin C-ABI version
 // (REMOCT_ABI_VERSION in include/core/remoct_plugin.h) is deliberately separate.
-#define REMOCT_VERSION "1.6.9"
+#define REMOCT_VERSION "1.6.10"
 
 // What the user sees in the title bar, in --version and on the About screen, for
 // example "v1.6.8-linux-arm64". Network requests and tags carry the version alone.

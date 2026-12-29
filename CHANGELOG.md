@@ -28,6 +28,11 @@ Adds several playlists that are kept between sessions.
   replaces the previous one.
 - When a playlist is emptied, playback stops only if it is the playing one.
 
+### Fixed
+
+- Choosing a position on a CD in the media controls of the desktop goes to that position. Previously, the
+  jump was measured from the position in the last file and ended in the wrong place.
+
 ### Notes
 
 - At the first start, the existing playlist becomes the first one. A copy of the settings is saved beside

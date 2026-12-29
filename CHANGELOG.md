@@ -137,12 +137,11 @@ Corrects the function keys over PuTTY.
 
 ### Fixed
 
-- **`F1` to `F4` work over PuTTY with its default keyboard settings.** Previously, RE-MOCT read each of
-  these keys as `Esc`, `[`, two digits and `~`. `F2`, for example, closed a pane, moved the playback
-  position back and reloaded the theme. `F3`, `F4` and `Shift` with `F3` to `F10` were affected in the
-  same way.
-- The function keys also work with the PuTTY settings "Linux", "VT400", "Xterm R6" and "Xterm 216",
-  regardless of the terminal type.
+- **`F2`, `F3` and `F4` work over PuTTY with its default keyboard settings.** Previously, RE-MOCT read
+  each of them as `Esc`, `[`, two digits and `~`, which closed a pane, moved the playback position back
+  and reloaded the theme.
+- `F1` and `Shift` with `F3` to `F10` have no function in RE-MOCT, and no longer do this either.
+- The function keys also work with the PuTTY settings "Linux", "VT400", "Xterm R6" and "Xterm 216+".
 
 ### Limitations
 

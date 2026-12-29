@@ -270,6 +270,38 @@ int main() {
         stopServer(lis, server);
     }
 
+    // ---- (D) a connection that is cut before the announced length is there ----
+    {
+        Listener lis; CHECK(lis.openLocal());
+        std::thread server([&] {
+            for (;;) {
+                SockT c = ::accept(lis.sock, nullptr, nullptr);
+                if (c == kBadSock) break;
+                capSocketWaits(c);
+                std::string q; char b[1024]; int n = 0;
+                while (q.find("\r\n\r\n") == std::string::npos && (n = (int)::recv(c, b, sizeof b, 0)) > 0) q.append(b, (size_t)n);
+                const bool open_end = q.find("/open") != std::string::npos;       // no length: the end of the connection is the end
+                const std::string head = std::string("HTTP/1.1 200 OK\r\n") + (open_end ? "" : "Content-Length: 40000\r\n") + "Connection: close\r\n\r\n";
+                const int size = q.find("/whole") != std::string::npos ? 40000 : 20000;
+                sendAll(c, head.data(), (int)head.size()); sendAll(c, std::string((size_t)size, 'a').data(), size);
+                closeSock(c);
+            }
+        });
+        core::HttpSessionConfig cfg; cfg.timeout_ms = 8000;
+        auto session = http.openSession(cfg);
+        for (int one_shot = 0; one_shot < 2; ++one_shot) {
+            auto get = [&](const char* what) {
+                core::HttpRequest req; req.url = "http://127.0.0.1:" + std::to_string(lis.port) + what;
+                return one_shot ? http.fetch(req) : session->fetch(req);
+            };
+            auto res = get("/whole"); CHECK(res.ok && !res.read_error && res.body.size() == 40000);
+            res = get("/cut");        CHECK(res.read_error && res.body.size() <= 20000);
+            res = get("/open");       CHECK(res.ok && !res.read_error && res.body.size() == 20000);
+        }
+        session.reset();
+        stopServer(lis, server);
+    }
+
     cleanupNet();
     if (!g_fail) std::printf("ALL PASS\n");
     return g_fail ? 1 : 0;

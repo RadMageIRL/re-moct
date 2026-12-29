@@ -73,6 +73,12 @@ long queryStatus(HINTERNET h) {
     return 0;
 }
 
+// The length the server has announced; 0 when it has not.
+unsigned long long queryLength(HINTERNET h) {
+    wchar_t v[32]; DWORD len = sizeof v, idx = 0;
+    return HttpQueryInfoW(h, HTTP_QUERY_CONTENT_LENGTH, v, &len, &idx) ? wcstoull(v, nullptr, 10) : 0;
+}
+
 std::string queryFinalUrl(HINTERNET h) {
     wchar_t fu[INTERNET_MAX_URL_LENGTH];
     DWORD ful = INTERNET_MAX_URL_LENGTH;
@@ -97,7 +103,10 @@ void readBody(HINTERNET h, const core::HttpRequest& req, core::HttpResponse& res
             res.read_error = true;   // transport error mid-body (hlsHttpGet gates on this;
             break;                   // the one-shot sites keep the partial, as before)
         }
-        if (bytes == 0) break;       // clean EOF
+        if (bytes == 0) {            // the end, and for WinINet also a connection that was cut
+            if (req.method != "HEAD" && res.body.size() < queryLength(h)) res.read_error = true;
+            break;
+        }
         res.body.append(buf, bytes);
         if (req.max_body && res.body.size() > req.max_body) {
             res.truncated = true;    // matches the old ">cap -> break" behavior

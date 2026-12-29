@@ -8,6 +8,7 @@
 #include "CursesSeam.h"
 
 #include "UIManager.h"
+#include "FunctionKeys.h"
 #include "CoverArt.h"
 #include "PortUtil.h"   // port::exeDir - locate a bundled wingui font beside the exe
 #include "BrowserPins.h" // the one pinned-row order, shared by refreshDir and the sort
@@ -403,6 +404,7 @@ UIManager::UIManager(PlaylistManager& playlist, AudioManager& audio, CdDeck& dec
     // imperceptible yet still catches a multibyte sequence on a slow link. PDCurses
     // reads discrete key events (no ESC ambiguity), so this is ncurses-only.
     set_escdelay(25);
+    fnkeys::define();        // F1 to F4 as PuTTY sends them
 #endif
     initColours();
     getmaxyx(stdscr, screen_rows_, screen_cols_);

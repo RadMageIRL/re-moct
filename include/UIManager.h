@@ -1,5 +1,6 @@
 #pragma once
 #include "StandIn.h"
+#include "TerminalKeys.h"
 #include "TextInput.h"
 #include "CursesSeam.h"
 #include <algorithm>
@@ -118,7 +119,10 @@ private:
     std::unique_ptr<StandIn> stand_in_;   // Linux, while run() runs; null = nobody
     void show();                       // doupdate()
     void show(WINDOW* w);              // wrefresh(w)
-    int  readKey();                    // getch()
+#ifndef PDCURSES
+    termkeys::Reader term_keys_;
+#endif
+    int  readKey();                    // a key, or ERR after 80 ms
     // updateScrobbler tail: publish now-playing to the OS on a real change
     // (the resolved Discord-feed values, reused - no second assembler).
     void publishMedia(const std::string& artist, const std::string& track,

@@ -1349,6 +1349,17 @@ if(NOT WIN32 OR TARGET pdcurses_wingui)
     add_test(NAME width_table_test COMMAND width_table_test)
 endif()
 
+# The keys as terminals send them, PuTTY's among them. PDCursesMod gets keys
+# from Windows and has no sequences.
+if(UNIX)
+    add_executable(terminal_keys_test terminal_keys_test.cpp)
+    target_include_directories(terminal_keys_test PRIVATE
+        ${CMAKE_SOURCE_DIR}/include /usr/include/ncursesw)
+    target_link_libraries(terminal_keys_test PRIVATE ${NCURSESW_LIB})
+    add_test(NAME terminal_keys_test COMMAND terminal_keys_test)
+    set_tests_properties(terminal_keys_test PROPERTIES TIMEOUT 120)
+endif()
+
 # Typing into the tag editor, the input bar and the searches, and saving tags.
 add_executable(text_input_test text_input_test.cpp)
 target_include_directories(text_input_test PRIVATE

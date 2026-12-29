@@ -397,6 +397,7 @@ UIManager::UIManager(PlaylistManager& playlist, AudioManager& audio,
     // imperceptible yet still catches a multibyte sequence on a slow link. PDCurses
     // reads discrete key events (no ESC ambiguity), so this is ncurses-only.
     set_escdelay(25);
+    termkeys::define();      // F1 to F4, Home, End and arrows as PuTTY sends them
 #endif
     initColours();
     getmaxyx(stdscr, screen_rows_, screen_cols_);
@@ -1557,7 +1558,23 @@ void UIManager::playbackHeldUp() {
 // Every write to the terminal, and the read of a key, which can write as well.
 void UIManager::show()          { StandIn::Away a(stand_in_.get()); doupdate(); }
 void UIManager::show(WINDOW* w) { StandIn::Away a(stand_in_.get()); wrefresh(w); }
-int  UIManager::readKey()       { StandIn::Away a(stand_in_.get()); return getch(); }
+int  UIManager::readKey() {
+    StandIn::Away a(stand_in_.get());
+#ifdef PDCURSES
+    return getch();
+#else
+    // The first wait is the loop's own (timeout(80)), those inside a sequence are short.
+    bool first = true;
+    const auto next = [&first](int ms) {
+        if (!first) timeout(ms);
+        first = false;
+        const int c = getch();
+        timeout(80);
+        return c;
+    };
+    return term_keys_.read(next, ERR);
+#endif
+}
 
 void UIManager::run() {
     last_playlist_current_for_sync_ = (int)playlist_.current();

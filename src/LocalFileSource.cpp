@@ -221,6 +221,7 @@ bool LocalFileSource::open(const std::string& path) {
     }
     path_  = path;
     ready_ = true;
+    publishCursor();
     return true;
 }
 
@@ -229,6 +230,7 @@ void LocalFileSource::close() {
         ma_decoder_uninit(&decoder_);
         std::memset(&decoder_, 0, sizeof(decoder_));
         ready_ = false;
+        cursor_.store(0, std::memory_order_relaxed);
     }
 }
 
@@ -236,19 +238,26 @@ uint32_t LocalFileSource::readFrames(float* dst, uint32_t frame_count) {
     if (!ready_) return 0;
     ma_uint64 got = 0;
     ma_decoder_read_pcm_frames(&decoder_, dst, frame_count, &got);
+    publishCursor();
     return (uint32_t)got;
+}
+
+// Called by the thread that decodes, after every read and seek. Everyone else reads the copy:
+// the decoder's own count is no atomic.
+void LocalFileSource::publishCursor() {
+    ma_uint64 c = 0;
+    if (ma_decoder_get_cursor_in_pcm_frames(&decoder_, &c) == MA_SUCCESS) cursor_.store(c, std::memory_order_relaxed);
 }
 
 double LocalFileSource::positionSec() const {
     if (!ready_ || decoder_.outputSampleRate == 0) return 0.0;
-    ma_uint64 cursor = 0;
-    ma_decoder_get_cursor_in_pcm_frames(const_cast<ma_decoder*>(&decoder_), &cursor);
-    return (double)cursor / (double)decoder_.outputSampleRate;
+    return (double)cursor_.load(std::memory_order_relaxed) / (double)decoder_.outputSampleRate;
 }
 
 void LocalFileSource::seekToFrame(uint64_t frame) {
     if (!ready_) return;
     ma_decoder_seek_to_pcm_frame(&decoder_, (ma_uint64)frame);
+    publishCursor();
 }
 
 bool LocalFileSource::seekTo(double seconds) {
@@ -279,5 +288,6 @@ bool LocalFileSource::seekTo(double seconds) {
             to_skip -= got;
         }
     }
+    publishCursor();
     return true;
 }

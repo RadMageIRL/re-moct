@@ -15,9 +15,9 @@
 //     are the fences) - EXCEPT seekToFrame(0), which the audio thread calls on
 //     the repeat-one path exactly as the baseline seeked decoder_ there.
 //   - readFrames()/positionSec() are called from the audio callback;
-//     positionSec() is also read from the UI thread (the baseline's latent
-//     cursor race, unchanged in kind - see AudioManager's retirement scheme,
-//     which guarantees the raced dereference always hits a live object).
+//     positionSec() is also read from other threads: it takes a count that the
+//     reading thread publishes, never the decoder's own. AudioManager's
+//     retirement scheme keeps the object alive for it.
 //
 // File-specific surface (open/info/path/channels/sampleRate/seekToFrame) is
 // deliberately NOT part of core::ISource - the approved open()/metadata
@@ -27,6 +27,7 @@
 #include "TrackInfo.h"
 #include "miniaudio.h"   // declarations only - MINIAUDIO_IMPLEMENTATION lives in AudioManager.cpp
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -69,6 +70,8 @@ public:
 
 private:
     ma_decoder  decoder_ {};
+    std::atomic<uint64_t> cursor_ { 0 };   // the decoder's position, for other threads
+    void        publishCursor();
     bool        ready_ = false;
     TrackInfo   info_;
     std::string path_;

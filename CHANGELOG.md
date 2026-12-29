@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.6.10] - Unreleased
 
 Maintenance release. Corrects keys over PuTTY, `screen` and `tmux` that triggered other shortcuts, CD
-seeking, and two radio faults.
+seeking, two radio faults, and faults at the change from one track to the next.
 
 ### Fixed
 
@@ -35,6 +35,12 @@ seeking, and two radio faults.
   longer starts after playback was stopped.
 - On Windows, a radio segment that was cut off during the transfer is requested again. Previously, the
   part that had arrived was taken for the whole segment.
+- **Changing the playlist or the queue at the moment of a track change is safe.** Previously, the prepared
+  track could be released while it was still being read, which could end the program or leave playback
+  silent.
+- Two changes to the equalizer in quick succession both take effect. Previously, the second could be ignored
+  until the next change.
+- The playback position and the samples for the spectrum are passed between threads safely.
 
 ### Limitations
 

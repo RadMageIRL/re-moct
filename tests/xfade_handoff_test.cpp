@@ -9,7 +9,7 @@
 //   2. crossfade handoff: trigger window (dur - pos <= crossfade_secs), two
 //      decoders mixed in one callback, isCrossfading() visible to the UI,
 //      completion -> swap -> preload_next flag (NOT track_ended)
-//   3. clearNext() mid-crossfade: the teardownNext device-stop branch - the
+//   3. clearNext() mid-crossfade: teardownNext waits for the callback that runs - the
 //      in-flight next_decoder_ read must be quiesced before the free, playback
 //      of the outgoing track continues to its natural end, no swap installed
 //   4. track end with NO preload: short read -> silence tail -> track_ended,

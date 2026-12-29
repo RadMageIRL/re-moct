@@ -118,7 +118,7 @@ void AudioManager::teardown() {
     bit_perfect_active_.store(false);   // it was a statement about that device
     file_src_.reset();      // device is stopped above - no callback can be mid-read
     retired_src_.reset();   // reap any un-reaped retired source while quiesced
-    viz_buf_.fill(0.0f);
+    for (auto& s : viz_buf_) s.store(0.0f, std::memory_order_relaxed);
     viz_write_pos_.store(0);
     resetSpeedResampler();  // device is stopped above, so this is race-free
 }
@@ -157,35 +157,26 @@ void AudioManager::installPendingSwap() {
     }
 }
 
-void AudioManager::teardownNext() {
-    installPendingSwap();   // drain before next_track_info_ can be clobbered
-    if (next_decoder_initialised_.load(std::memory_order_acquire)) {
-        // Clear the published flag FIRST so the audio thread starts no new
-        // crossfade or gapless read of next_decoder_ (every such read is gated on
-        // this flag). Ordering matters: the free must never precede the un-publish.
-        next_decoder_initialised_.store(false, std::memory_order_release);
+void AudioManager::waitForCallback() const {
+    const uint32_t at = callback_count_.load();
+    if (at & 1u) while (callback_count_.load() == at) std::this_thread::sleep_for(std::chrono::microseconds(100));
+}
 
-        // If a crossfade is actively mixing next_decoder_ across callbacks, the
-        // un-publish alone can't protect an already-in-flight read. ma_device_stop()
-        // blocks until the current callback returns and guarantees it won't be
-        // re-entered, so after it the decoder is safe to free. Scope the stop to the
-        // crossfade window only - the common mid-track clearNext (no crossfade) frees
-        // directly with no audio glitch. (device_initialised_ + is_started also guards
-        // the paused-mid-crossfade case, where the device is already stopped.)
-        if (crossfading_.load(std::memory_order_acquire) &&
-            device_initialised_ && ma_device_is_started(&device_)) {
-            ma_device_stop(&device_);
-            crossfading_.store(false);
-            next_src_.reset();          // free inside the quiesced window
-            ma_device_start(&device_);
-        }
-    }
-    // Unconditional: initCrossfade's repeat-one branch un-publishes the armed
-    // decoder from the audio thread without freeing it (it cannot free there), so
-    // next_src_ can still be owned while the flag reads false. Freeing here is the
-    // main-thread counterpart to that. No-op when the branch above already freed
-    // it, and safe when the flag is false - both audio-thread read sites (the
-    // crossfade mix and the gapless splice) are gated on that flag.
+void AudioManager::teardownNext() {
+    // Un-publish FIRST: from here no callback begins a crossfade or a gapless read of
+    // next_src_, for every one of them is gated on this flag. One that already runs may be
+    // in the middle of such a read, or of the swap itself, so it is let to its end before
+    // anything is freed. Both sides use sequentially consistent operations: either the
+    // callback sees the flag cleared, or it is seen here as running.
+    next_decoder_initialised_.store(false);
+    waitForCallback();
+    // If that callback made the swap, the track is audible: install it, before
+    // next_track_info_ can be clobbered.
+    installPendingSwap();
+    // A crossfade that lost its second track is over. (The outgoing track goes on alone.)
+    crossfading_.store(false);
+    // Also when the flag was false already: initCrossfade's repeat-one branch un-publishes
+    // the armed decoder on the audio thread, which cannot free it.
     next_src_.reset();
     next_path_.clear();
 }
@@ -230,7 +221,7 @@ bool AudioManager::play(const std::string& path) {
     // the forced 44100/2 config replaced hint-based sniffing.)
     auto src = std::make_unique<LocalFileSource>();
     if (!src->open(path)) return false;
-    file_src_ = std::move(src);
+    file_src_.reset(std::move(src));
     current_track_ = file_src_->info();
     current_rg_db_.store(current_track_.replaygain_db);  // mirror for the audio thread
 
@@ -429,12 +420,15 @@ void AudioManager::setDevice(const ma_device_id* id) {
     }
     // If currently playing, restart on new device
     if (state_.load() != PlaybackState::Stopped && file_src_) {
+        // At rest first: a track change that the callback makes now would be lost.
+        if (device_initialised_) ma_device_stop(&device_);
+        installPendingSwap();
         std::string path = current_track_.path;
         double pos       = positionSec();
         teardown();
         auto src = std::make_unique<LocalFileSource>();
         if (src->open(path)) {
-            file_src_ = std::move(src);
+            file_src_.reset(std::move(src));
             if (initDevice()) {
                 ma_device_set_master_volume(&device_, volume_.load());
                 // Raw (unprimed) frame seek - the baseline restart shape.
@@ -465,8 +459,9 @@ bool AudioManager::preloadNext(const std::string& path) {
 
 // Called from audio thread when crossfade should begin (or track ends gaplessly)
 void AudioManager::initCrossfade() {
-    // Acquire ordering on next_decoder_initialised_ ensures next_track_info_ is visible
-    if (!next_decoder_initialised_.load(std::memory_order_acquire)) return;
+    // The caller has seen next_decoder_initialised_, so next_src_ and next_track_info_ are
+    // complete. The flag is not asked again: if it was cleared meanwhile, teardownNext waits
+    // for the end of this callback, and part of the next track may be in the buffer already.
     // If repeat-one is active, don't swap - just loop the current track
     if (repeat_one_.load()) {
         // Seek current decoder back to start instead (raw, unprimed - baseline)
@@ -489,8 +484,7 @@ void AudioManager::initCrossfade() {
     // protocol is unchanged: next_src_ was made visible by preloadNext's
     // release store (guarded by the acquire above); the flag clear keeps its
     // exact position after the payload transfer.
-    retired_src_ = std::move(file_src_);
-    file_src_    = std::move(next_src_);
+    retired_src_ = file_src_.exchange(std::move(next_src_));
     next_decoder_initialised_.store(false);
 
     // Do NOT write current_track_ here - that struct (with its std::strings) is
@@ -620,7 +614,8 @@ double AudioManager::positionSec() const {
     // the UI thread and the audio callback, as before; the retirement scheme in
     // initCrossfade guarantees a UI-thread call racing the swap dereferences a
     // live object.
-    return file_src_ ? file_src_->positionSec() : 0.0;
+    const LocalFileSource* s = file_src_.get();
+    return s ? s->positionSec() : 0.0;
 }
 
 double AudioManager::durationSec() const {
@@ -649,16 +644,16 @@ int AudioManager::bitrateKbps() const {
 // ─── visualizer ──────────────────────────────────────────────────────────────
 int AudioManager::copySamples(float* dst, int n) const {
     if (n <= 0 || n > VIZ_BUF_SIZE) return 0;
-    int wp = viz_write_pos_.load();
+    int wp = viz_write_pos_.load(std::memory_order_acquire);
     for (int i = 0; i < n; ++i)
-        dst[i] = viz_buf_[(wp - n + i + VIZ_BUF_SIZE) % VIZ_BUF_SIZE];
+        dst[i] = viz_buf_[(wp - n + i + VIZ_BUF_SIZE) % VIZ_BUF_SIZE].load(std::memory_order_relaxed);
     return n;
 }
 
 void AudioManager::pushVizSample(float s) {
-    int wp = viz_write_pos_.load();
-    viz_buf_[wp % VIZ_BUF_SIZE] = s;
-    viz_write_pos_.store((wp + 1) % VIZ_BUF_SIZE);
+    int wp = viz_write_pos_.load(std::memory_order_relaxed);      // only this thread writes it
+    viz_buf_[wp % VIZ_BUF_SIZE].store(s, std::memory_order_relaxed);
+    viz_write_pos_.store((wp + 1) % VIZ_BUF_SIZE, std::memory_order_release);
 }
 
 // ─── poll ────────────────────────────────────────────────────────────────────
@@ -681,8 +676,15 @@ void AudioManager::pollEvents() {
         if (!cd_bpm_ready_.load(std::memory_order_acquire)) {
             if (cd_bpm_taken_) { cd_bpm_taken_ = false; stopBpmDetection(); }
         } else if (!cd_bpm_taken_) {
-            cd_bpm_taken_ = true;
-            startBpmDetectionFromSamples(cd_bpm_buf_, CD_BPM_FRAMES, 44100);
+            // A track change or a seek may empty the window at any moment: the callback leaves
+            // it alone while it is copied, and catches up on the change after that.
+            cd_bpm_copying_.store(true);
+            waitForCallback();
+            if (cd_bpm_ready_.load(std::memory_order_acquire)) {
+                cd_bpm_taken_ = true;
+                startBpmDetectionFromSamples(cd_bpm_buf_, CD_BPM_FRAMES, 44100);
+            }
+            cd_bpm_copying_.store(false);
         }
     }
     if (preload_next_flag_.exchange(false))
@@ -760,6 +762,8 @@ ma_result AudioManager::readVarispeed(float* out, ma_uint32 n_out, ma_uint32 ch,
 }
 
 void AudioManager::onDataCallback(void* output, ma_uint32 frame_count) {
+    // Counted at the beginning and at every end (teardownNext).
+    struct Counted { std::atomic<uint32_t>& n; explicit Counted(std::atomic<uint32_t>& c) : n(c) { n.fetch_add(1); } ~Counted() { n.fetch_add(1); } } counted(callback_count_);
     const ma_uint32 ch = device_.playback.channels;
     if (!file_src_ && !cd_mode_.load() && !stream_mode_.load()) {
         if (ch > 0) std::memset(output, 0, frame_count * ch * sizeof(float));
@@ -823,7 +827,7 @@ void AudioManager::onDataCallback(void* output, ma_uint32 frame_count) {
         // would otherwise reshape the energy envelope and bias the tempo estimate.
         // A seek (FF/RW) restarts the window via cd_bpm_reset_ so the buffer can
         // never splice two non-contiguous sections of the track together.
-        {
+        if (!cd_bpm_copying_.load()) {
             const int cur = cd_source_.currentTrack();
             bool reset = (cur != cd_bpm_track_) || cd_bpm_reset_.exchange(false);
             if (reset) {
@@ -1245,6 +1249,8 @@ AudioManager::BiquadCoeff AudioManager::makePeakingEq(
 void AudioManager::rebuildEqCoeffs() {
     // Audio-thread only (called from onDataCallback when eq_dirty_). Reads the
     // atomic gains; no lock needed since coeffs/state are audio-thread-private.
+    // The flag is taken before the gains are read: one that is set meanwhile sets it again.
+    eq_dirty_.store(false);
     float sr = file_src_ ? (float)file_src_->sampleRate() : 44100.0f;
     for (int b = 0; b < EQ_BANDS; ++b)
         eq_coeffs_[b] = makePeakingEq(EQ_FREQS[b], eq_gains_db_[b].load(std::memory_order_relaxed), EQ_Q, sr);
@@ -1252,7 +1258,6 @@ void AudioManager::rebuildEqCoeffs() {
     for (int b = 0; b < EQ_BANDS; ++b)
         for (int c = 0; c < 2; ++c)
             eq_state_[b][c] = {};
-    eq_dirty_ = false;
 }
 
 void AudioManager::applyEq(float* out, ma_uint32 frames,
@@ -1280,7 +1285,7 @@ void AudioManager::setEqGain(int band, float db) {
     if (band < 0 || band >= EQ_BANDS) return;
     db = std::clamp(db, -12.0f, 12.0f);
     eq_gains_db_[band].store(db, std::memory_order_relaxed);
-    eq_dirty_ = true;   // audio thread rebuilds coeffs on its next pass
+    eq_dirty_.store(true);   // audio thread rebuilds coeffs on its next pass
 }
 
 float AudioManager::getEqGain(int band) const {

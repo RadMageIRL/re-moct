@@ -15,9 +15,9 @@
 //     are the fences) - EXCEPT seekToFrame(0), which the audio thread calls on
 //     the repeat-one path exactly as the baseline seeked decoder_ there.
 //   - readFrames()/positionSec() are called from the audio callback;
-//     positionSec() is also read from the UI thread (the baseline's latent
-//     cursor race, unchanged in kind - see AudioManager's retirement scheme,
-//     which guarantees the raced dereference always hits a live object).
+//     positionSec() is also read from other threads: it takes a count that the
+//     reading thread publishes, never the decoder's own. AudioManager's
+//     retirement scheme keeps the object alive for it.
 //
 // File-specific surface (open/info/path/channels/sampleRate/seekToFrame) is
 // deliberately NOT part of core::ISource - the approved open()/metadata
@@ -116,12 +116,12 @@ private:
         bool          ready = false;
         uint32_t      rate  = 0;              // what comes out of read()
         SincResampler rs;                     // only when the file has another rate
-        std::atomic<uint64_t> at { 0 };       // next frame of read(), in frames of rate
+        std::atomic<uint64_t> at { 0 };       // next frame of read(), in frames of rate; written by whoever decodes
 
         uint64_t read(float* dst, uint64_t frames);
         // The next frame is `frame`. warm: so many seconds before it are decoded and thrown away.
         void     seek(uint64_t frame, double warm = 0);
-        uint64_t cursor();
+        uint64_t cursor() const;
         bool     length(uint64_t& frames);
         ~Core() { if (ready) ma_decoder_uninit(&dec); }
         Core() = default;

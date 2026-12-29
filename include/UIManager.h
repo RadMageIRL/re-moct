@@ -4,6 +4,7 @@
 namespace cue { struct Album; }   // CueResolve.h; the browser holds one by pointer
 #include "InputWait.h"
 #include "StandIn.h"
+#include "TerminalKeys.h"
 #include "TextInput.h"
 #include "CursesSeam.h"
 #include <algorithm>
@@ -124,6 +125,9 @@ private:
     void show();                       // doupdate()
     void show(WINDOW* w);              // wrefresh(w)
     static constexpr int kTickMs = 80;
+#ifndef PDCURSES
+    termkeys::Reader term_keys_;
+#endif
     InputWait input_wait_;
     int  readKey();                    // a key, or ERR after kTickMs or when another thread wakes the loop
     // updateScrobbler tail: publish now-playing to the OS on a real change

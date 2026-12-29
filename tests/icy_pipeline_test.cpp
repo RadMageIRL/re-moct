@@ -393,11 +393,11 @@ int main() {
         std::printf("  reconnect: after %u ms\n", (unsigned)(port::tickMs() - dropped));
         srv.setTitle("Delta Four");
         CHECK(waitTitle(ss, "Delta Four", 25000));       // metadata resumed
-        // Titles parse producer-side and can land BEFORE the post-reconnect
-        // prebuffer refills - wait for prebuffer before asserting audible audio.
-        CHECK(waitFor(15000, [&] { return ss.isPrebuffered(); }));
-        auto healed = drainFrames(ss, 20 * 512);
-        CHECK(rmsOf(healed) > 0.15);
+        // Titles parse producer-side and can land BEFORE the post-reconnect prebuffer refills.
+        // isPrebuffered() may still be true from before the drop, with next to nothing left in
+        // the ring, so the check is the audio itself.
+        std::vector<float> healed;
+        CHECK(waitFor(15000, [&] { healed = drainFrames(ss, 20 * 512); return rmsOf(healed) > 0.15; }));
         std::printf("  reconnect: healed on connection %d\n", srv.connections.load());
 
         // 5. prompt close on a SILENT stream - drain to underrun first so the

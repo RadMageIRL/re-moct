@@ -2,8 +2,8 @@
 
 For the branch `experimental-detachengine` only. **This is an experiment, not a release.** Its
 program is called `remoct-x`; it runs beside an installed RE-MOCT and shares no settings, no
-log and no name with it. Automated tests run on a silent device; nobody has *listened* to this
-build. What is open is at the end of this page.
+log and no name with it. Automated tests run on a silent device,
+so they say nothing about the sound. What is open is at the end of this page.
 
 ## Build one that can be heard
 
@@ -86,7 +86,7 @@ Leave them out unless you test them: what is scrobbled from here is a real scrob
 
 ## 5. What only a person can check
 
-Each of these is open. Nothing here was tried with the real thing.
+Each of these is open: the automated tests use imitations and cannot answer them.
 
 | What | How | Look or listen for |
 |---|---|---|

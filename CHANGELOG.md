@@ -5,6 +5,12 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0-dev.9-x.detach.10] - Experimental, unreleased
+
+Includes all changes from 1.7.0-dev.9, with corrected function keys over PuTTY.
+
+Compatible with the x.detach.4 engine. No additional experimental features or protocol changes.
+
 ## [1.7.0-dev.8-x.detach.9] - Experimental, unreleased
 
 Includes all changes from 1.7.0-dev.8, with a faster start of HLS and iHeart stations, cleaner sample rate
@@ -124,6 +130,24 @@ The experimental executable, `remoct-x`, uses independent configuration and runt
 - Headless system media controls, media keys, Discord integration and CD playback are not yet supported.
 
 See `docs/detach-engine.md` for architecture and implementation details.
+
+## [1.7.0-dev.9] - Development, unreleased
+
+Corrects the function keys over PuTTY.
+
+### Fixed
+
+- **`F1` to `F4` work over PuTTY with its default keyboard settings.** Previously, RE-MOCT read each of
+  these keys as `Esc`, `[`, two digits and `~`. `F2`, for example, closed a pane, moved the playback
+  position back and reloaded the theme. `F3`, `F4` and `Shift` with `F3` to `F10` were affected in the
+  same way.
+- The function keys also work with the PuTTY settings "Linux", "VT400", "Xterm R6" and "Xterm 216",
+  regardless of the terminal type.
+
+### Limitations
+
+- With the PuTTY setting "SCO" the function keys do not work, and with "VT100+" only `F1` to `F4` do.
+  Their other sequences have a different meaning in other terminals.
 
 ## [1.7.0-dev.8] - Development, unreleased
 

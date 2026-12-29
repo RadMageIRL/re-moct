@@ -1,8 +1,10 @@
 # The detachable playback engine (experimental)
 
 **This branch, `experimental-detachengine`, is an experiment.** It is not a release, it is not
-merged anywhere, and its builds are not for distribution. It starts from the cue sheet
-candidate 1.7.0-dev.3 and reports itself as `1.7.0-dev.3-x.detach.N`.
+merged anywhere, and its builds are not for distribution. It began with the cue
+sheet candidate 1.7.0-dev.1 and takes over the changes of each later development version. Its
+version names both: `1.7.0-dev.9-x.detach.10` is the tenth of the experiment and contains the
+changes of 1.7.0-dev.9.
 
 ## Status: experimental, and not qualified
 
@@ -12,15 +14,16 @@ an installed RE-MOCT. There are no packages, no tags and no downloads for it, an
 planned. `main` holds the released RE-MOCT, `dev` the next conventional one; nothing of this
 branch is in either.
 
-What was tested, on Windows 11 and on Debian: the test suite, walks through the player, the
+What was tested by machine, on Windows 11 and on Debian: the test suite, walks through the player, the
 engine, the command line and the attached interface, killed and hanging clients, crowds of
-clients, two accounts on one machine, hours of playing. All of it on a silent device and with imitations of a drive and of the services.
+clients, two accounts on one machine, hours of playing. All of it on a silent device and with imitations of a drive and of the services. On ARM64 and
+32-bit ARM the test suite ran in emulation.
 
 What has to be done before it can be called qualified:
 
 | Open | Why it is not enough yet |
 |---|---|
-| **Somebody listens to it** | every test runs on a device that makes no sound |
+| **Somebody listens to it** | the automated tests run on a device that makes no sound |
 | A real sound device: unplugged, switched, exclusive mode, the computer asleep and awake | the silent device does none of that |
 | A real disc in a real drive | an imitation answers at once and never fails like a drive |
 | Last.fm, ListenBrainz and Discord with real accounts | the tests send every request to a closed port |

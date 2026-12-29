@@ -3,8 +3,8 @@
 > [!WARNING]
 > **You are on the branch `experimental-detachengine`. It is an experiment, not a release.**
 > It splits RE-MOCT into a playback engine that keeps playing and an interface that can come and
-> go. It builds a program called `remoct-x` with settings of its own, it is not finished, nobody
-> has listened to it yet, and there are no downloads for it. For music, take the
+> go. It builds a program called `remoct-x` with settings of its own, it is not finished, its
+> automated tests run without sound, and there are no downloads for it. For music, take the
 > [released RE-MOCT](https://github.com/RadMageIRL/re-moct/releases) from `main`.
 > What it is and what is still open: [docs/detach-engine.md](docs/detach-engine.md). How to try it:
 > [docs/detach-engine-testing.md](docs/detach-engine-testing.md).
@@ -440,7 +440,9 @@ ones there. The sound comes out of the computer RE-MOCT runs on.
   Choose a Nerd Font in its profile.
 - **PuTTY** reports itself as `xterm`. Enter `xterm-256color` under Connection > Data >
   Terminal-type string, and choose a Nerd Font. If borders appear as letters, turn on
-  "Enable VT100 line drawing even in UTF-8 mode" in the Translation panel. Its colors can
+  "Enable VT100 line drawing even in UTF-8 mode" in the Translation panel. Leave "The
+  Function keys and keypad" in the Keyboard panel at its default; "SCO" and "VT100+" do not
+  work with all function keys. Its colors can
   still differ; Windows Terminal is the better choice.
 
 ### Both platforms

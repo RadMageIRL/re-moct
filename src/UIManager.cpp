@@ -9,6 +9,7 @@
 #include "CursesSeam.h"
 
 #include "UIManager.h"
+#include "PlaylistStore.h"      // cleanName
 #include "OpticalDrives.h"
 #include "ArtFetch.h"
 #include "CoverArt.h"
@@ -291,7 +292,7 @@ UIManager::UIManager(PlayerPort& player, DigiConfig& config,
                      const std::string& initial_dir,
                      core::INotify* notify)
     : notify_(notify ? notify : &core::notifier()),
-      playlist_(player.playlist()), audio_(player), config_(config), deck_(player)
+      playlist_(player.playlist()), audio_(player), config_(config), deck_(player), lists_(player), viewed_(player.shownList())
 {
     // ── THE ONE ENUMERATION of the virtual-section flags (slice 17) ─────────
     //
@@ -1154,7 +1155,7 @@ void UIManager::requestSeek(double delta) {
 std::optional<std::string> UIManager::playRow(std::size_t row) {
     if (row > 1000000) return std::nullopt;
     engineproto::Command k;
-    k.cmd = engineproto::Cmd::PlayRow; k.index = (int)row;
+    k.cmd = engineproto::Cmd::PlayRow; k.index = (int)row; k.list = viewed_;     // its list is the one that plays from then on
     if (audio_.execute(k).result != engineproto::Result::Ok) return std::nullopt;
     return playlist_.currentPath();
 }
@@ -1166,7 +1167,8 @@ engineproto::Reply UIManager::send(const engineproto::Command& k) {
 
 // The playlist and the queue are the engine's. This side reads them through a
 // const reference and changes them through the engine's gate, here.
-PlaylistGate& UIManager::edit() { return audio_.edit(); }
+// Every change of the rows is for the list on screen; the queue is one for all.
+PlaylistGate& UIManager::edit() { return audio_.edit(viewed_); }
 
 // A transport key of the UI: said as a command, executed by the engine. The UI
 // holds the engine's lock here, so the command runs at once and what the next
@@ -1179,13 +1181,16 @@ void UIManager::transport(engineproto::Cmd c, double number, int index, bool fla
 
 void UIManager::manualNext() {
     // If the disc's own list plays, they move in that list; when nothing plays, what
-    // is on screen decides, and that only this side knows.
-    const engineproto::Reply r = audio_.execute({ engineproto::Cmd::Next, {}, 0.0, cd_view_ ? 1 : -1 });
+    // is on screen decides, and that only this side knows. The same goes for the playlist
+    // when nothing plays, or when the one that played was deleted.
+    engineproto::Command k; k.cmd = engineproto::Cmd::Next; k.index = cd_view_ ? 1 : -1; k.list = viewed_;
+    const engineproto::Reply r = audio_.execute(k);
     if (r.row_changed && config_.follow_playing) setPlaylistCursor((int)playlist_.current());
 }
 
 void UIManager::manualPrevious() {
-    const engineproto::Reply r = audio_.execute({ engineproto::Cmd::Previous, {}, 0.0, cd_view_ ? 1 : -1 });
+    engineproto::Command k; k.cmd = engineproto::Cmd::Previous; k.index = cd_view_ ? 1 : -1; k.list = viewed_;
+    const engineproto::Reply r = audio_.execute(k);
     if (r.row_changed && config_.follow_playing) setPlaylistCursor((int)playlist_.current());   // gated like manual next
 }
 
@@ -1264,6 +1269,50 @@ void UIManager::setCdView(bool on) {
     // The follow-sync (F3) must not take the change of view for a change of track.
     const auto now = nowPlayingRow();
     last_now_playing_row_ = now ? (int)*now : -1;
+}
+
+// ─── Several playlists (Playlists.h) ─────────────────────────────────────────
+
+// Show this list in the playlist area. What plays goes on, and so does its list.
+void UIManager::showList(int id) {
+    if (cd_view_) setCdView(false);
+    right_pane_ = RightPane::Playlist;
+    redraw_needed_.store(true);
+    if (!lists_.has(id)) id = lists_.idAt(0);
+    if (id == viewed_) return;
+    if (lists_.has(viewed_)) places_[viewed_] = { pl_cursor_, pl_scroll_ };
+    viewed_ = id;
+    lists_.shown(id);
+    const auto at = places_.find(id);
+    // Not seen yet: on the track that played last.
+    pl_cursor_ = at != places_.end() ? at->second.first  : (int)viewed().current();
+    pl_scroll_ = at != places_.end() ? at->second.second : 0;
+    pl_cursor_ = std::clamp(pl_cursor_, 0, std::max(0, (int)viewed().size() - 1));
+    // The follow-sync (F3) must not take the change of view for a change of track.
+    const auto now = nowPlayingRow();
+    last_now_playing_row_ = now ? (int)*now : -1;
+}
+
+// Another pane in the place of the playlist, or the CD: the first press brings the
+// playlist back, as F4 does.
+void UIManager::cycleList(int step) {
+    if (cd_view_ || right_pane_ != RightPane::Playlist) { showList(viewed_); return; }
+    if (lists_.count() < 2) {
+        status_msg_        = "One playlist. # shows the list of playlists";
+        status_msg_ticks_  = 0;
+        status_msg_yellow_ = false;
+        redraw_needed_.store(true);
+        return;
+    }
+    showList(lists_.neighbour(viewed_, step));
+}
+
+void UIManager::setPlaylistCursor(int row) {
+    if (lists_.playing() != viewed_) {
+        if (const int id = lists_.playing(); id != 0) places_[id] = { row, row };      // the scroll follows when it is drawn
+        return;
+    }
+    (cd_view_ ? parked_cursor_ : pl_cursor_) = row;
 }
 
 bool UIManager::refuseInCdView() {
@@ -1394,7 +1443,7 @@ void UIManager::openCdAdd() {
 }
 
 void UIManager::addCdTracks(const std::vector<int>& tracks) {
-    const int added = deck_.append(tracks);
+    const int added = deck_.append(tracks, viewed_);
     if (added < 0) return;
     const int there = (int)tracks.size() - added;
     showTrackToast(added == 1 ? "1 CD track added to the playlist"
@@ -1421,8 +1470,8 @@ void UIManager::drawCdAdd() {
     row(2, true, cdLabel());
     if (cd_add_sure_) {
         row(4, true, "Replace the playlist with this CD?");
-        row(5, true, playlist_.size() == 1 ? "1 entry will be removed from the playlist."
-                                           : std::to_string(playlist_.size()) + " entries will be removed from the playlist.");
+        row(5, true, viewed().size() == 1 ? "1 entry will be removed from the playlist."
+                                           : std::to_string(viewed().size()) + " entries will be removed from the playlist.");
         row(6, true, "Files on disk stay as they are.");
         row(9, true, "[y] replace   [Esc] back");
     } else {
@@ -1443,7 +1492,7 @@ void UIManager::handleCdAddInput(int ch) {
     if (cd_add_sure_) {
         if (ch == 'y' || ch == 'Y') {
             ui_overlay_ = UIOverlay::None;
-            const int added = deck_.append({}, /*in_place_of_playlist=*/true);
+            const int added = deck_.append({}, viewed_, /*in_place_of_playlist=*/true);
             syncDisc();
             if (added < 0) { showTrackToast("CD drive busy", "The playlist was not changed", ""); return; }
             showTrackToast(std::to_string(added) + " CD tracks are the playlist now", "", "");
@@ -1473,10 +1522,17 @@ void UIManager::offerRippedFiles() {
     if (cd_ripper_.state() == RipState::Cancelled || rip_disc_id_.empty()) return;
     int left_out = 0;
     const auto done = cd_ripper_.ripped();
-    for (std::size_t i = 0; i < playlist_.size(); ++i) {
-        const PlaylistEntry e = playlist_.at(i);
+    std::vector<PlaylistEntry> ours;                          // its tracks in all playlists, each once
+    lists_.each([&](const PlaylistManager& l) {
+        for (const PlaylistEntry& e : l.entries()) {
+            std::string id; int n = 0;
+            if (cdid::parse(e.path, id, n) && id == rip_disc_id_
+                && std::none_of(ours.begin(), ours.end(), [&](const PlaylistEntry& x) { return x.path == e.path; })) ours.push_back(e);
+        }
+    });
+    for (const PlaylistEntry& e : ours) {
         std::string id; int n = 0;
-        if (!cdid::parse(e.path, id, n) || id != rip_disc_id_) continue;
+        cdid::parse(e.path, id, n);
         const auto it = std::find_if(done.begin(), done.end(), [&](const CDRipper::Ripped& r) { return r.track == n; });
         if (it == done.end()) continue;                       // was not asked for
         int want = n == 0 ? rip_hidden_sec_ : 0;
@@ -1602,7 +1658,7 @@ void UIManager::drawLeave() {
 // Attached to an engine that was there before: what this side keeps for itself
 // about what plays is taken from the engine's record.
 void UIManager::pickUpWhatPlays() {
-    pl_cursor_ = (int)playlist_.current();       // the scroll follows at the first draw
+    pl_cursor_ = (int)viewed().current();        // the scroll follows at the first draw
     syncDisc();
     if (deck_.discPlays()) { setCdView(true); pl_cursor_ = (int)deck_.rows().current(); }
     cd_was_playing_ = deck_.discPlays();
@@ -1860,6 +1916,8 @@ void UIManager::run() {
         // (A disc pulled out while it plays is noticed by the engine: Notice::CdGone.)
         // (Rows a loader read in the background are installed by the engine and
         // told here as a notice.)
+        // Another interface may have deleted the list on screen.
+        if (!lists_.has(viewed_)) showList(lists_.shownId());
         // A lookup that asks again shows it in the header.
         if (const int n = mb_lookup_.attempt(); n != mb_attempt_shown_) { mb_attempt_shown_ = n; redraw_needed_.store(true); }
         // Clear MB error message after ~5 seconds (62 ticks * 80ms)
@@ -2507,6 +2565,7 @@ void UIManager::drawAll() {
     else if (right_pane_ == RightPane::Visualizer)  drawVisualizer();
     else if (right_pane_ == RightPane::TrackInfo)   drawTrackInfo();
     else if (right_pane_ == RightPane::Bookmarks)   drawBookmarks();
+    else if (right_pane_ == RightPane::Playlists)   drawPlaylists();
     else if (right_pane_ == RightPane::SearchResults) drawSearchResults();
     else if (right_pane_ == RightPane::Lyrics)      drawLyrics();
     else if (right_pane_ == RightPane::About)       drawAbout();
@@ -3948,6 +4007,8 @@ void UIManager::drawDirBrowser() {
 
 std::optional<std::size_t> UIManager::nowPlayingRow() const {
     if (audio_.state() == PlaybackState::Stopped) return std::nullopt;
+    // A list that does not play has no such row, even if it holds the same track.
+    if (!cd_view_ && viewed_ != lists_.playing()) return std::nullopt;
     // CD mode: currentTrack() carries no CD identity (openCD clears it), so map
     // the playing track number to its playlist row directly - the same
     // cdTrackNumber(path) match drawTitleBar uses for the CD title. This is what
@@ -4110,7 +4171,12 @@ void UIManager::drawPlaylist() {
     const bool   htoa_row  = cdHasHtoaRow();   // in the list on screen
     const size_t pl_tracks = list.size() - (htoa_row ? 1u : 0u);
 
-    std::string hdr = cd_view_ ? " " + cdLabel() + " [" : std::string(" Playlist [");
+    // One playlist: " Playlist [3/12]", as it always was. Several: " Road trip 2/4 [3/12]".
+    const bool several = !cd_view_ && lists_.count() > 1;
+    std::string hdr = cd_view_ ? " " + cdLabel() + " ["
+                    : !several ? std::string(" Playlist [")
+                    : " " + truncateToWidth(foldForDisplay(lists_.name(viewed_)), std::max(8, cols / 3))
+                      + " " + std::to_string(lists_.placeOf(viewed_) + 1) + "/" + std::to_string(lists_.count()) + " [";
     if (list.size() == 0) {
         hdr += "0]";
     } else if (htoa_row && pl_cursor_ >= 0 && pl_cursor_ < (int)list.size()
@@ -4128,8 +4194,8 @@ void UIManager::drawPlaylist() {
         hdr += std::to_string(std::max(pos, 1)) + "/" + std::to_string(pl_tracks) + "]";
     }
     if (htoa_row) hdr += "  +1 HTOA";
-    if (!cd_view_ && audio_.isLoading()) {
-        hdr += "  [loading " + std::to_string(audio_.loadingCount()) + "...]";
+    if (const ListInfo here = cd_view_ ? ListInfo{} : lists_.info(viewed_); here.loading) {
+        hdr += "  [loading " + std::to_string(here.pending) + "...]";
     } else if (!total_str.empty()) {
         hdr += "  " + total_str;
     }
@@ -4137,14 +4203,20 @@ void UIManager::drawPlaylist() {
     // stands here only while there is one.
     if (cd_view_) hdr += "  F4:playlist";
     else if (deck_.hasOwnList()) hdr += "  F4:CD";
-    const char* slbl = cd_view_ ? "" : playlist_.sortLabel();
+    const char* slbl = cd_view_ ? "" : viewed().sortLabel();
+    // Another list plays: which one. Its name is what gives way when there is no room.
+    if (several && lists_.playing() != 0 && lists_.playing() != viewed_
+        && audio_.state() != PlaybackState::Stopped && !deck_.discPlays()) {
+        const int room = cols - dispWidth(hdr) - 14 - (slbl && slbl[0] ? 7 + (int)std::strlen(slbl) : 0);
+        if (room >= 4) hdr += "  playing: " + truncateToWidth(foldForDisplay(lists_.name(lists_.playing())), room);
+    }
     if (slbl && slbl[0]) hdr += std::string("  sort:") + slbl;
     hdr += " ";
     if (!aw) {
         wattron(win_playlist_, focused ? (COLOR_PAIR(CP_FOCUSED)|A_BOLD)
                                        : (COLOR_PAIR(CP_BORDER)|A_BOLD));
-        std::string bar = hdr; bar.resize((size_t)cols, ' ');
-        mvwaddnstr(win_playlist_, 0, 0, bar.c_str(), cols);
+        const std::wstring bar = utf8_to_wide(padToWidth(hdr, cols));      // a name may be anything
+        mvwaddnwstr(win_playlist_, 0, 0, bar.c_str(), (int)bar.size());
         wattroff(win_playlist_, A_BOLD|COLOR_PAIR(CP_FOCUSED)|COLOR_PAIR(CP_BORDER));
     }
     int visible = paneVisibleRows(win_playlist_);
@@ -4288,8 +4360,9 @@ void UIManager::drawPlaylist() {
         wattron(win_playlist_, COLOR_PAIR(CP_BORDER));
         box(win_playlist_, 0, 0);
         // Without the focus the frame takes the place of the header. While a CD is loaded
-        // there are two lists this can be, so then it says which, on the frame.
-        if (deck_.hasOwnList()) {
+        // there are two lists this can be, so then it says which, on the frame. So it does
+        // with several playlists.
+        if (deck_.hasOwnList() || several) {
             const std::wstring wh = utf8_to_wide(truncateToWidth(hdr, std::max(0, cols - 4)));
             mvwaddnwstr(win_playlist_, 0, 2, wh.c_str(), (int)wh.size());
         }
@@ -4562,6 +4635,131 @@ void UIManager::drawBookmarks() {
         wattron(w, COLOR_PAIR(CP_FOCUSED) | A_BOLD);
         mvwaddnstr(w, 0, 0, hdr.c_str(), cols);
         wattroff(w, COLOR_PAIR(CP_FOCUSED) | A_BOLD);
+    }
+}
+
+// ── The playlists ────────────────────────────────────────────────────────────
+void UIManager::openPlaylists() {
+    right_pane_  = RightPane::Playlists;
+    lists_cursor_ = (int)lists_.placeOf(viewed_);
+    lists_delete_ = 0;
+    redraw_needed_.store(true);
+}
+
+void UIManager::drawPlaylists() {
+    WINDOW* w = win_playlist_;
+    werase(w);
+    int rows, cols;
+    getmaxyx(w, rows, cols);
+
+    std::string hdr = cols >= 66 ? " Playlists  [Enter:show n:new r:name c:copy d:del K/J:move #:close] "
+                    : cols >= 44 ? " Playlists  [Enter n r c d K/J  #:close] " : " Playlists  [#:close] ";
+    auto line = [&](int y, const std::string& s) {
+        const std::wstring wl = utf8_to_wide(padToWidth(s, cols));
+        mvwaddnwstr(w, y, 0, wl.c_str(), (int)wl.size());
+    };
+    const std::vector<ListInfo> all = lists_.all();
+    const int n = (int)all.size();
+    lists_cursor_ = std::clamp(lists_cursor_, 0, n - 1);
+    const int visible = std::max(1, rows - 3);           // the last line is for the question
+    int scroll = std::max(0, lists_cursor_ - visible / 2);
+    scroll     = std::min(scroll, std::max(0, n - visible));
+    const bool sounds = audio_.state() != PlaybackState::Stopped && !deck_.discPlays();
+
+    for (int i = 0; i < visible && scroll + i < n; ++i) {
+        const int  id     = all[(std::size_t)(scroll + i)].id;
+        const bool cursor = scroll + i == lists_cursor_;
+        const bool plays  = sounds && id == lists_.playing();
+        const ListInfo& l = all[(std::size_t)(scroll + i)];
+        const std::uint64_t secs = l.seconds;
+        std::string right = std::to_string(l.rows) + (l.rows == 1 ? " track" : " tracks");
+        if (secs > 0) right += secs >= 3600 ? "  " + std::to_string(secs / 3600) + "h " + std::to_string(secs % 3600 / 60) + "m"
+                                            : "  " + std::to_string(secs / 60) + "m " + std::to_string(secs % 60) + "s";
+        if (id == viewed_) right = "shown  " + right;
+        if (plays)         right = "playing  " + right;
+        const int room = std::max(4, cols - 6 - (int)right.size());
+        const std::string name = foldForDisplay(l.name);
+        const attr_t at = COLOR_PAIR(cursor ? CP_SELECTED : plays ? CP_STATUS_OK : CP_DIM) | A_BOLD;
+        wattron(w, at);
+        line(i + 1, "  " + padToWidth(cursor ? scrollToWidth(name, room, text_scroll_offset_) : truncateToWidth(name, room), room) + "  " + right);
+        wattroff(w, at);
+    }
+    if (lists_delete_ != 0 && lists_.has(lists_delete_)) {
+        const ListInfo l = lists_.info(lists_delete_);
+        const std::string tail = "\" (" + std::to_string(l.rows) + (l.rows == 1 ? " track" : " tracks") + ")?  y / n";
+        wattron(w, COLOR_PAIR(CP_STATUS_ERR) | A_BOLD);
+        line(rows - 2, "  Delete \"" + truncateToWidth(foldForDisplay(l.name), std::max(4, cols - 12 - (int)tail.size())) + tail);
+        wattroff(w, COLOR_PAIR(CP_STATUS_ERR) | A_BOLD);
+    }
+
+    if (config_.awesome_mode) {
+        panelFrame(w, hdr, focus_ == Pane::Playlist, L'\uf0ca');
+    } else {
+        wattron(w, COLOR_PAIR(CP_BORDER));
+        box(w, 0, 0);
+        wattroff(w, COLOR_PAIR(CP_BORDER));
+        wattron(w, COLOR_PAIR(CP_FOCUSED) | A_BOLD);
+        line(0, hdr);
+        wattroff(w, COLOR_PAIR(CP_FOCUSED) | A_BOLD);
+    }
+}
+
+// Every key of the pane. Names are typed in the input bar, like everything that is typed.
+void UIManager::handlePlaylistsInput(int ch) {
+    redraw_needed_.store(true);
+    const int n  = (int)lists_.count();
+    lists_cursor_ = std::clamp(lists_cursor_, 0, n - 1);
+    const int id = lists_.idAt((std::size_t)lists_cursor_);
+    if (lists_delete_ != 0) {
+        const int gone = lists_delete_;
+        if (ch == ERR) return;
+        lists_delete_ = 0;
+        if (ch != 'y' && ch != 'Y') return;
+        // The playing one: its track plays to its end, and then there is no next (Playlists.h).
+        if (!lists_.remove(gone)) return;
+        places_.erase(gone);
+        if (viewed_ == gone) {
+            const int keep = lists_cursor_;
+            showList(lists_.shownId());
+            openPlaylists();
+            lists_cursor_ = keep;
+        }
+        lists_cursor_ = std::clamp(lists_cursor_, 0, (int)lists_.count() - 1);
+        return;
+    }
+    // An engine that was started by an older version has one playlist.
+    if (!lists_.several() && ch > 0 && ch < 128 && std::strchr("nrcdKJ", ch)) {
+        status_msg_        = "The engine that runs is of an older version: one playlist";
+        status_msg_ticks_  = 0;
+        status_msg_yellow_ = true;
+        return;
+    }
+    switch (ch) {
+        case '#': case 27: right_pane_ = RightPane::Playlist; return;
+        case 'j': case KEY_DOWN: lists_cursor_ = std::min(n - 1, lists_cursor_ + 1); return;
+        case 'k': case KEY_UP:   lists_cursor_ = std::max(0, lists_cursor_ - 1); return;
+        case KEY_HOME: lists_cursor_ = 0; return;
+        case KEY_END:  lists_cursor_ = n - 1; return;
+        case '\n': case '\r': case KEY_ENTER:
+            focus_ = Pane::Playlist;
+            showList(id);
+            return;
+        case 'n': lists_name_for_ = NameFor::New;    lists_name_id_ = 0;  openInputBar(InputMode::PlaylistName, ""); return;
+        case 'r': lists_name_for_ = NameFor::Rename; lists_name_id_ = id; openInputBar(InputMode::PlaylistName, lists_.name(id)); return;
+        case 'c': lists_name_for_ = NameFor::Copy;   lists_name_id_ = id; openInputBar(InputMode::PlaylistName, lists_.name(id) + " copy"); return;
+        case 'K': if (lists_.move(id, -1)) --lists_cursor_; return;
+        case 'J': if (lists_.move(id, +1)) ++lists_cursor_; return;
+        case 'd':
+            if (n < 2) {
+                status_msg_        = "The last playlist stays. c in the playlist empties it";
+                status_msg_ticks_  = 0;
+                status_msg_yellow_ = true;
+            } else lists_delete_ = id;
+            return;
+        case 17: leave(); return;
+        case ' ': transport(engineproto::Cmd::Toggle); return;
+        case 's': transport(engineproto::Cmd::Stop); return;
+        default: return;
     }
 }
 
@@ -4951,17 +5149,12 @@ bool UIManager::saveTagEdits() {
     // exact compare misses a row that IS this file and leaves it showing the old
     // title. Fourth use of the one path-identity helper rather than a fifth rule.
     const std::string edited_key = libidx::detail::foldPathKey(tag_edit_path_);
-    for (std::size_t i = 0; i < playlist_.size(); ++i) {
-        if (libidx::detail::foldPathKey(playlist_.at(i).path) == edited_key) {
-            // Rebuild display title as "Artist - Title"
-            std::string dt;
-            if (!tag_edit_values_[1].empty())
-                dt = foldForDisplay(tag_edit_values_[1]) + " - ";
-            dt += foldForDisplay(tag_edit_values_[0]);
-            edit().setDisplayTitle(i, dt);
-            break;
-        }
-    }
+    // Rebuild display title as "Artist - Title", in every playlist that has the file
+    std::string dt;
+    if (!tag_edit_values_[1].empty())
+        dt = foldForDisplay(tag_edit_values_[1]) + " - ";
+    dt += foldForDisplay(tag_edit_values_[0]);
+    edit().retitle(tag_edit_path_, dt);
 
     // ── The library index holds a COPY of these tags (slice 14) ──────────────
     //
@@ -5630,7 +5823,6 @@ void UIManager::drawTrackInfo() {
     // editor cannot disagree about which file they mean. That mattered: before
     // slice 10 each computed it separately and neither consulted the browser.
     const InfoSubject subj = infoPaneSubject();
-    const std::size_t idx  = subj.pl_index;
 
     // Header. It advertises 'e' only when 'e' will actually do something - editing is
     // playlist-only until LIB-S14, and a header offering an action that then refuses
@@ -5690,8 +5882,7 @@ void UIManager::drawTrackInfo() {
         subj_entry.path          = subj.path;
         subj_entry.display_title = subj.display_title;
         subj_entry.duration_sec  = subj.duration_sec;
-        const PlaylistEntry& entry = (subj.source == InfoSource::Playlist)
-                                   ? shown().at(idx) : subj_entry;
+        const PlaylistEntry& entry = subj_entry;
         const std::string& path = entry.path;
 
         // Use cached metadata from PlaylistManager - no file open needed
@@ -6415,6 +6606,10 @@ void UIManager::drawGotoBar() {
                                                                : " search playlist: ";
             break;
         case InputMode::RecDir: prompt = " recordings dir: "; break;
+        case InputMode::PlaylistName:
+            prompt = lists_name_for_ == NameFor::New    ? " new playlist (Enter alone: " + lists_.freeName() + "): "
+                   : lists_name_for_ == NameFor::Rename ? " rename playlist: " : " name of the copy: ";
+            break;
         case InputMode::RecOffset: prompt = " split hold ms (0-5000): "; break;
     }
     wattron(win_cmdline_, COLOR_PAIR(CP_TITLE) | A_BOLD);
@@ -6507,6 +6702,9 @@ void UIManager::drainEngineNotices() {
                 // explanation with its own result would lose the more useful half.
                 showTrackToast("Not scrobbling: this disc is assumed, not confirmed",
                                "F5 to choose which disc", "");
+                break;
+            case services::Notice::Kind::PlaylistsNotSaved:
+                showTrackToast("The playlists could not be saved", n.text, "");
                 break;
             case services::Notice::Kind::SleepTimerFired:
             case services::Notice::Kind::PlaylistLoaded:
@@ -7218,7 +7416,7 @@ void UIManager::handleInput(int ch) {
             convert_scope_ = 3; convert_focus_ = 0;
             ui_overlay_ = UIOverlay::ConvertConfirm; redraw_needed_.store(true); return;
         }
-        if (ch == '4' && playlist_.size() > 0) {   // audio transcode: live pane entries
+        if (ch == '4' && viewed().size() > 0) {   // audio transcode: live pane entries
             convert_scope_ = 4; convert_focus_ = 0;
             ui_overlay_ = UIOverlay::ConvertConfirm; redraw_needed_.store(true); return;
         }
@@ -7360,8 +7558,8 @@ void UIManager::handleInput(int ch) {
                 if (started) marked_.clear();   // consumed: clear the marked set
             } else if (convert_scope_ == 4) {                       // live pane, audio transcode
                 std::vector<ConvertPair> pairs;
-                for (std::size_t i = 0; i < playlist_.size(); ++i) {
-                    const std::string& s = playlist_.at(i).path;
+                for (std::size_t i = 0; i < viewed().size(); ++i) {
+                    const std::string& s = viewed().at(i).path;
                     if (isCDTrackPath(s) || isStreamPath(s)) continue;   // skip radio/CD
                     if (!convertSupportedInput(s)) continue;             // decodable only
                     pairs.push_back({ s, convertDstPath(s, convert_fmt_) });
@@ -7643,8 +7841,9 @@ void UIManager::handleInput(int ch) {
                             // existing row; a [Books]/browser file joins the
                             // playlist exactly as its Enter handler would.
                             std::size_t idx = edit().addTrack(chapters_for_path_);
+                            engineproto::Command k; k.cmd = engineproto::Cmd::PlayRow; k.index = (int)idx; k.list = viewed_;
                             const engineproto::Reply started = (idx != std::string::npos && idx <= 1000000)
-                                ? send({ engineproto::Cmd::PlayRow, "", 0.0, (int)idx })
+                                ? send(k)
                                 : send({ engineproto::Cmd::PlayPath, chapters_for_path_ });
                             if (!started.started) {
                                 showTrackToast("Cannot play file", "", "");
@@ -7730,6 +7929,8 @@ void UIManager::handleInput(int ch) {
             default: return;
         }
     }
+
+    if (right_pane_ == RightPane::Playlists) { handlePlaylistsInput(ch); return; }
 
     if (right_pane_ == RightPane::Bookmarks) {
         switch (ch) {
@@ -7849,9 +8050,8 @@ void UIManager::handleInput(int ch) {
                     // field for an untagged file is honest, and untagged is why the
                     // user is here.
                     tag_edit_values_[0] = ct.title;
-                    if (tag_edit_values_[0].empty() && subj.source == InfoSource::Playlist
-                        && subj.pl_index < shown().size())
-                        tag_edit_values_[0] = shown().at(subj.pl_index).display_title;
+                    if (tag_edit_values_[0].empty() && subj.source == InfoSource::Playlist)
+                        tag_edit_values_[0] = subj.display_title;
                     tag_edit_values_[1] = ct.artist;
                     tag_edit_values_[2] = ct.album;
                     tag_edit_values_[3] = ct.genre;
@@ -8006,6 +8206,10 @@ void UIManager::handleInput(int ch) {
             showTrackToast(config_.follow_playing ? "Follow playing: ON"
                                                   : "Follow playing: OFF", "", "");
             break;
+        // Playlists. Here and nowhere earlier: these are text wherever text is typed.
+        case '(': cycleList(-1); break;
+        case ')': cycleList(+1); break;
+        case '#': openPlaylists(); break;
         case KEY_F(4):    // the playlist area: playlist <-> loaded CD
             if (ui_overlay_ == UIOverlay::None) {
                 setCdView(!cd_view_);
@@ -8619,7 +8823,7 @@ void UIManager::handleInput(int ch) {
             // Cycle playlist sort mode
             if (refuseInCdView()) break;
             edit().cycleSort();               // (the gate says "rows moved" itself)
-            pl_cursor_ = (int)playlist_.current();
+            pl_cursor_ = (int)viewed().current();
             break;
         case 'O':
             // Cycle browser sort mode
@@ -8799,7 +9003,7 @@ void UIManager::handleInput(int ch) {
             if (!pl_file.empty()) {                 // reformat popup for the focused file
                 plexp_src_ = pl_file; plexp_focus_ = 0;
                 ui_overlay_ = UIOverlay::PlaylistFormat; redraw_needed_.store(true);
-            } else if (!playlist_.empty()) {        // original pane save, unchanged
+            } else if (!viewed().empty()) {        // original pane save, unchanged
                 openInputBar(InputMode::SaveM3U, (fs::path(current_dir_) / "playlist.m3u").string());
             }
             break;
@@ -8813,7 +9017,8 @@ void UIManager::handleInput(int ch) {
             if (focus_ == Pane::Playlist) {
                 if (refuseInCdView()) break;
                 // The loaded disc plays from its own list and has no part in this.
-                const bool was_playing = audio_.state() != PlaybackState::Stopped && !deck_.discPlays();
+                // What another list plays, like the disc, has no part in this.
+                const bool was_playing = audio_.state() != PlaybackState::Stopped && !deck_.discPlays() && viewed_ == lists_.playing();
                 edit().clear();
                 if (was_playing) transport(engineproto::Cmd::Stop);
                 pl_cursor_ = 0; pl_scroll_ = 0;
@@ -8912,7 +9117,7 @@ void UIManager::handleInput(int ch) {
                     convert_src_dir_ = current_dir_;
             }
             if (convert_single_.empty() && convert_src_dir_.empty() && marked_.empty()
-                && convert_pl_file_.empty() && playlist_.size() == 0) {
+                && convert_pl_file_.empty() && viewed().size() == 0) {
                 showTrackToast("Convert", "No file, folder, marks, or playlist here", "");
                 break;
             }
@@ -9024,7 +9229,7 @@ void UIManager::handleInput(int ch) {
             audio_.setBalance(0.0f); break;
         case 'K':   // move track up (was u/U)
             if (focus_ == Pane::Playlist && refuseInCdView()) break;
-            if (focus_ == Pane::Playlist && pl_cursor_ < (int)playlist_.size()) {
+            if (focus_ == Pane::Playlist && pl_cursor_ < (int)viewed().size()) {
                 edit().moveUp((std::size_t)pl_cursor_);
                 if (pl_cursor_ > 0) --pl_cursor_;   // scroll follows via the draw-time invariant
                 // (No play is counted for a row that only moved: the gate says so.)
@@ -9039,16 +9244,16 @@ void UIManager::handleInput(int ch) {
             break;
         case 'J':   // move track down (was D)
             if (focus_ == Pane::Playlist && refuseInCdView()) break;
-            if (focus_ == Pane::Playlist && pl_cursor_ < (int)playlist_.size()) {
+            if (focus_ == Pane::Playlist && pl_cursor_ < (int)viewed().size()) {
                 edit().moveDown((std::size_t)pl_cursor_);
-                if (pl_cursor_ + 1 < (int)playlist_.size()) ++pl_cursor_;   // scroll follows via the invariant
+                if (pl_cursor_ + 1 < (int)viewed().size()) ++pl_cursor_;   // scroll follows via the invariant
                 // Same follow-sync marker refresh as K above.
                 if (auto npr = nowPlayingRow()) last_now_playing_row_ = (int)*npr;
             }
             break;
         case 'd':
             if (focus_ == Pane::Playlist && refuseInCdView()) break;
-            if (focus_ == Pane::Playlist && pl_cursor_ < (int)playlist_.size()) {
+            if (focus_ == Pane::Playlist && pl_cursor_ < (int)viewed().size()) {
                 // Stream-aware "is the cursor on the playing row" - nowPlayingRow()
                 // folds in the state()!=Stopped check and is not stale in stream mode,
                 // so deleting an unrelated row under a stream no longer stops it.
@@ -9057,7 +9262,7 @@ void UIManager::handleInput(int ch) {
                 edit().removeAt((size_t)pl_cursor_);
                 if (was_playing) transport(engineproto::Cmd::Stop);
                 // Keep cursor in bounds; scroll re-clamps via the draw-time invariant.
-                if (pl_cursor_ >= (int)playlist_.size() && pl_cursor_ > 0)
+                if (pl_cursor_ >= (int)viewed().size() && pl_cursor_ > 0)
                     --pl_cursor_;
                 // Deleting an entry above the playing track shifts current()'s
                 // index. That is no play and no track change; the gate says so.
@@ -9224,7 +9429,13 @@ void UIManager::handleInput(int ch) {
         case KEY_PPAGE: navigatePage(-1);        break;   // PgUp
         case KEY_HOME:  navigateHomeEnd(false);  break;
         case KEY_END:   navigateHomeEnd(true);   break;
+        case KEY_RIGHT:
+            if (focus_ == Pane::Playlist && right_pane_ == RightPane::Playlist
+                && (cd_view_ || lists_.count() > 1)) cycleList(+1);
+            break;
         case KEY_LEFT:
+            if (focus_ == Pane::Playlist && right_pane_ == RightPane::Playlist
+                && (cd_view_ || lists_.count() > 1)) { cycleList(-1); break; }
             if (focus_ == Pane::DirBrowser) {
                 // In ANY virtual section, Left ascends: one level where the section
                 // has levels, out of the section otherwise, and never a move of
@@ -9293,10 +9504,10 @@ void UIManager::gotoClose(bool commit) {
                                     ext == ".pls" || ext == ".xspf");
 
                 if (is_playlist && fs::exists(target)) {
-                    std::size_t before = playlist_.size();
+                    std::size_t before = viewed().size();
                     int miss = 0;
                 edit().loadPlaylist(target, &miss);
-                    std::size_t after  = playlist_.size();
+                    std::size_t after  = viewed().size();
                     if (miss > 0)
                         showTrackToast("Playlist loaded", std::to_string(miss) + " file(s) not found", "");
                     if (after > before) {
@@ -9329,6 +9540,20 @@ void UIManager::gotoClose(bool commit) {
                 redraw_needed_.store(true);
                 break;
             }
+            case InputMode::PlaylistName: {
+                std::string name = plstore::cleanName(goto_input_);
+                if (name.empty() && lists_name_for_ == NameFor::New) name = lists_.freeName();
+                if (name.empty()) break;                     // nothing typed: nothing done
+                if (lists_name_for_ == NameFor::Rename) lists_.rename(lists_name_id_, name);
+                else if (lists_name_for_ == NameFor::Copy) {
+                    if (const int made = lists_.copy(lists_name_id_, name); made != 0)
+                        lists_cursor_ = (int)lists_.placeOf(made);
+                } else {
+                    if (const int made = lists_.add(name); made != 0) showList(made);              // there it is, to be filled
+                }
+                redraw_needed_.store(true);
+                break;
+            }
             case InputMode::RecOffset: {
                 // split-trim: [T] from the [Rec] panel. Clamp 0-5000 (lead is
                 // reserved - negative folds to 0); junk keeps the prior value.
@@ -9344,14 +9569,14 @@ void UIManager::gotoClose(bool commit) {
                 for (char& c : ext) c = (char)std::tolower((unsigned char)c);
                 if (ext != ".m3u" && ext != ".m3u8" && ext != ".pls" && ext != ".xspf")
                     target += ".m3u";
-                audio_.savePlaylist(target);
+                viewed().savePlaylist(target);
                 break;
             }
             case InputMode::LoadM3U: {
-                std::size_t before = playlist_.size();
+                std::size_t before = viewed().size();
                 int miss = 0;
                 edit().loadPlaylist(target, &miss);
-                std::size_t after  = playlist_.size();
+                std::size_t after  = viewed().size();
                 if (miss > 0)
                     showTrackToast("Playlist loaded", std::to_string(miss) + " file(s) not found", "");
                 if (after > before) {
@@ -9427,7 +9652,7 @@ void UIManager::gotoClose(bool commit) {
                     setCdView(false);
                     pl_cursor_  = (int)idx;   // scroll placed by the draw-time invariant
                     right_pane_ = RightPane::Playlist;
-                    send({ engineproto::Cmd::PlayStream, url, 0.0, (int)idx });   // selects the row; connects on a worker thread
+                    { engineproto::Command k; k.cmd = engineproto::Cmd::PlayStream; k.text = url; k.index = (int)idx; k.list = viewed_; send(k); }   // selects the row; connects on a worker thread
                     showTrackToast("Negotiating Radio Stream...", label, "");
                 }
                 break;
@@ -9918,7 +10143,7 @@ void UIManager::activateSelection() {
             pl_cursor_ = (int)idx;   // reported bug fix: scroll placed by the draw-time invariant
             right_pane_ = RightPane::Playlist;
             in_radio_search_ = false;
-            send({ engineproto::Cmd::PlayStream, url, 0.0, (int)idx });   // selects the row; connects on a worker thread
+            { engineproto::Command k; k.cmd = engineproto::Cmd::PlayStream; k.text = url; k.index = (int)idx; k.list = viewed_; send(k); }   // selects the row; connects on a worker thread
             showTrackToast("Negotiating Radio Stream...", label, "");
             return;
         }
@@ -10159,7 +10384,7 @@ void UIManager::activateSelection() {
     } else {
         if (cd_view_) {
             if (pl_cursor_ >= 0 && pl_cursor_ < (int)shown().size()) playDiscRow((size_t)pl_cursor_);
-        } else if (pl_cursor_ >= 0 && pl_cursor_ < (int)playlist_.size()) {
+        } else if (pl_cursor_ >= 0 && pl_cursor_ < (int)viewed().size()) {
             // The engine selects the row and starts it. A CD track whose disc is not
             // there changes nothing: what plays goes on, from its own row. Only a file
             // or a station goes on the recent list.
@@ -10301,8 +10526,10 @@ void UIManager::enterDriveList() {
     syncDisc();
     // And if the playlist has CD tracks: which discs are they? One more read of the
     // drives with a disc in them, asked for by the same key, and not without a reason.
-    if (std::any_of(playlist_.entries().begin(), playlist_.entries().end(),
-                    [](const PlaylistEntry& p) { return cdid::isPath(p.path); })) {
+    const std::vector<ListInfo> all = lists_.all();
+    const bool cd_tracks = lists_.several() ? std::any_of(all.begin(), all.end(), [](const ListInfo& l) { return l.discs; })
+                                            : std::any_of(playlist_.entries().begin(), playlist_.entries().end(), [](const PlaylistEntry& p) { return cdid::isPath(p.path); });
+    if (cd_tracks) {
         std::vector<std::string> with;
         for (const auto& e : cd_drives_with_media_) with.push_back(opticalSpec(e));
         deck_.lookInto(with);
@@ -10372,7 +10599,8 @@ void UIManager::activateDrive(const std::string& drive_entry) {
         // The setting is asked here and nowhere else (F9, cd_preserve_playlist): the disc
         // gets a list of its own, or it replaces the playlist as it did before 1.7.
         const bool own = config_.cd_preserve_playlist;
-        const CdOpen opened = deck_.load(spec, !own);
+        // The old way takes the place of the list on screen, and plays from it.
+        const CdOpen opened = deck_.load(spec, !own, viewed_);
         syncDisc();
         switch (opened) {
             case CdOpen::Ready:
@@ -10667,17 +10895,22 @@ UIManager::InfoSubject UIManager::infoPaneSubject() const {
         return s;
     }
 
-    if (shown().empty()) return s;
+    // The row under the cursor, else what plays, else the current row. What plays may be in
+    // a list that is not on screen.
+    const PlaylistManager* list = &shown();
     std::size_t idx;
     if (focus_ == Pane::Playlist && pl_cursor_ < (int)shown().size()) idx = (std::size_t)pl_cursor_;
     else if (auto r = nowPlayingRow())                                  idx = *r;
-    else                                                                idx = shown().current();
-    if (idx >= shown().size()) idx = shown().size() - 1;   // defensive, as before
+    else {
+        if (!cd_view_ && audio_.state() != PlaybackState::Stopped) list = &playlist_;
+        idx = list->current();
+    }
+    if (list->empty()) return s;
+    if (idx >= list->size()) idx = list->size() - 1;       // defensive, as before
     s.source        = InfoSource::Playlist;
-    s.pl_index      = idx;
-    s.path          = shown().at(idx).path;
-    s.display_title = shown().at(idx).display_title;
-    s.duration_sec  = shown().at(idx).duration_sec;
+    s.path          = list->at(idx).path;
+    s.display_title = list->at(idx).display_title;
+    s.duration_sec  = list->at(idx).duration_sec;
     return s;
 }
 
@@ -11260,7 +11493,7 @@ void UIManager::appendAlbumUnderCursor() {
         return;
     }
 
-    const std::size_t before  = playlist_.size();
+    const std::size_t before  = viewed().size();
     std::size_t       missing = 0;
     for (const libidx::LibraryTrack& t : rows) {
         // OS-origin paths - the scanner's own walk produced them - so this cannot throw
@@ -11272,7 +11505,7 @@ void UIManager::appendAlbumUnderCursor() {
         // read, so re-reading it was the whole 125-158 ms of a cold album append.
         edit().addIndexedTrack(t.path, t.artist, t.title, t.duration_sec);
     }
-    const std::size_t added = playlist_.size() - before;
+    const std::size_t added = viewed().size() - before;
 
     const char* unit = (added == 1) ? " track" : " tracks";
     if (added == 0 && missing == rows.size()) {
@@ -11356,9 +11589,10 @@ const std::unordered_map<std::string, libidx::PlayStat>& UIManager::playStats() 
 // 17 files hold two entries whose counts are split between them. A byte-exact join
 // would rank on half a track's plays.
 const std::unordered_set<std::string>& UIManager::sparkleWinners() {
-    const std::uint64_t rev = playlist_.contentRevision();
-    if (!sparkle_dirty_ && rev == sparkle_pl_rev_) return sparkle_winners_;
+    const std::uint64_t rev = viewed().contentRevision();
+    if (!sparkle_dirty_ && rev == sparkle_pl_rev_ && viewed_ == sparkle_list_) return sparkle_winners_;
     sparkle_pl_rev_ = rev;
+    sparkle_list_   = viewed_;
     sparkle_dirty_  = false;
     sparkle_winners_.clear();
 
@@ -11366,13 +11600,13 @@ const std::unordered_set<std::string>& UIManager::sparkleWinners() {
     // exactly when the playlist is largest - the one case this cache exists to avoid.
     // Re-arm rather than cache the empty answer, or the final drain would leave this
     // holding "nothing sparkles" until the next mutation.
-    if (audio_.isLoading()) { sparkle_dirty_ = true; return sparkle_winners_; }
+    if (lists_.info(viewed_).loading) { sparkle_dirty_ = true; return sparkle_winners_; }
 
     const auto& ps = playStats();   // hoisted: the accessor is cheap but not free
     std::int64_t best = 0;
     std::vector<std::size_t> win;   // indices, by value - no subscript escapes
-    for (std::size_t i = 0; i < playlist_.size(); ++i) {
-        const auto& e = playlist_.at(i);
+    for (std::size_t i = 0; i < viewed().size(); ++i) {
+        const auto& e = viewed().at(i);
         // AUDIOBOOKS NEVER SPARKLE. recordPlay fires on every current-track change,
         // so RESUMING a book inflates it: a book reopened forty times would outrank a
         // song someone loves, and the annotation would be lying. isSavedBook is a scan
@@ -11390,7 +11624,7 @@ const std::unordered_set<std::string>& UIManager::sparkleWinners() {
     }
     if (win.empty() || win.size() > kSparkleMaxTies) return sparkle_winners_;  // THE TIE CAP
     for (std::size_t i : win)
-        sparkle_winners_.insert(libidx::detail::foldPathKey(playlist_.at(i).path));
+        sparkle_winners_.insert(libidx::detail::foldPathKey(viewed().at(i).path));
     return sparkle_winners_;
 }
 
@@ -12716,12 +12950,12 @@ void UIManager::drawConvertScope() {
     // [4]/[5] audio-transcode the pane / a focused playlist file's entries through
     // the same encoder as [1]-[3]; CD/stream entries are skipped (counted here).
     int pl_skip = 0;
-    for (std::size_t i = 0; i < playlist_.size(); ++i) {
-        const std::string& pp = playlist_.at(i).path;
+    for (std::size_t i = 0; i < viewed().size(); ++i) {
+        const std::string& pp = viewed().at(i).path;
         if (isCDTrackPath(pp) || isStreamPath(pp)) ++pl_skip;
     }
-    const int pl_keep = (int)playlist_.size() - pl_skip;
-    row(7, playlist_.size() > 0, playlist_.size() == 0
+    const int pl_keep = (int)viewed().size() - pl_skip;
+    row(7, viewed().size() > 0, viewed().size() == 0
         ? "[4] Playlist pane: (empty)"
         : "[4] Playlist pane: " + std::to_string(pl_keep) +
           (pl_keep == 1 ? " entry" : " entries") +
@@ -12794,8 +13028,8 @@ void UIManager::drawConvertConfirm() {
     else if (convert_scope_ == 3) scope = std::to_string((int)marked_.size()) + " marked file(s)";
     else if (convert_scope_ == 4) {
         int keep = 0;
-        for (std::size_t i = 0; i < playlist_.size(); ++i) {
-            const std::string& pp = playlist_.at(i).path;
+        for (std::size_t i = 0; i < viewed().size(); ++i) {
+            const std::string& pp = viewed().at(i).path;
             if (!isCDTrackPath(pp) && !isStreamPath(pp)) ++keep;
         }
         scope = std::to_string(keep) + (keep == 1 ? " pane entry" : " pane entries");

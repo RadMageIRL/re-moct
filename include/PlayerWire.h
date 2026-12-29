@@ -48,6 +48,10 @@ template <class V, class S> void drive(V& v, S& c) {
     v("data", c.data_frames); v("paused", c.is_paused); v("removed", c.media_removed); v("fail", c.open_fail);
     v.list("tracks", c.track_list, [](auto& w, auto& t) { cdTrack(w, t); });
 }
+template <class V, class S> void listInfo(V& v, S& l) {
+    v("id", l.id); v("name", l.name); v("rows", l.rows); v("row", l.row); v("rev", l.rev); v("base", l.base); v("crev", l.content);
+    v("sec", l.seconds); v("sort", l.sort); v("pend", l.pending); v("load", l.loading); v("discs", l.discs);
+}
 template <class V, class S> void situation(V& v, S& s) {
     v("st", s.state); v.object("track", s.track, [](auto& w, auto& t) { track(w, t); });
     v("dur", s.duration); v("br", s.bitrate); v("bpm", s.bpm); v("vol", s.volume); v("bal", s.balance); v("speed", s.speed);
@@ -65,6 +69,7 @@ template <class V, class S> void situation(V& v, S& s) {
     v("cok", s.cover_key); v("cod", s.cover_done); v("cov", s.cover_version); v("cos", s.cover_size);
     v("rrev", s.rows_rev); v("rbase", s.rows_base); v("crev", s.content_rev); v("qrev", s.queue_rev); v("rows", s.rows); v("row", s.row); v("queue", s.queue);
     v("shuf", s.shuffle); v("load", s.loading); v("rep", s.repeat); v("sort", s.sort); v("pend", s.pending);
+    v.list("lists", s.lists, [](auto& w, auto& l) { listInfo(w, l); }); v("lplay", s.list_playing); v("lshow", s.list_shown);
     v("srev", s.settings_rev); v("clients", s.clients);
 }
 
@@ -250,6 +255,7 @@ struct Ask {
     std::string   op, path, artist, title;                     // Edit; Record: station in title, folder in path
     int           duration = 0;
     long long     index = -1;                                  // Edit; Cover: the byte to begin with
+    int           list = 0;                                    // Edit: which playlist (0: the one that plays)
     std::vector<std::uint64_t> rows;                           // Edit: the rows to take out
     RecOptions    record;
     std::map<int, nowplaying::DiscTrack> titles; bool assumed = false;
@@ -305,20 +311,22 @@ inline bool decodeAsk(const std::string& text, Ask& out, std::string& why) {
     out.kind = a.kind;                                                          // so that the caller knows whose mistake it is
     Reader r(j, why);
     r("id", a.id); out.id = a.id;
-    r("viz", a.viz); r("cover", a.cover); r("op", a.op); r("path", a.path); r("artist", a.artist); r("title", a.title); r("duration", a.duration); r("index", a.index);
+    r("viz", a.viz); r("cover", a.cover); r("op", a.op); r("path", a.path); r("artist", a.artist); r("title", a.title); r("duration", a.duration); r("index", a.index); r("list", a.list);
     if (!r.ok) return false;
     if (a.path.size() > kMaxText || a.artist.size() > kMaxText || a.title.size() > kMaxText) { why = "a text is too long"; return false; }
     if (a.kind == Ask::Kind::Edit) {
         static const char* const ops[] = { "add_track", "add_indexed", "add_stream", "add_cd", "add_cue", "add_folder", "load", "remove", "remove_rows", "clear",
-                                           "up", "down", "sort", "title", "queue_add", "queue_remove", "queue_remove_rows", "queue_clear", "replace" };
+                                           "up", "down", "sort", "title", "queue_add", "queue_remove", "queue_remove_rows", "queue_clear", "replace",
+                                           "retitle", "list_new", "list_copy", "list_name", "list_up", "list_down", "list_remove", "list_show" };
         if (std::none_of(std::begin(ops), std::end(ops), [&](const char* o) { return a.op == o; })) { why = "unknown change"; return false; }
         if (a.duration < 0) { why = "duration is wrong"; return false; }
+        if (a.list < 0) { why = "no such playlist"; return false; }
         if (const auto it = j.find("rows"); it != j.end()) {
             if (!it->is_array()) { why = "rows are wrong"; return false; }
             std::uint64_t last = 0; bool first = true;
             for (const auto& e : *it) { std::uint64_t n = 0; if (!Reader::one(e, n) || (!first && n <= last)) { why = "rows are wrong"; return false; } last = n; first = false; a.rows.push_back(n); }
         }
-        const bool needs_path = a.op == "add_track" || a.op == "add_indexed" || a.op == "add_stream" || a.op == "add_cd" || a.op == "add_cue" || a.op == "add_folder" || a.op == "load" || a.op == "queue_add" || a.op == "replace";
+        const bool needs_path = a.op == "add_track" || a.op == "add_indexed" || a.op == "add_stream" || a.op == "add_cd" || a.op == "add_cue" || a.op == "add_folder" || a.op == "load" || a.op == "queue_add" || a.op == "replace" || a.op == "retitle";
         if (needs_path && a.path.empty()) { why = "nothing was named"; return false; }
         const bool needs_index = a.op == "remove" || a.op == "up" || a.op == "down" || a.op == "title" || a.op == "queue_remove";
         if (needs_index && (a.index < 0 || a.index > 10000000)) { why = "no such row"; return false; }

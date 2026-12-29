@@ -93,6 +93,18 @@ struct RecorderInfo {
     const std::string& lastError() const { return error; }
 };
 
+// One of several playlists, without its rows (Playlists.h).
+struct ListInfo {
+    int           id = 0;                         // never changes and never comes again
+    std::string   name;
+    std::uint64_t rows = 0, row = 0;              // how many, and the current one
+    std::uint64_t rev = 0, base = 0, content = 0; // PlaylistManager::rowsRevision, rowsBase, contentRevision
+    std::uint64_t seconds = 0;                    // all of it together
+    int           sort = 0, pending = 0;          // pending: files a loader has still to add
+    bool          loading = false;
+    bool          discs = false;                  // tracks of a CD are among the rows
+};
+
 class PlayerPort {
 public:
     virtual ~PlayerPort() = default;
@@ -183,11 +195,26 @@ public:
     void rowMoved(int row = -1)       { command(engineproto::Cmd::RowMoved, 0.0, row); }   // -1: where it is now
 
     // ── The playlist and the queue ──────────────────────────────────────────
+    // The list that plays, and the queue, repeat and shuffle.
     virtual const PlaylistManager& playlist() const = 0;
-    virtual PlaylistGate&          edit() = 0;
-    virtual bool                   savePlaylist(const std::string& path) = 0;
-    virtual int                    loadingCount() const = 0;    // rows a background loader has still to install
-    virtual bool                   isLoading() const = 0;
+    // Changes. `list`: the number of the playlist they are for (0: the one that plays).
+    // It holds until edit() is called again. The queue is one for all.
+    virtual PlaylistGate&          edit(int list = 0) = 0;
+
+    // ── Several playlists. An interface uses ListsClient.h ──────────────────
+    // They are the engine's: what is in them, which one plays, and the files they are kept
+    // in. Which one is on screen is each interface's own.
+    virtual bool                   severalLists() const = 0;          // false: an older engine, with one
+    virtual std::vector<ListInfo>  lists() const = 0;                 // never empty
+    virtual int                    playingList() const = 0;           // 0: it was deleted
+    virtual int                    shownList() const = 0;             // the one that was on screen last, anywhere
+    // This interface shows that one from now on.
+    virtual void                   showList(int id) = 0;
+    // Its rows: of the list that plays or of the one this interface shows. Of any other: none.
+    virtual const PlaylistManager& rows(int id) const = 0;
+    // All rows of all lists. For something rare: an interface of an engine in another
+    // process has to fetch those it does not have.
+    virtual void                   eachList(const std::function<void(const PlaylistManager&)>& f) = 0;
 
     // ── What happened ───────────────────────────────────────────────────────
     // Notices this interface has not seen yet, oldest first.

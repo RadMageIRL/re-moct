@@ -86,29 +86,31 @@ std::string PlaylistManager::displayTitleFor(const std::string& path,
     return path_stem(path);
 }
 
-void PlaylistManager::populateMetadata(PlaylistEntry& entry) {
+bool PlaylistManager::populateMetadata(PlaylistEntry& entry) {
     // A CUE virtual track: its words come from the sheet, not from the tags of
     // the album file it lies in. A sheet that is gone leaves a row that says
     // which track of which sheet it was; playing it fails like any missing file.
     if (cue::isCuePath(entry.path)) {
         cue::VirtualTrack vt;
-        if (cue::resolve(entry.path, vt)) {
+        const bool there = cue::resolve(entry.path, vt);
+        if (there) {
             entry.display_title = displayTitleFor(entry.path, vt.performer, vt.title);
             entry.duration_sec  = vt.duration_sec;
         } else {
             entry.display_title = foldForDisplay(path_stem(cue::containerOf(entry.path)))
                                   + " [" + std::to_string(cue::trackOf(entry.path)) + "]";
         }
-        return;
+        return there;
     }
     entry.display_title = path_stem(entry.path);
     tagfile::Ref ref(entry.path, true, TagLib::AudioProperties::Fast);
-    if (ref.isNull()) return;
+    if (ref.isNull()) return false;
     if (auto* tag = ref.tag(); tag)
         entry.display_title = displayTitleFor(entry.path,
                                               tag->artist().to8Bit(true),
                                               tag->title().to8Bit(true));
     entry.duration_sec = tagfile::audio(ref, entry.path).seconds();
+    return true;
 }
 
 // THE membership test. See the header for why it folds and why it must never split a
@@ -704,7 +706,7 @@ int PlaylistManager::loadPlaylist(const std::string& path) {
 void PlaylistManager::sortBy(SortMode mode) {
     if (entries_.empty()) return;
     sort_mode_ = mode;
-    touched();
+    if (mode != SortMode::None) touched();
     // Remember which track is current so we can restore it after sort
     std::string current_path = entries_[current_].path;
 
@@ -765,65 +767,93 @@ void PlaylistManager::addDirectoryAsync(const std::string& dir_path) {
     if (found.empty()) return;
 
     // Push paths onto the work queue - skip any already in playlist
+    Loader& l = loader();
     {
-        std::lock_guard<std::mutex> lk(work_mutex_);
+        std::lock_guard<std::mutex> lk(l.work_mutex);
         for (auto& p : found) {
             // Check against existing entries (UI thread owns entries_ but
             // we're on UI thread here so this is safe). Slice 15: through
             // indexOfPath, so a directory add obeys the same equality rule as
             // every other add rather than its own byte compare.
             if (indexOfPath(p) == std::string::npos) {
-                work_queue_.push(std::move(p));
-                pending_count_.fetch_add(1);
+                l.work.push(std::move(p));
+                l.pending.fetch_add(1);
+                l.adding.store(true);
             }
         }
     }
-
-    // Start worker thread if not already running
-    if (!loader_running_.load()) {
-        if (loader_thread_.joinable()) loader_thread_.join();
-        loader_running_.store(true);
-        loader_thread_ = std::thread(&PlaylistManager::loaderWorker, this);
-    }
+    l.start();
 }
 
-void PlaylistManager::loaderWorker() {
+void PlaylistManager::refreshAsync() {
+    Loader& l = loader();
+    {
+        std::lock_guard<std::mutex> lk(l.work_mutex);
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            const PlaylistEntry& e = entries_[i];
+            if (isCDTrackPath(e.path) || isStreamPath(e.path)) continue;
+            l.again.push({ e.path, i, e.display_title });
+        }
+    }
+    l.start();
+}
+
+void PlaylistManager::Loader::start() {
+    if (running.load()) return;
+    if (thread.joinable()) thread.join();
+    running.store(true);
+    thread = std::thread(&Loader::run, this);
+}
+
+void PlaylistManager::Loader::run() {
     while (true) {
-        std::string path;
+        Refresh job; bool refresh = false;
         {
-            std::lock_guard<std::mutex> lk(work_mutex_);
-            if (work_queue_.empty()) { loader_running_.store(false); break; }
-            path = std::move(work_queue_.front());
-            work_queue_.pop();
+            std::lock_guard<std::mutex> lk(work_mutex);
+            if (stop.load() || (work.empty() && again.empty())) { running.store(false); break; }
+            if (!work.empty()) { job.path = std::move(work.front()); work.pop(); }
+            else { job = std::move(again.front()); again.pop(); refresh = true; }
         }
-        // Check for duplicate before doing expensive TagLib work
+        Done d;
+        d.entry.path = job.path;
+        d.entry.display_title = path_stem(job.path);
+        d.refresh = refresh; d.row = job.row; d.title = std::move(job.title);
+        const bool read = populateMetadata(d.entry);
+        if (refresh && !read) continue;          // gone or unreadable: the row keeps its words
         {
-            std::lock_guard<std::mutex> lk(done_mutex_);
-            // Can't safely check entries_ from worker thread (UI thread owns it)
-            // but we can check done_queue_ for duplicates within this batch
+            std::lock_guard<std::mutex> lk(done_mutex);
+            done.push(std::move(d));
         }
-        PlaylistEntry entry;
-        entry.path = path;
-        entry.display_title = path_stem(path);
-        populateMetadata(entry);
-        pending_count_.fetch_sub(1);
-        {
-            std::lock_guard<std::mutex> lk(done_mutex_);
-            done_queue_.push(std::move(entry));
-        }
+        if (refresh) continue;
+        std::lock_guard<std::mutex> lk(work_mutex);
+        if (pending.fetch_sub(1) == 1) adding.store(false);
     }
 }
 
 bool PlaylistManager::drainPending() {
-    std::queue<PlaylistEntry> local;
+    if (!loader_) return false;
+    std::queue<Loader::Done> local;
     {
-        std::lock_guard<std::mutex> lk(done_mutex_);
-        std::swap(local, done_queue_);
+        std::lock_guard<std::mutex> lk(loader_->done_mutex);
+        std::swap(local, loader_->done);
     }
     if (local.empty()) return false;
+    bool added = false, changed = false;
     while (!local.empty()) {
-        PlaylistEntry e = std::move(local.front());
+        Loader::Done d = std::move(local.front());
         local.pop();
+        PlaylistEntry& e = d.entry;
+        if (d.refresh) {
+            // The row may have moved, gone or been renamed since it was asked about.
+            std::size_t at = d.row;
+            if (at >= entries_.size() || entries_[at].path != e.path)
+                for (at = 0; at < entries_.size() && entries_[at].path != e.path; ++at) {}
+            if (at >= entries_.size() || entries_[at].display_title != d.title) continue;
+            if (entries_[at].display_title == e.display_title && entries_[at].duration_sec == e.duration_sec) continue;
+            entries_[at] = std::move(e);
+            touched(); changed = true;
+            continue;
+        }
         // Dedup check - skip if path already in playlist. Slice 15: the same rule
         // as every other add. This one matters twice over, because the worker
         // cannot check entries_ and a batch can contain its own duplicates.
@@ -832,7 +862,33 @@ bool PlaylistManager::drainPending() {
             ++content_rev_;         // membership changed; see contentRevision()
             touched(true);
         }
+        added = true;
     }
+    if (added) rebuildShuffleOrder();
+    return added || changed;
+}
+
+// ─── One of several playlists ───────────────────────────────────────────────────
+
+void PlaylistManager::swapRows(PlaylistManager& o) {
+    std::swap(entries_, o.entries_);
+    std::swap(content_rev_, o.content_rev_);
+    std::swap(rows_rev_, o.rows_rev_);
+    std::swap(rows_base_, o.rows_base_);
+    std::swap(current_, o.current_);
+    std::swap(shuffle_order_, o.shuffle_order_);
+    std::swap(shuffle_pos_, o.shuffle_pos_);
+    std::swap(sort_mode_, o.sort_mode_);
+    std::swap(last_load_missing_, o.last_load_missing_);
+    std::swap(loader_, o.loader_);
+    // The order of shuffle was made for the setting it had there.
+    if (shuffle_ != o.shuffle_) { rebuildShuffleOrder(); o.rebuildShuffleOrder(); }
+}
+
+void PlaylistManager::restoreRows(std::vector<PlaylistEntry> rows, std::size_t current) {
+    entries_ = std::move(rows);
+    current_ = current < entries_.size() ? current : 0;
+    sort_mode_ = SortMode::None;
+    ++content_rev_; touched();
     rebuildShuffleOrder();
-    return true;
 }

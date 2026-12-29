@@ -99,6 +99,10 @@ struct Command {
     bool          flag   = false;
     std::uint64_t id     = 0;        // chosen by the sender, returned in the reply
     std::string   text2 {};          // only where the command says so (last, so that the short forms stay as they are)
+    // Which playlist, by its number (Playlists.h). 0: the one that plays. PlayRow, PlayStream,
+    // Next, Previous and CdLoad make it the one that plays; PlaylistAdd, PlaylistRemove,
+    // PlaylistClear and CdAppend are for its rows. An older engine has one and does not look.
+    int           list = 0;
 };
 
 enum class Result : int {
@@ -210,6 +214,7 @@ inline bool tracksOk(const std::string& t, std::string& why) {
 // True when the command may reach the engine. `why` says what is wrong otherwise.
 inline bool validate(const Command& c, std::string& why) {
     why.clear();
+    if (c.list < 0) { why = "no such playlist"; return false; }
     switch (c.cmd) {
         case Cmd::Play:
         case Cmd::QueueAdd:

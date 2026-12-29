@@ -278,6 +278,19 @@ owns the drive, and which. While it does, that drive is refused to everybody els
 playlist, a station and the media keys go on. If the interface dies in a rip, the engine is
 told by the end of the connection.
 
+**Several playlists** (`include/Playlists.h`, the same class as in the player) are a member of
+the engine: their names, order, rows and files, which one plays, and which one was on screen
+last. One object is always the playing list, and lists change places with it. The state has a
+line for each list (number, name, rows, current row, revisions, length, sort), so an interface
+can draw the list of playlists without the rows. It fetches the rows of two: the one that plays
+and the one it shows. A command, a change or a request for rows may carry `list`, the number of
+a playlist; without it, it is for the one that plays. Numbers are not used twice, and a change
+for a list that was deleted is refused. The changes to the lists themselves are `list_new`,
+`list_copy`, `list_name`, `list_up`, `list_down`, `list_remove` and `list_show`.
+
+An older engine sends no lists: the interface then shows its one playlist, and says so when
+another one is wanted. An older interface sends no numbers and works on the playing list.
+
 **The CD beside the playlist** (`include/CdDeck.h`, the same class as in the player) is a member
 of the engine. It keeps the loaded disc, the disc's own list, whose turn it is, what the disc
 interrupted, and the tracks of CDs in the playlist, each tied to the disc ID that is computed
@@ -287,11 +300,11 @@ changes it with commands, and is the same code in the player and attached.
 
 | | whose |
 |---|---|
-| the playlist, the queue, the CD tracks in it and their words | the engine's; saved with the session |
+| the playlists, the queue, the CD tracks in them and their words | the engine's; the playlists are saved within a second of a change |
 | the loaded disc, its rows and titles, the row that plays | the engine's |
 | whether the disc's list plays; what it interrupted (path, place) | the engine's |
 | which discs are in which drive, as far as it was looked | the engine's |
-| whether the CD or the playlist is on screen; two cursors, two scroll positions; marked tracks | each interface's |
+| whether the CD or the playlist is on screen, and which playlist; two cursors, two scroll positions; marked tracks | each interface's |
 | the MusicBrainz release, the picker, the rip and the question after it | the interface's that began it |
 | `cd_preserve_playlist` | a setting; the interface asks it when a disc is loaded there, and says `flag` with `cd_load` for the old way |
 

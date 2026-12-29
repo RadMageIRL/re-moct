@@ -41,7 +41,8 @@ public:
     virtual void cycleSort() = 0;
     virtual void setDisplayTitle(std::size_t index, const std::string& title) = 0;
     // The first row that has this path gets this file in its place (a CD track that was
-    // ripped). False: no such row, or the file is none, or it is in the list already.
+    // ripped), in every playlist. False: no such row, or the file is none, or it is in the
+    // list already.
     virtual bool replacePath(const std::string& path, const std::string& file) = 0;
 
     // ── The play queue ───────────────────────────────────────────────────────
@@ -54,17 +55,27 @@ public:
     // are is decided on the side that asks, on the rows it sees.
     template <class Pred> void removeIf(Pred pred) {
         std::vector<std::size_t> rows;
-        const auto& e = playlist().entries();
+        const auto& e = edited().entries();
         for (std::size_t i = 0; i < e.size(); ++i) if (pred(e[i])) rows.push_back(i);
         removeRows(rows);
     }
     template <class Pred> void queueRemoveIf(Pred pred) {
         std::vector<std::size_t> rows;
-        const auto& p = playlist();
+        const auto& p = queued();
         for (int i = 0; i < p.queueSize(); ++i) if (pred(p.queueAt(i))) rows.push_back(static_cast<std::size_t>(i));
         queueRemoveRows(rows);
     }
 
+    // ── The playlists themselves (Playlists.h) ───────────────────────────────
+    virtual int  newList(const std::string& name) = 0;               // an empty one at the end; its number, 0: it was not made
+    virtual int  copyList(int id, const std::string& name) = 0;      // behind the one it is a copy of
+    virtual bool renameList(int id, const std::string& name) = 0;
+    virtual bool moveList(int id, int step) = 0;
+    virtual bool removeList(int id) = 0;                             // the last one stays
+    // This file has other words now: in every list that has it.
+    virtual void retitle(const std::string& path, const std::string& title) = 0;
+
 protected:
-    virtual const PlaylistManager& playlist() const = 0;
+    virtual const PlaylistManager& edited() const = 0;               // the list the changes are for
+    virtual const PlaylistManager& queued() const = 0;               // the one that holds the queue
 };

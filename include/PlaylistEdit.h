@@ -18,9 +18,11 @@
 // that used to remember this themselves no longer have to.
 
 #include "AudioManager.h"
+#include "LibraryIndex.h"       // foldPathKey
 #include "PlaybackServices.h"
 #include "PlaylistGate.h"
 #include "PlaylistManager.h"
+#include "Playlists.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -30,62 +32,90 @@
 
 class PlaylistEdit final : public PlaylistGate {
 public:
-    PlaylistEdit(PlaylistManager& playlist, PlaybackServices& services, AudioManager& audio)
-        : pl_(playlist), services_(services), audio_(audio) {}
+    PlaylistEdit(PlaylistManager& playing, Playlists& lists, PlaybackServices& services, AudioManager& audio)
+        : queue_(playing), lists_(lists), services_(services), audio_(audio) {}
+
+    // Which playlist the changes below are for, by its number. 0, or one that is not there
+    // any more: the one that plays, and if that was deleted, the one on screen.
+    static int which(const Playlists& lists, int list) { return lists.has(list) ? list : lists.playing() != 0 ? lists.playing() : lists.shownId(); }
+    PlaylistEdit& on(int list) { list_ = which(lists_, list); return *this; }
 
     // What each of these does for a client is said in PlaylistGate.h.
-    std::size_t addTrack(const std::string& path) override                      { ++edits_; return pl_.addTrack(path); }
+    std::size_t addTrack(const std::string& path) override                      { ++edits_; return pl().addTrack(path); }
     std::size_t addIndexedTrack(const std::string& path, const std::string& artist,
-                                const std::string& title, int duration_sec) override { ++edits_; return pl_.addIndexedTrack(path, artist, title, duration_sec); }
-    std::size_t addStream(const std::string& url, const std::string& title) override { ++edits_; return pl_.addStream(url, title); }
+                                const std::string& title, int duration_sec) override { ++edits_; return pl().addIndexedTrack(path, artist, title, duration_sec); }
+    std::size_t addStream(const std::string& url, const std::string& title) override { ++edits_; return pl().addStream(url, title); }
     std::size_t addCDTrack(const std::string& fake_path, const std::string& title,
-                           int duration_sec) override                           { ++edits_; return pl_.addCDTrack(fake_path, title, duration_sec); }
-    std::size_t addCueAlbum(const std::string& container, int* added = nullptr) override { ++edits_; return pl_.addCueAlbum(container, added); }
-    void        addDirectoryAsync(const std::string& dir_path) override         { ++edits_; pl_.addDirectoryAsync(dir_path); }
-    void        addDirectory(const std::string& dir_path)                       { ++edits_; pl_.addDirectory(dir_path); }
+                           int duration_sec) override                           { ++edits_; return pl().addCDTrack(fake_path, title, duration_sec); }
+    std::size_t addCueAlbum(const std::string& container, int* added = nullptr) override { ++edits_; return pl().addCueAlbum(container, added); }
+    void        addDirectoryAsync(const std::string& dir_path) override         { ++edits_; pl().addDirectoryAsync(dir_path); }
+    void        addDirectory(const std::string& dir_path)                       { ++edits_; pl().addDirectory(dir_path); }
     int         loadPlaylist(const std::string& path, int* missing = nullptr) override {
         ++edits_;
-        const int n = pl_.loadPlaylist(path);
-        if (missing) *missing = pl_.lastLoadMissing();
+        const int n = pl().loadPlaylist(path);
+        if (missing) *missing = pl().lastLoadMissing();
         return n;
     }
 
     // Whoever moves the current row for a reason that is no start says so to the
-    // play-count trigger; that is done here and not left to the callers.
-    void removeAt(std::size_t index) override { ++edits_; pl_.removeAt(index); services_.rowMoved(); }
-    void clear() override                     { ++edits_; pl_.clear(); if (on_clear) on_clear(); }
-    std::function<void()> on_clear;           // set by the engine
+    // play-count trigger; that is done here and not left to the callers. It looks at the
+    // list that plays only.
+    void removeAt(std::size_t index) override { ++edits_; pl().removeAt(index); moved(); }
+    void clear() override                     { ++edits_; pl().clear(); if (plays() && on_clear) on_clear(); }
+    std::function<void()> on_clear;           // set by the engine: the list that plays was emptied
     // As before, that the current row may shift is not said to the trigger.
     void removeRows(const std::vector<std::size_t>& rows) override {
         ++edits_;
         std::size_t i = 0, k = 0;
-        pl_.removeIf([&](const PlaylistEntry&) {
+        pl().removeIf([&](const PlaylistEntry&) {
             const bool hit = k < rows.size() && rows[k] == i;
             if (hit) ++k;
             ++i;
             return hit;
         });
     }
-    void moveUp(std::size_t index) override   { ++edits_; pl_.moveUp(index);   services_.rowMoved(); }
-    void moveDown(std::size_t index) override { ++edits_; pl_.moveDown(index); services_.rowMoved(); }
-    void cycleSort() override                 { ++edits_; pl_.cycleSort();     services_.rowMoved(); }
-    void setDisplayTitle(std::size_t index, const std::string& title) override { ++edits_; pl_.setDisplayTitle(index, title); }
+    void moveUp(std::size_t index) override   { ++edits_; pl().moveUp(index);   moved(); }
+    void moveDown(std::size_t index) override { ++edits_; pl().moveDown(index); moved(); }
+    void cycleSort() override                 { ++edits_; pl().cycleSort();     moved(); }
+    void setDisplayTitle(std::size_t index, const std::string& title) override { ++edits_; pl().setDisplayTitle(index, title); }
 
     bool replacePath(const std::string& path, const std::string& file) override {
         ++edits_;
-        const bool done = pl_.replacePath(path, file);
+        bool done = false;
+        lists_.each([&](PlaylistManager& l) { done = l.replacePath(path, file) || done; });
         if (done) audio_.clearNext();         // what was armed may have been the old entry
         return done;
+    }
+    void retitle(const std::string& path, const std::string& title) override {
+        ++edits_;
+        const std::string key = libidx::detail::foldPathKey(path);
+        lists_.each([&](PlaylistManager& l) {
+            for (std::size_t i = 0; i < l.size(); ++i)
+                if (libidx::detail::foldPathKey(l.at(i).path) == key) { l.setDisplayTitle(i, title); break; }
+        });
     }
 
     // Queued: whatever was armed behind the playing track is dropped, so that a
     // crossfade can not pass the queue by and play the wrong track.
-    void queueAdd(const PlaylistEntry& e) override { ++edits_; pl_.queueAdd(e); audio_.clearNext(); }
-    void queueRemoveAt(int index) override         { ++edits_; pl_.queueRemoveAt(index); }
-    void queueClear() override                     { ++edits_; pl_.queueClear(); }
+    void queueAdd(const PlaylistEntry& e) override { ++edits_; queue_.queueAdd(e); audio_.clearNext(); }
+    void queueRemoveAt(int index) override         { ++edits_; queue_.queueRemoveAt(index); }
+    void queueClear() override                     { ++edits_; queue_.queueClear(); }
     void queueRemoveRows(const std::vector<std::size_t>& rows) override {
         ++edits_;
-        for (std::size_t k = rows.size(); k-- > 0; ) pl_.queueRemoveAt(static_cast<int>(rows[k]));
+        for (std::size_t k = rows.size(); k-- > 0; ) queue_.queueRemoveAt(static_cast<int>(rows[k]));
+    }
+
+    int  newList(const std::string& name) override            { ++edits_; return lists_.add(name); }
+    int  copyList(int id, const std::string& name) override   { ++edits_; return lists_.copy(id, name); }
+    bool renameList(int id, const std::string& name) override { ++edits_; return lists_.rename(id, name); }
+    bool moveList(int id, int step) override                  { ++edits_; return lists_.move(id, step); }
+    // The one that plays: its track plays to its end, and then there is no next.
+    bool removeList(int id) override {
+        ++edits_;
+        const bool played = id == lists_.playing();
+        if (!lists_.remove(id)) return false;
+        if (played) { audio_.clearNext(); services_.rowMoved(); }
+        return true;
     }
 
     // How many changes were asked for so far. For tests, and for a client that
@@ -93,10 +123,16 @@ public:
     std::uint64_t edits() const { return edits_; }
 
 protected:
-    const PlaylistManager& playlist() const override { return pl_; }
+    const PlaylistManager& edited() const override { return std::as_const(lists_).rows(which(lists_, list_)); }
+    const PlaylistManager& queued() const override { return queue_; }
 private:
-    PlaylistManager&  pl_;
+    PlaylistManager& pl()    { return lists_.rows(which(lists_, list_)); }
+    bool             plays() { return which(lists_, list_) == lists_.playing(); }
+    void             moved() { if (plays()) services_.rowMoved(); }
+    PlaylistManager&  queue_;                 // the object that plays: it holds the queue
+    Playlists&        lists_;
     PlaybackServices& services_;
     AudioManager&     audio_;
+    int               list_  = 0;
     std::uint64_t     edits_ = 0;
 };

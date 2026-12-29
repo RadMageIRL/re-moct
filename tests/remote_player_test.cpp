@@ -18,6 +18,7 @@
 #include "Engine.h"
 #include "EngineServer.h"
 #include "LocalPlayer.h"
+#include "ListsClient.h"
 #include "RemotePlayer.h"
 
 #include <atomic>
@@ -73,7 +74,8 @@ static std::string readAll(PlayerPort& p) {
     num("drain", p.recordingDrainSupported()); num("copy", p.recordingCopySupported()); const RecorderInfo r = p.recorder(); num("rec", r.recording()); num("cut", r.cutIndex()); num("cuts", r.finishedCuts()); num("ads", r.adsSkipped()); add("rerr", r.lastError());
     num("cd", p.cdMode()); num("cdt", p.cdCurrentTrack()); num("cdd", p.cdDurationSec()); const CdInfo c = p.cdSource(); add("drive", c.driveLetter()); add("model", c.driveModel()); num("tracks", static_cast<double>(c.tracks().size())); num("fail", static_cast<int>(c.lastOpenFail()));
     num("slm", p.sleepMinutes()); num("sll", p.sleepRemaining()); num("ep", p.playingEpisode()); add("epid", p.episodeId()); add("epp", p.episodePath()); add("epa", p.episodeExtras().art); add("epd", p.episodeExtras().art_disk); add("epc", p.episodeExtras().chapters); num("epf", p.episodeExtras().art_is_feed);
-    num("load", p.isLoading());
+    for (const ListInfo& l : p.lists()) { num("list", l.id); add("name", l.name); num("n", static_cast<double>(l.rows)); num("at", static_cast<double>(l.row)); num("rev", static_cast<double>(l.rev)); num("sum", static_cast<double>(l.seconds)); num("sort", l.sort); num("load", l.loading); num("discs", l.discs); }
+    num("plays", p.playingList()); num("several", p.severalLists());
     return s + rowsOf(p.playlist());
 }
 
@@ -199,7 +201,7 @@ static void changes(World& w) {
     e.clear(); e.addDirectoryAsync(w.dir.string()); for (int i = 0; i < 200 && a->playlist().size() < 4; ++i) { a->pump(); nap(20); } CHECK(a->playlist().size() == 4 && seen());
     { std::ofstream s(w.dir / "x.cue"); s << "FILE \"D long.wav\" WAVE\n TRACK 01 AUDIO\n  TITLE \"One\"\n  INDEX 01 00:00:00\n TRACK 02 AUDIO\n  TITLE \"Two\"\n  INDEX 01 00:30:00\n"; } int added = 0; e.clear(); CHECK(e.addCueAlbum((w.dir / "x.cue").string(), &added) == 0 && added == 2 && seen() && a->playlist().at(1).display_title.find("Two") != std::string::npos);
     e.removeAt(999); CHECK(a->alive() && seen());                              // no such row: refused, nothing breaks
-    CHECK(a->savePlaylist((w.dir / "saved.m3u").string()) && fs::exists(w.dir / "saved.m3u"));
+    CHECK(a->playlist().savePlaylist((w.dir / "saved.m3u").string()) && fs::exists(w.dir / "saved.m3u"));      // from its copy of the rows
     // Three at once, at random: two clients on threads of their own and the engine's own side.
     e.clear(); std::atomic<bool> go { true }; std::atomic<int> made { 0 };
     auto worker = [&](PlaylistGate& g, const std::function<const PlaylistManager&()>& list, const std::function<void(const std::function<void()>&)>& held, unsigned seed) {
@@ -216,6 +218,76 @@ static void changes(World& w) {
     worker(w.engine->edit(), [&]() -> const PlaylistManager& { return w.pl; }, [&](const std::function<void()>& f2) { Engine::Guard g(*w.engine); f2(); }, 3); t1.join(); t2.join(); (void)go;
     CHECK(made.load() == 480 && seen());
     std::printf("changes: 480 by three at once, %zu rows left, the same everywhere\n", a->playlist().size());
+}
+
+// Several playlists: each interface shows one of its own, one plays, and it is the engine that has them all.
+static void severalLists(World& w) {
+    auto a = w.attach(), b = w.attach(); CHECK(a && b); if (!a || !b) return;
+    ListsClient la(*a), lb(*b); { Engine::Guard g(*w.engine); w.am.stop(); }
+    auto even = [&] { for (int i = 0; i < 8; ++i) { a->pump(); b->pump(); nap(8); } };
+    CHECK(la.several() && la.count() == 1 && la.playing() == la.idAt(0));
+    const int one = la.idAt(0); a->edit(one).clear(); a->edit(one).queueClear(); while (a->playlist().sortMode() != PlaylistManager::SortMode::None) a->edit(one).cycleSort(); a->edit(one).addTrack(w.LONGA); a->edit(one).addTrack(w.A);
+    const int two = la.add("Two"), three = la.add("Three"); CHECK(two > 0 && three > two && la.count() == 3 && la.info(two).rows == 0 && la.name(three) == "Three");
+    la.shown(two); CHECK(a->edit(two).addTrack(w.B) == 0 && a->edit(two).addTrack(w.C) == 1 && la.rows(two).size() == 2 && a->playlist().size() == 2 && a->playlist().at(0).path == w.LONGA);
+    CHECK(a->edit(three).addTrack(w.C) == 0 && la.info(three).rows == 1 && la.info(three).seconds == 3 && la.rows(three).empty());                               // not on screen here: known, not fetched
+    even(); lb.shown(three); CHECK(lb.rows(three).size() == 1 && lb.rows(three).at(0).path == w.C && la.rows(two).size() == 2 && lb.name(two) == "Two");
+
+    // A row of the list on screen is played: that list plays, for everybody. What the other one shows stays.
+    engineproto::Command k; k.cmd = Cmd::PlayRow; k.index = 0; k.list = one; CHECK(a->execute(k).started && la.playing() == one);
+    k.index = 1; k.list = two; CHECK(a->execute(k).started && la.playing() == two && a->playlist().at(1).path == w.C && a->playlist().current() == 1 && la.rows(two).size() == 2);
+    even(); CHECK(lb.playing() == two && b->playlist().size() == 2 && b->playlist().at(0).path == w.B && lb.rows(three).size() == 1);
+    k.index = 0; k.list = three; CHECK(b->execute(k).started && lb.playing() == three && b->playlist().size() == 1 && lb.rows(three).size() == 1);                // the one on screen here changes its place with the playing one
+    even(); CHECK(la.playing() == three && a->playlist().size() == 1 && la.rows(two).size() == 2 && la.rows(two).at(1).path == w.C);
+    k.index = 5; k.list = one; CHECK(a->execute(k).result == engineproto::Result::Refused && la.playing() == three && a->state() == PlaybackState::Playing);        // no such row: nothing changes
+    k.index = 0; k.list = 999; CHECK(a->execute(k).result == engineproto::Result::Refused || la.playing() == three);
+
+    // Next and previous go on in the list that plays, wherever they are pressed.
+    k.index = 0; k.list = one; CHECK(b->execute(k).started); even();
+    engineproto::Command nx; nx.cmd = Cmd::Next; nx.list = two; CHECK(a->execute(nx).started && a->playlist().at(a->playlist().current()).path == w.A && la.playing() == one);
+    a->command(Cmd::SetShuffle, 0, -1, true); a->command(Cmd::SetRepeat, 0, 2); k.index = 0; k.list = two; CHECK(a->execute(k).started && a->playlist().shuffle() && a->playlist().repeatMode() == RepeatMode::All);   // one setting for all
+    a->command(Cmd::SetShuffle); a->command(Cmd::SetRepeat, 0, 0); even();
+    // Every list keeps its own row.
+    CHECK(la.info(one).row == 1 && la.info(two).row == 0);
+
+    // The queue is one for all; its tracks play and no list changes.
+    PlaylistEntry q; q.path = w.LONGA; q.display_title = "Queued"; q.duration_sec = 120; a->edit(two).queueAdd(q); even(); CHECK(b->playlist().queueSize() == 1); nx.list = 0; CHECK(b->execute(nx).started && b->currentTrack().path == w.LONGA && lb.playing() == two); even(); CHECK(a->playlist().queueSize() == 0);
+
+    // Names, places, copies.
+    CHECK(la.rename(two, "Zwei") && !la.rename(two, "") && !la.rename(999, "x") && la.move(two, 1) && !la.move(two, 1) && la.placeOf(two) == 2); even(); CHECK(lb.name(two) == "Zwei" && lb.idAt(2) == two && lb.neighbour(two, 1) == one);
+    const int four = la.copy(one, "Copy"); CHECK(four > two && la.placeOf(four) == 1 && la.info(four).rows == 2 && la.info(four).seconds == la.info(one).seconds); even(); CHECK(lb.has(four));
+    int all = 0; lb.each([&](const PlaylistManager& l) { all += static_cast<int>(l.size()); }); CHECK(all == 2 + 2 + 1 + 2);
+    b->edit().retitle(w.C, "New words"); even(); CHECK(la.rows(two).at(1).display_title == "New words" && lb.rows(three).at(0).display_title == "New words");
+
+    // One of them is deleted while it is on screen elsewhere; then the one that plays.
+    CHECK(la.remove(three)); even(); CHECK(!lb.has(three) && lb.rows(three).empty() && b->alive() && b->edit(three).addTrack(w.A) == std::string::npos);                                 // its rows go nowhere else
+    b->edit(three).queueAdd(q); CHECK(b->playlist().queueSize() == 1); b->edit(three).queueRemoveIf([](const PlaylistEntry&) { return true; }); CHECK(b->playlist().queueSize() == 0);           // the queue is no list's
+    la.shown(four); a->edit(four).removeIf([&](const PlaylistEntry& e) { return e.path == w.A; }); CHECK(la.info(four).rows == 1 && la.info(one).rows == 2); (void)a->edit(four).addTrack(w.A);
+    CHECK(la.playing() == two && la.remove(two) && la.playing() == 0 && a->state() == PlaybackState::Playing && a->playlist().empty()); even(); CHECK(lb.playing() == 0 && b->playlist().empty() && b->currentTrack().path == w.LONGA);
+    la.shown(one); nx.list = one; nx.index = -1; CHECK(a->execute(nx).result == engineproto::Result::Ok && la.playing() == one && a->playlist().size() == 2);        // the next key belongs to the list on screen then
+    CHECK(la.remove(four) && !la.remove(one) && la.count() == 1);
+
+    // Everybody goes and somebody comes: the lists, the names, what plays and what was on screen are the engine's.
+    const int five = la.add("Five"); a->edit(five).addTrack(w.A); la.shown(five); k.index = 0; k.list = one; CHECK(a->execute(k).started); const std::string before = w.localAll().substr(w.localAll().find("list="));
+    a.reset(); b.reset(); nap(100); auto c = w.attach(); CHECK(c != nullptr); if (!c) return; ListsClient lc(*c);
+    CHECK(lc.count() == 2 && lc.shownId() == five && lc.rows(five).size() == 1 && lc.rows(five).at(0).path == w.A && lc.playing() == one && c->state() == PlaybackState::Playing); { const std::string x = readAll(*c); CHECK(x.substr(x.find("list=")) == before); }
+
+    // At random: two interfaces that make, fill, play and delete lists, each looking at another one.
+    std::atomic<int> done { 0 }; { Engine::Guard g(*w.engine); w.am.stop(); }
+    auto worker = [&](unsigned seed) {
+        auto r = w.attach(); if (!r) { ++g_fail; return; } ListsClient l(*r); std::mt19937 rng(seed);
+        for (int i = 0; i < 150; ++i) {
+            const auto v = l.all(); const int id = v[rng() % v.size()].id;
+            switch (rng() % 9) { case 0: if (v.size() < 9) l.add("L" + std::to_string(seed) + "-" + std::to_string(i)); break; case 1: if (v.size() > 3) l.remove(id); break; case 2: l.shown(id); break;
+                                 case 3: { engineproto::Command p; p.cmd = Cmd::PlayRow; p.index = 0; p.list = id; r->execute(p); break; } case 4: l.move(id, rng() % 2 ? 1 : -1); break; case 5: if (v.size() < 9) l.copy(id, "C" + std::to_string(seed) + "-" + std::to_string(i)); break;
+                                 default: r->edit(id).addIndexedTrack("/z/" + std::to_string(rng() % 99), "R", std::to_string(i), 10); break; }
+            const int s = l.shownId(); if (l.has(s)) (void)l.rows(s).size();
+            ++done;
+        }
+    };
+    std::thread t1([&] { worker(1); }), t2([&] { worker(2); }); t1.join(); t2.join(); CHECK(done.load() == 300 && c->alive()); CHECK(same(w, *c));
+    for (const ListInfo& l : lc.all()) { lc.shown(l.id); if (l.id == lc.playing()) continue; const std::string mine = rowsOf(lc.rows(l.id)); Engine::Guard g(*w.engine); const std::string its = rowsOf(std::as_const(*w.engine).lists().rows(l.id)); CHECK(mine.substr(0, mine.find("Q\n")) == its.substr(0, its.find("Q\n"))); }
+    std::printf("lists: 300 by two at once, %zu lists left, the same everywhere\n", lc.count());
+    for (const ListInfo& l : lc.all()) if (lc.count() > 1) lc.remove(l.id);
 }
 
 // Requests as they lie on the wire, from a client that does not ask itself first whether they make sense.
@@ -289,7 +361,7 @@ int main() {
     World w;
     const bool device = parity(w);
     if (!device && g_fail == 0) return 77;
-    howLong(w); changes(w); rawRequests(w); everybodyOnce(w); comeAndGo(w); aRipThatDies(w); theEngineEnds(w);
+    howLong(w); changes(w); severalLists(w); rawRequests(w); everybodyOnce(w); comeAndGo(w); aRipThatDies(w); theEngineEnds(w);
     if (g_fail == 0) std::printf("remote_player_test: ALL PASS (%d checks)\n", g_checks.load());
     else             std::printf("remote_player_test: %d FAILURE(S) of %d checks\n", g_fail.load(), g_checks.load());
     return g_fail != 0;

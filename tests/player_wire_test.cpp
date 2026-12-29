@@ -34,6 +34,7 @@ static PlayerState full() {
     s.cover_key = "A\tB"; s.cover_done = true; s.cover_version = 8; s.cover_size = 9999;
     s.rows_rev = 11; s.rows_base = 10; s.content_rev = 9; s.queue_rev = 8; s.rows = 100; s.row = 99; s.queue = 2; s.shuffle = true; s.loading = true; s.repeat = 2; s.sort = 4; s.pending = 12; s.settings_rev = 6; s.clients = 3;
     s.cd_rev = 21; s.cd_plays = true; s.cd_looked = true; s.cd_row = 3; s.cd_waits = { true, "/m/\xe3\x81\x95.flac", 73.25, true }; s.cd_present = { "one-", "two-" }; s.cd_gone = { "three-" };
+    s.lists = { { 1, "Playlist 1", 100, 99, 11, 10, 9, 7300, 4, 12, true, true }, { 7, "Jazz \"\\ \xe3\x81\x95", 0, 0, 1, 1, 0, 0, 0, 0, false, false } }; s.list_playing = 1; s.list_shown = 7;
     return s;
 }
 static std::string all(const PlayerState& s) { Writer m; moving(m, s); return dump(m.j) + situationOf(s); }
@@ -68,7 +69,10 @@ static bool same(const PlayerState& a, const PlayerState& b) {
             a.cd.data_frames == b.cd.data_frames && a.cd.is_paused == b.cd.is_paused && a.cd.media_removed == b.cd.media_removed &&
             a.cd_rev == b.cd_rev && a.cd_plays == b.cd_plays && a.cd_looked == b.cd_looked && a.cd_row == b.cd_row && a.cd_waits.valid == b.cd_waits.valid &&
             a.cd_waits.path == b.cd_waits.path && a.cd_waits.pos == b.cd_waits.pos && a.cd_waits.live == b.cd_waits.live && a.cd_present == b.cd_present &&
-            a.cd_gone == b.cd_gone && a.cd.open_fail == b.cd.open_fail && a.cd.track_list.size() == b.cd.track_list.size() &&
+            a.cd_gone == b.cd_gone && a.list_playing == b.list_playing && a.list_shown == b.list_shown && a.lists.size() == b.lists.size() &&
+            std::equal(a.lists.begin(), a.lists.end(), b.lists.begin(), [](const auto& x, const auto& y) {
+                return x.id == y.id && x.name == y.name && x.rows == y.rows && x.row == y.row && x.rev == y.rev && x.base == y.base && x.content == y.content && x.seconds == y.seconds &&
+                       x.sort == y.sort && x.pending == y.pending && x.loading == y.loading && x.discs == y.discs; }) && a.cd.open_fail == b.cd.open_fail && a.cd.track_list.size() == b.cd.track_list.size() &&
             std::equal(a.cd.track_list.begin(), a.cd.track_list.end(), b.cd.track_list.begin(), [](const auto& x, const auto& y) {
                 return x.number == y.number && x.start_frame == y.start_frame && x.length_lba == y.length_lba && x.duration_sec == y.duration_sec; });
 }
@@ -108,6 +112,11 @@ static void frames() {
 
 static void asks() {
     Ask a; std::string why;
+    // Several playlists: a change may name one. One that names none, from an interface that knows of one only, is for the list that plays.
+    auto change = [&](const char* rest) { why.clear(); a = {}; return decodeAsk(std::string("{\"t\":\"cmd\",\"cmd\":\"edit\",\"id\":3,") + rest + "}", a, why); };
+    CHECK(change("\"op\":\"clear\"") && a.list == 0); CHECK(change("\"op\":\"add_track\",\"path\":\"/a\",\"list\":7") && a.list == 7 && a.path == "/a");
+    CHECK(change("\"op\":\"list_new\",\"title\":\"Jazz\"") && a.title == "Jazz"); for (const char* op : { "list_copy", "list_name", "list_up", "list_down", "list_remove", "list_show" }) CHECK(change((std::string("\"op\":\"") + op + "\",\"list\":2").c_str()) && a.op == op && a.list == 2);
+    CHECK(!change("\"op\":\"clear\",\"list\":-1") && why == "no such playlist"); CHECK(!change("\"op\":\"clear\",\"list\":\"1\"")); CHECK(!change("\"op\":\"list_none\"")); CHECK(!change("\"op\":\"retitle\",\"title\":\"x\""));
     CHECK(decodeAsk(askFrame(5, true, false), a, why) && a.kind == Ask::Kind::Frame && a.id == 5 && a.viz && !a.cover);
     CHECK(decodeAsk(askFrame(6, false, true), a, why) && !a.viz && a.cover);
     CHECK(decodeAsk(askCover(7, 262144), a, why) && a.kind == Ask::Kind::Cover && a.index == 262144);

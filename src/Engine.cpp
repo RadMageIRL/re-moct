@@ -26,12 +26,18 @@ namespace { thread_local bool t_on_clock = false; }
 bool Engine::onClockThread() { return t_on_clock; }
 
 Engine::Engine(AudioManager& audio, PlaylistManager& playlist, CdDeck::IdFn disc_id)
-    : audio_(audio), playlist_(playlist), services_(audio, playlist), edit_(playlist, services_, audio),
+    : audio_(audio), playlist_(playlist), lists_(playlist), services_(audio, playlist), edit_(playlist, lists_, services_, audio),
       deck_(audio, playlist, disc_id ? std::move(disc_id) : [](int, int, const std::vector<std::uint32_t>&) { return std::string(); }) {
     deck_.setDrives([this] { return drives ? drives() : std::vector<std::string>(); });
     deck_.setInUse([this](const std::string& d) { return rip_active_ && d == rip_drive_; });
     deck_.setDiscChanged([this] { onDiscChanged(); });
     edit_.on_clear = [this] { deck_.dropSession(); };       // what the disc interrupted went with the playlist
+    deck_.setEach([this](const std::function<void(PlaylistManager&)>& f) { lists_.each(f); });
+    services_.drain = [this] {
+        const bool changed = lists_.tick();              // and what has changed goes to disk
+        if (const std::string why = lists_.takeError(); !why.empty()) services_.tell({ services::Notice::Kind::PlaylistsNotSaved, why, "", "" });
+        return changed;
+    };
     services_.disc_row = [this](int track) {
         for (const PlaylistManager* l : { &std::as_const(deck_).rows(), static_cast<const PlaylistManager*>(&playlist_) })
             for (std::size_t i = 0; i < l->size(); ++i)
@@ -376,8 +382,8 @@ void Engine::dropDisc(const std::string& drive, bool while_playing) {
     // An interface that knows nothing of the deck wrote its rows into the playlist by
     // itself (Cmd::CdOpen). Entries that carry a disc ID stay: they wait for their disc.
     auto of_it = [&](const PlaylistEntry& e) { std::string d; int n = 0; return parseCDPath(e.path, d, n) && d == drive; };
-    edit_.removeIf(of_it);
-    edit_.queueRemoveIf(of_it);
+    for (std::size_t i = 0; i < lists_.count(); ++i) edit(lists_.idAt(i)).removeIf(of_it);
+    edit().queueRemoveIf(of_it);
     services_.tell({ services::Notice::Kind::CdGone, drive, while_playing ? "playing" : "", "" });
 }
 
@@ -430,11 +436,45 @@ void Engine::start(const std::string& path, engineproto::Reply& r, bool by_name)
     sayCd(s, path, r);
 }
 
-void Engine::startRow(std::size_t row, engineproto::Reply& r) {
-    const std::string path = playlist_.at(row).path;
+// The rows of another list come to where the playing ones are. Whatever its row is, it is
+// another track than the one that was counted last.
+void Engine::makePlaying(int list) {
+    if (list == lists_.playing() || !lists_.play(list)) return;
+    services_.rowMovedTo(-1);
+}
+
+// The playlists as an interface is told of them. How long a list is altogether is counted
+// when its rows have changed, not at every look.
+std::vector<ListInfo> Engine::listInfos() {
+    std::vector<ListInfo> out;
+    const std::size_t n = std::min<std::size_t>(lists_.count(), 1000);        // more than that no message takes
+    out.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        ListInfo x;
+        x.id = lists_.idAt(i); x.name = lists_.name(x.id);
+        const PlaylistManager& l = std::as_const(lists_).rows(x.id);
+        x.rows = l.size(); x.row = l.current(); x.rev = l.rowsRevision(); x.base = l.rowsBase(); x.content = l.contentRevision();
+        x.sort = static_cast<int>(l.sortMode()); x.pending = l.pendingCount(); x.loading = l.isLoading();
+        const auto [it, fresh] = list_sums_.try_emplace(x.id);
+        ListSum& s = it->second;
+        if (fresh || s.rev != x.rev) {
+            s = {}; s.rev = x.rev;
+            for (const PlaylistEntry& e : l.entries()) { if (e.duration_sec > 0) s.seconds += static_cast<std::uint64_t>(e.duration_sec); s.discs = s.discs || cdid::isPath(e.path); }
+        }
+        x.seconds = s.seconds; x.discs = s.discs;
+        out.push_back(std::move(x));
+    }
+    if (list_sums_.size() > n) std::erase_if(list_sums_, [this](const auto& s) { return !lists_.has(s.first); });
+    return out;
+}
+
+void Engine::startRow(std::size_t row, engineproto::Reply& r, int list) {
+    list = which(list);
+    const std::string path = lists_.rows(list).at(row).path;
     // A CD track whose disc is not there changes nothing: what plays goes on, from its own row.
     const bool cd = isCDTrackPath(path);
     if (cd) { start(path, r, /*by_name=*/true); if (r.result != engineproto::Result::Ok) return; }
+    makePlaying(list);
     playlist_.selectAt(row);
     r.row_changed = true;
     if (!cd) start(path, r, /*by_name=*/true);
@@ -477,14 +517,19 @@ engineproto::Reply Engine::cd(const engineproto::Command& c) {
     };
     switch (c.cmd) {
         case Cmd::CdLoad: {
-            if (!c.text.empty()) { openSaid(deck_.load(c.text, c.flag)); break; }
+            // The old way takes the place of a playlist, and plays from it. If it comes to
+            // nothing, the list that plays stays the one that did.
+            const int was = lists_.playing();
+            if (c.flag) lists_.play(which(c.list));
+            const auto back = [&] { if (c.flag && was != 0 && !(deck_.disc().loaded() && deck_.disc().in_playlist)) lists_.play(was); };
+            if (!c.text.empty()) { if (!openSaid(deck_.load(c.text, c.flag))) back(); break; }
             CdDeck::Open o = CdDeck::Open::NoDisc;               // no drive was named: the first with a disc in it
             for (const std::string& d : drives ? drives() : std::vector<std::string>()) {
                 const CdDeck::Open x = deck_.load(d, c.flag);
                 if (x == CdDeck::Open::Ready) { o = x; break; }
                 if (x == CdDeck::Open::Busy) o = x;
             }
-            if (!openSaid(o) && o == CdDeck::Open::NoDisc) r.message = "no audio disc in a drive";
+            if (!openSaid(o)) { back(); if (o == CdDeck::Open::NoDisc) r.message = "no audio disc in a drive"; }
             break;
         }
         case Cmd::CdCheck: {
@@ -538,13 +583,16 @@ engineproto::Reply Engine::cd(const engineproto::Command& c) {
         }
         case Cmd::CdAppend: {
             if (!deck_.disc().loaded()) { refuse("no CD is loaded"); break; }
+            const int list = which(c.list);
             if (c.flag) {
                 // In the place of the playlist. A disc that was loaded the old way has its
                 // rows in it, so it gets a list of its own first.
                 if (deck_.disc().in_playlist && !openSaid(deck_.load(deck_.disc().drive, false))) break;
-                if (audio_.state() != PlaybackState::Stopped && !deck_.discPlays()) audio_.stop();
-                edit_.clear();
-                audio_.clearNext();
+                // Another list than the one that plays: what plays has no part in this.
+                const bool plays = list == lists_.playing();
+                if (plays && audio_.state() != PlaybackState::Stopped && !deck_.discPlays()) audio_.stop();
+                edit(list).clear();
+                if (plays) audio_.clearNext();
             }
             std::vector<int> tracks;
             for (std::size_t i = 0; i < c.text.size(); ) {
@@ -553,7 +601,7 @@ engineproto::Reply Engine::cd(const engineproto::Command& c) {
                 i = e + 1;
             }
             if (tracks.empty()) tracks = deck_.allTracks();
-            r.code = deck_.append(tracks, [this](int n) { return discNote(n); });
+            r.code = deck_.append(lists_.rows(list), tracks, [this](int n) { return discNote(n); });
             break;
         }
         default: break;
@@ -562,25 +610,28 @@ engineproto::Reply Engine::cd(const engineproto::Command& c) {
 }
 
 // `start` false: the rows are added and nothing else happens (Cmd::PlaylistAdd).
-void Engine::playNamed(const std::string& text, engineproto::Reply& r, bool start) {
+void Engine::playNamed(const std::string& text, engineproto::Reply& r, bool start, int list) {
     namespace fs = std::filesystem;
+    list = which(list);
+    PlaylistEdit&          to   = edit(list);
+    const PlaylistManager& rows = lists_.rows(list);
     using engineproto::Result;
     auto refuse = [&](const char* why) { r.result = Result::Refused; r.message = why; };
     auto startAt = [&](std::size_t row) {
         if (row == std::string::npos) { refuse("nothing to play"); return; }
         if (!start) return;                                       // added; that was all that was asked
-        const std::string p = playlist_.at(row).path;
-        startRow(row, r);
+        const std::string p = rows.at(row).path;
+        startRow(row, r, list);
         if (r.result == Result::Ok && !r.started && !isStreamPath(p)) refuse("it can not be played");      // a station connects in the background
     };
-    if (isStreamPath(text)) { startAt(edit_.addStream(text, PlaylistManager::streamLabel(text))); return; }
+    if (isStreamPath(text)) { startAt(to.addStream(text, PlaylistManager::streamLabel(text))); return; }
     if (cdid::isPath(text)) {                                     // a track of a disc, if it is known here
-        std::size_t row = playlist_.indexOfPath(text);
+        std::size_t row = rows.indexOfPath(text);
         std::string id; int n = 0;
         if (row == std::string::npos && cdid::parse(text, id, n) && id == deck_.disc().id) {
-            engineproto::Command k; k.cmd = engineproto::Cmd::CdAppend; k.text = std::to_string(n);
+            engineproto::Command k; k.cmd = engineproto::Cmd::CdAppend; k.text = std::to_string(n); k.list = list;
             cd(k);
-            row = playlist_.indexOfPath(text);
+            row = rows.indexOfPath(text);
         }
         if (row == std::string::npos) { refuse("that disc is not loaded"); return; }
         startAt(row);
@@ -590,35 +641,35 @@ void Engine::playNamed(const std::string& text, engineproto::Reply& r, bool star
     if (cue::isCuePath(text)) {
         cue::VirtualTrack vt;
         if (!cue::resolve(text, vt) || !vt.playable) { refuse("that cue track can not be played"); return; }
-        startAt(edit_.addTrack(text));
+        startAt(to.addTrack(text));
         return;
     }
     std::error_code ec;
     const fs::path p = cue::detail::toFsPath(text);
     if (fs::is_directory(p, ec) && !ec) {
-        const std::size_t before = playlist_.size();
-        edit_.addDirectory(text);
-        if (playlist_.size() == before) { refuse("nothing new to play in that folder"); return; }
+        const std::size_t before = rows.size();
+        to.addDirectory(text);
+        if (rows.size() == before) { refuse("nothing new to play in that folder"); return; }
         startAt(before);
         return;
     }
     if (!fs::is_regular_file(p, ec) || ec) { refuse("no such file"); return; }
     if (cue::isSheetFile(text)) {
-        const std::size_t first = edit_.addCueAlbum(text);
+        const std::size_t first = to.addCueAlbum(text);
         if (first == std::string::npos) { refuse("no playable track in that cue sheet"); return; }
         startAt(first);
         return;
     }
     const std::string ext = audioext::extensionOf(text);
     if (ext == ".m3u" || ext == ".m3u8" || ext == ".pls" || ext == ".xspf") {
-        const std::size_t before = playlist_.size();
-        edit_.loadPlaylist(text);
-        if (playlist_.size() == before) { refuse("nothing new to play in that playlist"); return; }
+        const std::size_t before = rows.size();
+        to.loadPlaylist(text);
+        if (rows.size() == before) { refuse("nothing new to play in that playlist"); return; }
         startAt(before);
         return;
     }
     if (!PlaylistManager::isSupportedAudio(text)) { refuse("not something that can be played"); return; }
-    startAt(edit_.addTrack(text));
+    startAt(to.addTrack(text));
 }
 
 void Engine::queueNamed(const std::string& text, engineproto::Reply& r) {
@@ -727,11 +778,14 @@ engineproto::Reply Engine::execute(const engineproto::Command& c) {
                 break;
             }
             if (fwd && !playlist_.queueEmpty() && deck_.playQueue()) break;      // a queued track has no row to move to
+            // They belong to the list that plays. If nothing does, or if that list was
+            // deleted, they belong to the one on screen.
+            if (st == PlaybackState::Stopped || lists_.playing() == 0) makePlaying(which(c.list));
             if (fwd ? deck_.playlistNext() : deck_.playlistPrevious()) {
                 r.row_changed = true;
                 // A row of a disc that was loaded the old way: its disc may be gone.
                 if (const std::string p = playlist_.currentPath().value_or(""); deck_.lastStart() != CdDeck::Start::Started) sayCd(deck_.lastStart(), p, r);
-            } else if (fwd) audio_.stop();
+            } else { if (fwd) audio_.stop(); services_.rowMoved(); }
             break;
         }
         case Cmd::SeekTo:
@@ -754,8 +808,8 @@ engineproto::Reply Engine::execute(const engineproto::Command& c) {
             if (c.flag && cdid::parse(c.text, id, n) && id != deck_.disc().id) {
                 r.result = Result::Refused; r.message = "that disc is not loaded"; break;       // before anything goes
             }
-            if (c.flag) edit_.clear();                            // "play this", not "play this as well"
-            playNamed(c.text, r, /*start=*/true);
+            if (c.flag) edit(c.list).clear();                     // "play this", not "play this as well"
+            playNamed(c.text, r, /*start=*/true, c.list);
             // The play count goes by the number of the row, and after "play
             // this" the row is the first one again: the same number would look
             // like the same row, and the new play would not be counted. So a
@@ -769,16 +823,16 @@ engineproto::Reply Engine::execute(const engineproto::Command& c) {
             }
             break;
         }
-        case Cmd::PlaylistAdd:    playNamed(c.text, r, /*start=*/false); break;
+        case Cmd::PlaylistAdd:    playNamed(c.text, r, /*start=*/false, c.list); break;
         case Cmd::PlaylistRemove:
-            if ((std::size_t)c.index >= playlist_.size()) { r.result = Result::Refused; r.message = "no such row"; }
-            else edit_.removeAt((std::size_t)c.index);
+            if ((std::size_t)c.index >= lists_.rows(which(c.list)).size()) { r.result = Result::Refused; r.message = "no such row"; }
+            else edit(c.list).removeAt((std::size_t)c.index);
             break;
-        case Cmd::PlaylistClear:  edit_.clear(); break;
+        case Cmd::PlaylistClear:  edit(c.list).clear(); break;
         case Cmd::PlayRow:
             // Enter on a row, moved from the UI.
-            if ((std::size_t)c.index >= playlist_.size()) { r.result = Result::Refused; r.message = "no such row"; break; }
-            startRow((std::size_t)c.index, r);
+            if ((std::size_t)c.index >= lists_.rows(which(c.list)).size()) { r.result = Result::Refused; r.message = "no such row"; break; }
+            startRow((std::size_t)c.index, r, c.list);
             break;
         case Cmd::PlayPath:
             // A file by itself (a downloaded episode): no row, nothing selected.
@@ -786,8 +840,12 @@ engineproto::Reply Engine::execute(const engineproto::Command& c) {
             break;
         case Cmd::PlayStream:
             // A station. Connecting happens on a worker; this returns at once.
-            if (c.index >= 0 && !playlist_.selectAt((std::size_t)c.index)) { r.result = Result::Refused; r.message = "no such row"; break; }
-            if (c.index >= 0) r.row_changed = true;
+            if (c.index >= 0) {
+                if ((std::size_t)c.index >= lists_.rows(which(c.list)).size()) { r.result = Result::Refused; r.message = "no such row"; break; }
+                makePlaying(which(c.list));
+                playlist_.selectAt((std::size_t)c.index);
+                r.row_changed = true;
+            }
             audio_.beginStream(c.text);
             break;
         case Cmd::QueueAdd:   queueNamed(c.text, r); break;
@@ -905,10 +963,13 @@ PlayerState Engine::playerState() {
         s.cover_key = c.key; s.cover_done = c.resolved; s.cover_version = c.version; s.cover_size = c.bytes ? c.bytes->size() : 0;
     }
 
-    s.rows_rev = p.rowsRevision(); s.rows_base = p.rowsBase(); s.content_rev = p.contentRevision(); s.queue_rev = p.queueRevision();
-    s.rows = p.size(); s.row = p.current(); s.queue = static_cast<std::uint64_t>(p.queueSize());
-    s.shuffle = p.shuffle(); s.repeat = static_cast<int>(p.repeatMode()); s.sort = static_cast<int>(p.sortMode());
-    s.loading = p.isLoading(); s.pending = p.pendingCount();
+    s.queue_rev = p.queueRevision(); s.queue = static_cast<std::uint64_t>(p.queueSize());
+    s.shuffle = p.shuffle(); s.repeat = static_cast<int>(p.repeatMode());
+    const PlaylistManager& l = lists_.rows(which(0));          // the one that plays, for an interface that knows of one
+    s.rows_rev = l.rowsRevision(); s.rows_base = l.rowsBase(); s.content_rev = l.contentRevision();
+    s.rows = l.size(); s.row = l.current(); s.sort = static_cast<int>(l.sortMode());
+    s.loading = l.isLoading(); s.pending = l.pendingCount();
+    s.lists = listInfos(); s.list_playing = lists_.playing(); s.list_shown = lists_.shownId();
     s.settings_rev = settings_revision ? settings_revision() : 0;
     return s;
 }

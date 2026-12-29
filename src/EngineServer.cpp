@@ -301,10 +301,13 @@ void EngineServer::handle(const std::shared_ptr<Client>& c, const std::string& t
             {
                 Engine::Guard g(engine_);
                 const bool queue = rq.kind == Request::Kind::QueueList;
-                total = queue ? playlist_.queueSize() : static_cast<int>(playlist_.size());
-                rev   = queue ? playlist_.queueRevision() : playlist_.rowsRevision();
+                const PlaylistManager& list = std::as_const(engine_).lists().rows(PlaylistEdit::which(engine_.lists(), rq.list));
+                // One that was deleted meanwhile: no rows, and no number that anybody has.
+                const bool gone = !queue && rq.list != 0 && !engine_.lists().has(rq.list);
+                total = queue ? playlist_.queueSize() : gone ? 0 : static_cast<int>(list.size());
+                rev   = queue ? playlist_.queueRevision() : gone ? 0 : list.rowsRevision();
                 for (int i = rq.from; i < total && static_cast<int>(rows.size()) < enginewire::kMaxRowsPerList; ++i) {
-                    const PlaylistEntry& e = queue ? playlist_.queueAt(i) : playlist_.at(static_cast<std::size_t>(i));
+                    const PlaylistEntry& e = queue ? playlist_.queueAt(i) : list.at(static_cast<std::size_t>(i));
                     rows.push_back({ e.path, e.display_title, e.duration_sec });
                 }
             }
@@ -388,7 +391,14 @@ void EngineServer::ask(const std::shared_ptr<Client>& c, playerwire::Ask& a) {
 // One change to the playlist, through the same gate an interface in this process
 // uses. The engine's lock is held.
 void EngineServer::edit(const playerwire::Ask& a, playerwire::Answer& r) {
-    PlaylistEdit& e = engine_.edit();
+    // For a list that was deleted meanwhile nothing is changed in another one. The queue and
+    // what concerns all lists have none.
+    const bool of_one = a.op.rfind("queue_", 0) != 0 && a.op != "list_new" && a.op != "retitle" && a.op != "replace";
+    if (of_one && a.list != 0 && !engine_.lists().has(a.list)) { r.ok = false; r.message = "no such playlist"; return; }
+    PlaylistEdit& e = engine_.edit(a.list);
+    const PlaylistManager& list = std::as_const(engine_).lists().rows(PlaylistEdit::which(engine_.lists(), a.list));
+    auto done = [&](bool ok, const char* why) { if (!ok) { r.ok = false; r.message = why; } };
+    auto made = [&](int id) { r.count = id; done(id != 0, "the playlist was not made"); };
     const auto at = static_cast<std::size_t>(a.index < 0 ? 0 : a.index);
     auto row = [&](std::size_t n) { if (n == std::string::npos) { r.ok = false; r.message = "it can not be added"; } else r.row = static_cast<long long>(n); };
     auto rows = [&] { std::vector<std::size_t> v; v.reserve(a.rows.size()); for (const auto n : a.rows) v.push_back(static_cast<std::size_t>(n)); return v; };
@@ -400,17 +410,25 @@ void EngineServer::edit(const playerwire::Ask& a, playerwire::Answer& r) {
     else if (a.op == "add_cue")      { int n = 0; row(e.addCueAlbum(a.path, &n)); r.count = n; }
     else if (a.op == "add_folder")   e.addDirectoryAsync(a.path);
     else if (a.op == "load")         r.count = e.loadPlaylist(a.path, &r.missing);
-    else if (a.op == "remove")       { if (inside(at, playlist_.size())) e.removeAt(at); }
-    else if (a.op == "remove_rows")  { if (a.rows.empty() || inside(static_cast<std::size_t>(a.rows.back()), playlist_.size())) e.removeRows(rows()); }
+    else if (a.op == "remove")       { if (inside(at, list.size())) e.removeAt(at); }
+    else if (a.op == "remove_rows")  { if (a.rows.empty() || inside(static_cast<std::size_t>(a.rows.back()), list.size())) e.removeRows(rows()); }
     else if (a.op == "clear")        e.clear();
-    else if (a.op == "up")           { if (inside(at, playlist_.size())) e.moveUp(at); }
-    else if (a.op == "down")         { if (inside(at, playlist_.size())) e.moveDown(at); }
+    else if (a.op == "up")           { if (inside(at, list.size())) e.moveUp(at); }
+    else if (a.op == "down")         { if (inside(at, list.size())) e.moveDown(at); }
     else if (a.op == "sort")         e.cycleSort();
-    else if (a.op == "title")        { if (inside(at, playlist_.size())) e.setDisplayTitle(at, a.title); }
+    else if (a.op == "title")        { if (inside(at, list.size())) e.setDisplayTitle(at, a.title); }
     else if (a.op == "queue_add")    { PlaylistEntry x; x.path = a.path; x.display_title = a.title; x.duration_sec = a.duration; e.queueAdd(x); }
     else if (a.op == "queue_remove") { if (inside(at, static_cast<std::size_t>(playlist_.queueSize()))) e.queueRemoveAt(static_cast<int>(at)); }
     else if (a.op == "queue_remove_rows") { if (a.rows.empty() || inside(static_cast<std::size_t>(a.rows.back()), static_cast<std::size_t>(playlist_.queueSize()))) e.queueRemoveRows(rows()); }
     else if (a.op == "queue_clear")  e.queueClear();
+    else if (a.op == "retitle")      e.retitle(a.path, a.title);
+    else if (a.op == "list_new")     made(e.newList(a.title));
+    else if (a.op == "list_copy")    made(a.list == 0 ? 0 : e.copyList(a.list, a.title));
+    else if (a.op == "list_name")    done(e.renameList(a.list, a.title), "it can not have that name");
+    else if (a.op == "list_up")      done(e.moveList(a.list, -1), "it is the first one");
+    else if (a.op == "list_down")    done(e.moveList(a.list, +1), "it is the last one");
+    else if (a.op == "list_remove")  done(e.removeList(a.list), "the last playlist stays");
+    else if (a.op == "list_show")    engine_.lists().shown(a.list);
     else if (a.op == "replace")      { if (!e.replacePath(a.path, a.title)) { r.ok = false; r.message = "it can not be replaced"; } }
 }
 

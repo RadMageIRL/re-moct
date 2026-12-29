@@ -5,6 +5,20 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0-dev.10-x.detach.11] - Experimental, unreleased
+
+Includes all changes from 1.7.0-dev.10. The engine keeps all playlists.
+
+### Added
+
+- **Several playlists in the engine.** The playlists, the playing one and its position stay when the interface
+  is detached. Each attached interface shows its own playlist, and a change appears in all of them.
+
+### Notes
+
+- An engine started by x.detach.4 to x.detach.10 still works with this version, with one playlist. After it is
+  stopped and started again, several playlists are available.
+
 ## [1.7.0-dev.9-x.detach.10] - Experimental, unreleased
 
 Includes all changes from 1.7.0-dev.9, with corrected keys over PuTTY, `screen` and `tmux`.
@@ -130,6 +144,48 @@ The experimental executable, `remoct-x`, uses independent configuration and runt
 - Headless system media controls, media keys, Discord integration and CD playback are not yet supported.
 
 See `docs/detach-engine.md` for architecture and implementation details.
+
+## [1.7.0-dev.10] - Development, unreleased
+
+Adds several playlists that are kept between sessions.
+
+### Added
+
+- **Several playlists.** `(` and `)` show the previous and the next one in the same pane; with the focus on
+  the playlist, `Left` and `Right` do the same. With one playlist, the pane looks as before.
+- **`#` opens the list of playlists**: `Enter` shows one, `n` creates, `r` renames, `c` copies, `Shift+K` and
+  `Shift+J` move, and `d` deletes one after a question.
+- The playlist on screen and the playing one are independent. Showing another playlist does not affect
+  playback, and starting a track in it makes it the playing one. The header names the playing playlist if
+  it is not the one on screen.
+- Each playlist keeps its tracks, its last track, its sort mode and its position on screen while RE-MOCT
+  runs. Tracks and the last track are also kept between sessions. The queue, shuffle and repeat are shared.
+
+### Changed
+
+- **Playlists are saved within a second of a change.** Previously, the playlist was saved when RE-MOCT was
+  closed, and changes were lost if it ended in another way. Each file is written in full before it
+  replaces the previous one.
+- When a playlist is emptied, playback stops only if it is the playing one.
+
+### Fixed
+
+- Choosing a position on a CD in the media controls of the desktop goes to that position. Previously, the
+  jump was measured from the position in the last file and ended in the wrong place.
+
+### Notes
+
+- At the first start, the existing playlist becomes the first one. A copy of the settings is saved beside
+  them as `remoct.conf.before-playlists`.
+- Playlists are stored in the `playlists` folder beside `remoct.conf`. `remoct.conf` still contains the first
+  playlist, so older versions find it. If an older version changes it, the next start adds the changed one
+  as another playlist.
+- Tags are read again when a playlist is shown for the first time in a session.
+
+### Limitations
+
+- If two instances of RE-MOCT run at the same time and both change the same playlist, the last change saved
+  is kept.
 
 ## [1.7.0-dev.9] - Development, unreleased
 

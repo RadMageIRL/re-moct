@@ -290,7 +290,7 @@ void PlaybackServices::tick(long now) {
         }
     }
     watchStation();
-    if (playlist_.drainPending()) notice({ services::Notice::Kind::PlaylistLoaded, "", "", "" });
+    if (drain ? drain() : playlist_.drainPending()) notice({ services::Notice::Kind::PlaylistLoaded, "", "", "" });
 
     if (!store_) return;
     // The accounting runs whether or not an account is set up.

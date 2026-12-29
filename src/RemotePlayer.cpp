@@ -2,6 +2,7 @@
 
 #include "RemotePlayer.h"
 
+#include "LibraryIndex.h"       // foldPathKey
 #include "Log.h"
 
 #include <algorithm>
@@ -53,9 +54,10 @@ void RemotePlayer::takeIn(const std::string& text) {
         if (f.id == frame_id_) frame_id_ = 0;
         for (auto& n : f.notices) notices_.push_back(std::move(n));
         if (f.has_samples) samples_ = std::move(f.samples);
+        listsArrived();
+        applyFacts();
         PlaylistManager::CopyFacts c;
-        c.current = static_cast<std::size_t>(s_.row); c.shuffle = s_.shuffle; c.repeat = static_cast<RepeatMode>(s_.repeat); c.sort = s_.sort; c.content_rev = s_.content_rev;
-        copy_.copyFacts(c);
+        c.shuffle = s_.shuffle; c.repeat = static_cast<RepeatMode>(s_.repeat); c.content_rev = s_.content_rev;
         c.current = static_cast<std::size_t>(s_.cd_row); c.sort = 0;
         cd_copy_.copyFacts(c);
     } else if (kind == "answer") {
@@ -128,19 +130,45 @@ void RemotePlayer::pump() {
 bool RemotePlayer::ready(std::string& why) {
     freshFrame();
     if (frames_ == 0 && !gone_) lose("the engine did not answer");
+    if (!gone_) { shows_ = shownList(); syncRows(); }            // the list on screen, as it was left
     why = why_;
     return !gone_ && copied_;
 }
 
 // ── The copy of the playlist ─────────────────────────────────────────────────
 
-bool RemotePlayer::fetch(const char* what, std::uint64_t rev, std::size_t from, std::size_t total, std::vector<PlaylistEntry>& out) {
+void RemotePlayer::listsArrived() {
+    several_ = !s_.lists.empty();
+    if (several_) { dir_ = s_.lists; return; }
+    ListInfo l;
+    l.id = 1; l.name = "Playlist 1"; l.rows = s_.rows; l.row = s_.row; l.rev = s_.rows_rev; l.base = s_.rows_base; l.content = s_.content_rev;
+    l.sort = s_.sort; l.pending = s_.pending; l.loading = s_.loading;
+    dir_.assign(1, std::move(l));
+}
+
+void RemotePlayer::applyFacts() {
+    const auto put = [&](PlaylistManager& to, const Copy& c) {
+        PlaylistManager::CopyFacts x;
+        x.shuffle = s_.shuffle; x.repeat = static_cast<RepeatMode>(s_.repeat);
+        if (const ListInfo* l = info(c.list)) { x.current = static_cast<std::size_t>(l->row); x.sort = l->sort; x.content_rev = l->content; }
+        to.copyFacts(x);
+    };
+    put(copy_, play_); put(view_copy_, view_);
+}
+
+void RemotePlayer::showList(int id) {
+    if (!info(id)) return;
+    shows_ = id;
+    if (several_) { edit_list_ = id; ask("list_show"); }        // and its rows come along
+}
+
+bool RemotePlayer::fetch(const char* what, int list, std::uint64_t rev, std::size_t from, std::size_t total, std::vector<PlaylistEntry>& out) {
     out.clear(); lists_.clear();
     std::size_t next = from, asked = 0;
     std::uint64_t first_id = link_.next_id + 1;
     while (out.size() < total - from) {
         while (next < total && asked < static_cast<std::size_t>(kPieces)) {
-            if (!link_.send(enginewire::encodeRequest(what, ++link_.next_id, {}, static_cast<int>(next)))) { ended(); return false; }
+            if (!link_.send(enginewire::encodeRequest(what, ++link_.next_id, {}, static_cast<int>(next), several_ ? list : 0))) { ended(); return false; }
             next += enginewire::kMaxRowsPerList; ++asked;
         }
         if (!waitFor([&] { return !lists_.empty(); }, kAnswerMs)) return false;
@@ -176,34 +204,70 @@ bool RemotePlayer::cdMissing(const std::string& path) const {
     return cdid::parse(path, id, n) && !in(s_.cd_present) && (s_.cd_looked || in(s_.cd_gone));
 }
 
+// Rows were only added at the end since this copy was made: only those are asked for.
+bool RemotePlayer::bringRows(PlaylistManager& rows, Copy& c, int list) {
+    const ListInfo l = *info(list);
+    const bool tail = c.made && c.list == list && c.rev >= l.base && rows.size() <= l.rows;
+    const std::size_t from = tail ? rows.size() : 0;
+    std::vector<PlaylistEntry> got;
+    if (!fetch("rows", list, l.rev, from, static_cast<std::size_t>(l.rows), got)) return false;
+    rows.copyRows(from, std::move(got));
+    c = { list, l.rev, true };
+    return true;
+}
+
 void RemotePlayer::syncRows() {
     syncSheet();
     // The list may change while its pieces are fetched; then the state is asked
     // for again and the fetch begins again. A list that changes all the time (a
     // folder being read) is taken up at the next pass.
     for (int tries = 0; tries < 4 && !gone_; ++tries) {
-        const bool rows  = !copied_ || copy_rows_rev_ != s_.rows_rev;
-        const bool queue = !copied_ || copy_queue_rev_ != s_.queue_rev;
-        if (!rows && !queue) return;
-        bool good = true; std::vector<PlaylistEntry> got;
-        if (rows) {
-            // Rows were only added at the end since this copy was made: only those.
-            const bool tail = copied_ && copy_rows_rev_ >= s_.rows_base && copy_.size() <= s_.rows;
-            const std::size_t from = tail ? copy_.size() : 0;
-            const std::uint64_t rev = s_.rows_rev;
-            good = fetch("rows", rev, from, static_cast<std::size_t>(s_.rows), got);
-            if (good) { copy_.copyRows(from, std::move(got)); copy_rows_rev_ = rev; }
+        const int plays = playsNow();
+        if (plays != play_.list) {
+            // Another list plays. The one on screen is here already, and the one that
+            // played may be the one on screen now: they change places.
+            if (plays != 0 && view_.made && view_.list == plays) { copy_.swapRows(view_copy_); std::swap(play_, view_); }
+            else if (plays == 0) { copy_.copyRows(0, {}); play_ = {}; }
         }
+        if (view_.made && !info(view_.list)) { view_copy_.copyRows(0, {}); view_ = {}; }      // it was deleted
+        const bool view  = shows_ != plays && wantsRows(view_, shows_);
+        const bool rows  = wantsRows(play_, plays);
+        const bool queue = !copied_ || copy_queue_rev_ != s_.queue_rev;
+        if (!rows && !view && !queue) { applyFacts(); return; }
+        bool good = !rows || bringRows(copy_, play_, plays);
+        if (good && view) good = bringRows(view_copy_, view_, shows_);
         if (good && queue) {
             const std::uint64_t rev = s_.queue_rev;
-            good = fetch("queue_list", rev, 0, static_cast<std::size_t>(s_.queue), got);
+            std::vector<PlaylistEntry> got;
+            good = fetch("queue_list", 0, rev, 0, static_cast<std::size_t>(s_.queue), got);
             if (good) { copy_.copyQueue(std::move(got)); copy_queue_rev_ = rev; }
         }
-        if (good) { copied_ = true; return; }
+        if (good) { copied_ = true; applyFacts(); return; }
         if (gone_) return;
         if (frame_id_ == 0) askFrame();
         waitFor([&] { return frame_id_ == 0; }, kFrameMs);
     }
+}
+
+void RemotePlayer::eachList(const std::function<void(const PlaylistManager&)>& f) {
+    std::vector<int> ids;
+    for (const ListInfo& l : dir_) ids.push_back(l.id);
+    for (const int id : ids) {
+        for (int tries = 0; tries < 4 && !gone_ && info(id); ++tries) {
+            if (id == play_.list) { f(copy_); break; }
+            if (id == view_.list) { f(view_copy_); break; }
+            PlaylistManager one; Copy c;
+            if (bringRows(one, c, id)) { f(one); break; }
+            freshFrame();
+        }
+    }
+}
+
+void RemotePlayer::retitle(const std::string& path, const std::string& title) {
+    if (several_) { ask("retitle", path, {}, title); return; }
+    const std::string key = libidx::detail::foldPathKey(path);      // an older engine: its one list, by the row
+    for (std::size_t i = 0; i < copy_.size(); ++i)
+        if (libidx::detail::foldPathKey(copy_.at(i).path) == key) { edit_list_ = 0; ask("title", {}, {}, title, 0, static_cast<long long>(i)); return; }
 }
 
 // ── Commands and requests ────────────────────────────────────────────────────
@@ -215,6 +279,7 @@ engineproto::Reply RemotePlayer::execute(const engineproto::Command& c) {
     if (gone_) return refuse(engineproto::Result::Refused, why_);
     if (!engineproto::validate(c, why)) return refuse(engineproto::Result::BadArgument, why);
     engineproto::Command k = c; k.id = ++link_.next_id;
+    if (!several_) k.list = 0;
     wait_id_ = k.id; got_reply_ = false;
     if (!link_.send(enginewire::encode(k))) { ended(); return refuse(engineproto::Result::Refused, why_); }
     if (!waitFor([&] { return got_reply_; }, kAnswerMs)) return refuse(engineproto::Result::Refused, gone_ ? why_ : "the engine did not answer");
@@ -245,6 +310,7 @@ playerwire::Answer RemotePlayer::ask(const char* op, const std::string& path, co
     if (duration > 0)    j["duration"] = duration;
     if (index >= 0)      j["index"] = index;
     if (rows)            j["rows"] = *rows;
+    if (several_ && edit_list_ > 0) j["list"] = edit_list_;
     return roundTrip(id, playerwire::dump(j));
 }
 

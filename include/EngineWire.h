@@ -224,6 +224,7 @@ inline std::string encode(const engineproto::Command& c) {
     if (c.number != 0.0) j["number"] = c.number;
     if (c.index != -1)   j["index"]  = c.index;
     if (c.flag)          j["flag"]   = true;
+    if (c.list != 0)     j["list"]   = c.list;
     return detail::dump(j);
 }
 
@@ -344,6 +345,10 @@ inline bool decodeCommand(const std::string& text, engineproto::Command& out, st
         if (!it->is_boolean()) { why = "flag is not yes or no"; return false; }
         c.flag = it->get<bool>();
     }
+    if (const auto it = j.find("list"); it != j.end()) {
+        if (!detail::wholeNumber(*it, 0, std::numeric_limits<int>::max(), v)) { why = "list is not a playlist"; return false; }
+        c.list = static_cast<int>(v);
+    }
     if (!engineproto::validate(c, why)) return false;
     out = c;
     return true;
@@ -356,7 +361,7 @@ struct Request {
         Status,       // the status now, position included
         Subscribe,    // the status whenever the situation changes, from now on
         QueueList,    // the queue, from row `from`
-        Rows,         // the playlist, from row `from`
+        Rows,         // a playlist, from row `from`: the one that plays, or `list`
         QueueSave,    // write the queue to the playlist file `text`
         Shutdown,     // end the engine in order
     };
@@ -365,6 +370,7 @@ struct Request {
     engineproto::Command cmd;
     std::string         text;
     int                 from = 0;
+    int                 list = 0;
 };
 
 inline bool decodeRequest(const std::string& text, Request& out, std::string& why) {
@@ -395,6 +401,10 @@ inline bool decodeRequest(const std::string& text, Request& out, std::string& wh
             if (!detail::wholeNumber(*it, 0, 10000000, v)) { why = "from is not a row"; return false; }
             r.from = static_cast<int>(v);
         }
+        if (const auto it = j.find("list"); it != j.end()) {
+            if (!detail::wholeNumber(*it, 0, std::numeric_limits<int>::max(), v)) { why = "list is not a playlist"; return false; }
+            r.list = static_cast<int>(v);
+        }
     }
     if (r.kind == Request::Kind::QueueSave) {
         // A name that is missing or is no text is an empty name, and the rules for
@@ -408,10 +418,11 @@ inline bool decodeRequest(const std::string& text, Request& out, std::string& wh
 }
 
 // The client's side of the same five.
-inline std::string encodeRequest(const char* name, std::uint64_t id, const std::string& text = {}, int from = -1) {
+inline std::string encodeRequest(const char* name, std::uint64_t id, const std::string& text = {}, int from = -1, int list = 0) {
     detail::json j{ {"t", "cmd"}, {"id", id}, {"cmd", name} };
     if (!text.empty()) j["text"] = text;
     if (from >= 0)     j["from"] = from;
+    if (list > 0)      j["list"] = list;
     return detail::dump(j);
 }
 

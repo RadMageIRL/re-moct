@@ -293,6 +293,23 @@ target_include_directories(playlist_encoding_test PRIVATE
 target_link_libraries(playlist_encoding_test PRIVATE ${TAGLIB_LIBRARIES})
 add_test(NAME playlist_encoding_test COMMAND playlist_encoding_test)
 
+# playlists_test: several playlists that stay. The files, the exchange of the rows when
+# another list plays, damaged files, files of a later version, a folder that can not be
+# written to, and a program that is ended by force while it writes. Both matrix jobs.
+add_executable(playlists_test
+    playlists_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/Playlists.cpp
+    ${CMAKE_SOURCE_DIR}/src/PlaylistStore.cpp
+    ${CMAKE_SOURCE_DIR}/src/PlaylistManager.cpp
+    ${CMAKE_SOURCE_DIR}/src/Log.cpp
+)
+target_include_directories(playlists_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib ${TAGLIB_INCLUDE_DIRS})
+find_package(Threads REQUIRED)
+target_link_libraries(playlists_test PRIVATE ${TAGLIB_LIBRARIES} Threads::Threads)
+add_test(NAME playlists_test COMMAND playlists_test)
+set_tests_properties(playlists_test PROPERTIES TIMEOUT 180)
+
 add_executable(library_scanner_test
     library_scanner_test.cpp
     ${CMAKE_SOURCE_DIR}/src/LibraryScanner.cpp
@@ -782,6 +799,8 @@ if(WIN32)
     add_executable(engine_clock_test
         engine_clock_test.cpp
         ${CMAKE_SOURCE_DIR}/src/Engine.cpp
+        ${CMAKE_SOURCE_DIR}/src/Playlists.cpp
+        ${CMAKE_SOURCE_DIR}/src/PlaylistStore.cpp
         ${CMAKE_SOURCE_DIR}/src/CdDeck.cpp
         ${CMAKE_SOURCE_DIR}/src/PlaybackServices.cpp
         ${CMAKE_SOURCE_DIR}/src/AudioManager.cpp
@@ -831,6 +850,8 @@ if(WIN32)
     add_executable(engine_server_test
         engine_server_test.cpp
         ${CMAKE_SOURCE_DIR}/src/Engine.cpp
+        ${CMAKE_SOURCE_DIR}/src/Playlists.cpp
+        ${CMAKE_SOURCE_DIR}/src/PlaylistStore.cpp
         ${CMAKE_SOURCE_DIR}/src/CdDeck.cpp
         ${CMAKE_SOURCE_DIR}/src/PlaybackServices.cpp
         ${CMAKE_SOURCE_DIR}/src/EngineServer.cpp
@@ -900,6 +921,8 @@ add_executable(remote_player_test
     remote_player_test.cpp
     ${CMAKE_SOURCE_DIR}/src/RemotePlayer.cpp
     ${CMAKE_SOURCE_DIR}/src/Engine.cpp
+    ${CMAKE_SOURCE_DIR}/src/Playlists.cpp
+    ${CMAKE_SOURCE_DIR}/src/PlaylistStore.cpp
     ${CMAKE_SOURCE_DIR}/src/CdDeck.cpp
     ${CMAKE_SOURCE_DIR}/src/PlaybackServices.cpp
     ${CMAKE_SOURCE_DIR}/src/EngineServer.cpp
@@ -957,6 +980,8 @@ add_executable(engine_cd_test
     engine_cd_test.cpp
     ${CMAKE_SOURCE_DIR}/src/RemotePlayer.cpp
     ${CMAKE_SOURCE_DIR}/src/Engine.cpp
+    ${CMAKE_SOURCE_DIR}/src/Playlists.cpp
+    ${CMAKE_SOURCE_DIR}/src/PlaylistStore.cpp
     ${CMAKE_SOURCE_DIR}/src/CdDeck.cpp
     ${CMAKE_SOURCE_DIR}/src/PlaybackServices.cpp
     ${CMAKE_SOURCE_DIR}/src/EngineServer.cpp
@@ -1040,6 +1065,28 @@ else()
 endif()
 add_test(NAME cd_deck_test COMMAND cd_deck_test)
 set_tests_properties(cd_deck_test PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+
+# playlist_start_test: the start of the program with the playlists (PlaylistStart.h): the
+# one list of an older version is taken over, an older version runs in between, and an end
+# by force between any two steps. Linked like cd_deck_test, whose CdDeck it needs, plus the
+# settings file, in a folder of its own.
+get_target_property(PLAYLIST_START_SOURCES cd_deck_test SOURCES)
+list(REMOVE_ITEM PLAYLIST_START_SOURCES cd_deck_test.cpp)
+add_executable(playlist_start_test
+    playlist_start_test.cpp
+    ${PLAYLIST_START_SOURCES}
+    ${CMAKE_SOURCE_DIR}/src/Playlists.cpp
+    ${CMAKE_SOURCE_DIR}/src/PlaylistStore.cpp
+    ${CMAKE_SOURCE_DIR}/src/Config.cpp
+    ${SECRET_IMPL}
+)
+foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_LIBRARIES)
+    get_target_property(PLAYLIST_START_PROP cd_deck_test ${prop})
+    set_target_properties(playlist_start_test PROPERTIES ${prop} "${PLAYLIST_START_PROP}")
+endforeach()
+target_link_libraries(playlist_start_test PRIVATE ${SECRET_LIBS})
+add_test(NAME playlist_start_test COMMAND playlist_start_test)
+set_tests_properties(playlist_start_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 
 # cd_rip_result_test: the REAL CDRipper with an imitation drive: the written samples
 # against the disc, and which tracks it calls clean. core::http() is defined in the test.

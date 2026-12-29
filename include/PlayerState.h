@@ -67,6 +67,12 @@ struct PlayerState {
     bool          shuffle = false, loading = false;
     int           repeat = 0, sort = 0, pending = 0;
 
+    // Several playlists (Playlists.h), in their order. An engine that knows of one only leaves
+    // this empty. The numbers above are of the list that plays (or, if that was deleted, of
+    // the one an edit without a list goes to).
+    std::vector<ListInfo> lists;
+    int           list_playing = 0, list_shown = 0;    // by number. 0: the one that played was deleted
+
     std::uint64_t settings_rev = 0;               // changes when the settings file was changed by somebody
     int           clients = 0;
 };

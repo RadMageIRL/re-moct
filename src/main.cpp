@@ -34,6 +34,7 @@
 #include "EngineCli.h"          // experimental-detachengine: the command line as a client of a running engine
 #include "core/ILocalEndpoint.h"
 #include "Log.h"
+#include "PlaylistStart.h"
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -460,7 +461,7 @@ int main(int argc, char* argv[]) {
 
     try {
         AudioManager    audio;
-        PlaylistManager playlist;
+        PlaylistManager playlist;          // the playing list: always this object (Playlists.h)
         DigiConfig      config;
         std::atomic<std::uint64_t> settings_changed_by_others { 0 };
 
@@ -501,33 +502,17 @@ int main(int argc, char* argv[]) {
         audio.setProbeMinted(config.iheart_probe_minted);
         audio.setRepinMode(config.repin_mode);
 
-        // The engine is made here, before the playlist is restored: tracks of a CD in it
+        // The engine is made here, before the playlists are restored: tracks of a CD in it
         // belong to the engine's deck (CdDeck.h). It does nothing yet.
         ConfigStore store(config);               // the settings, as far as the services may see them
         Engine engine(audio, playlist, MBLookup::computeDiscId);
         engine.drives = opticaldrives::list;
 
-        // Restore saved playlist
-        for (const auto& path : config.playlist_paths) {
-            if (cdid::isPath(path)) {        // a CD track; its disc may be anywhere
-                const auto it = config.cd_notes.find(path);
-                engine.deck().restore(path, it != config.cd_notes.end() ? it->second : cdid::Note{});
-            } else playlist.addTrack(path);
-        }
-        // Re-label restored radio entries with their persisted friendly names.
-        // addTrack derives a URL-based label ("RADIO: hls.m3u8"); the friendly
-        // name lives in config's name map. This mirrors UIManager::stationLabel's
-        // "RADIO: <name>" format so the playlist matches the [Radio] pane.
-        for (std::size_t i = 0; i < playlist.size(); ++i) {
-            const auto& e = playlist.at(i);
-            if (e.path.rfind("http://", 0) == 0 || e.path.rfind("https://", 0) == 0) {
-                std::string nm = config.radioStationName(e.path);
-                if (!nm.empty())
-                    playlist.setDisplayTitle(i, "RADIO: " + foldForDisplay(nm));
-            }
-        }
-        if (!config.playlist_paths.empty())
-            playlist.selectAt(config.playlist_current);
+        // The playlists are the engine's, and so are the files they are kept in. At the first
+        // start the one that remoct.conf holds is taken over (PlaylistStart.h).
+        Playlists& lists = engine.lists();
+        const plstart::Started started = plstart::open(lists, config, engine.deck());
+        if (!started.say.empty()) Log::write("lists", started.say);
 
         // ── The playback engine (experimental-detachengine, step B2a) ──────
         // What plays when a track ends, and the arming of the next track, are the
@@ -560,20 +545,22 @@ int main(int argc, char* argv[]) {
         engine.settings_changed  = [&config, changed = &settings_changed_by_others] { config.poke(); changed->fetch_add(1); };
 
         // ── Command-line args ─────────────────────────────────────────────
+        // Into the list that is shown.
+        PlaylistManager& opened = lists.rows(started.shown);
         for (int i = 1; i < argc; ++i) {
             std::string arg(argv[i]);
             if (arg == "--daemon" || arg == "--foreground") continue;     // not something to play
             if (PlaylistManager::isSupportedAudio(arg))
-                playlist.addTrack(arg);
+                opened.addTrack(arg);
             else if (cue::isSheetFile(arg)) {
                 // A cue sheet is its album. The sheet's path is part of every
                 // track's identity, so it is made absolute first.
                 std::error_code ec;
                 const auto abs = std::filesystem::absolute(cue::detail::toFsPath(arg), ec);
-                playlist.addCueAlbum(ec ? arg : cue::detail::fromFsPath(abs));
+                opened.addCueAlbum(ec ? arg : cue::detail::fromFsPath(abs));
             }
             else
-                playlist.addDirectory(arg);
+                opened.addDirectory(arg);
         }
 
         // What is written at the end of a run, and by the engine with no UI now and
@@ -588,18 +575,10 @@ int main(int argc, char* argv[]) {
             config.eq_enabled       = audio.eqEnabled();
             for (int b = 0; b < AudioManager::EQ_BANDS; ++b)
                 config.eq_gains[b]  = audio.getEqGain(b);
-            config.playlist_current = playlist.current();
-            config.playlist_paths.clear();
-            config.cd_notes.clear();
-            for (const auto& e : playlist.entries()) {
-                if (isLoadedCDPath(e.path)) continue;      // a disc loaded the old way
-                config.playlist_paths.push_back(e.path);
-                if (const cdid::Note* n = engine.deck().note(e.path)) config.cd_notes[e.path] = *n;
-            }
-            // If we exited during CD playback the saved index would be CD-relative.
-            // Reset to 0 so next launch starts from beginning of file playlist.
-            if (config.playlist_current >= config.playlist_paths.size())
-                config.playlist_current = 0;
+            // The playlists are on disk already, up to the last second. remoct.conf gets the
+            // first of them, for older versions.
+            lists.save();
+            plstart::firstList(lists, engine.deck(), config);
             config.save();
         };
 
@@ -620,13 +599,13 @@ int main(int argc, char* argv[]) {
             installStopSignals();
             Log::write("engine", "running with no UI");
             reportReady(ready_fd, "ok");
-            // The session is also written while it runs, when the playlist, the row or
-            // a mode changed and half a minute has passed: an engine that is killed
-            // loses at most that.
+            // The playlists are written within a second (Playlists.h). The settings file is
+            // also written while it runs, when its playlist, the row or a mode changed and
+            // half a minute has passed: an engine that is killed loses at most that.
             auto signature = [&] {
-                return std::to_string(playlist.contentRevision()) + "/" + std::to_string(playlist.rowsRevision()) + "/" + std::to_string(playlist.current()) + "/"
-                     + std::to_string(playlist.size()) + "/" + std::to_string((int)playlist.repeatMode()) + "/"
-                     + std::to_string(playlist.shuffle()) + "/" + std::to_string((int)(audio.volume() * 100.0f + 0.5f));
+                const PlaylistManager& first = lists.rows(lists.idAt(0));       // what remoct.conf holds
+                return std::to_string(lists.idAt(0)) + "/" + std::to_string(first.contentRevision()) + "/" + std::to_string(first.rowsRevision()) + "/" + std::to_string(first.current()) + "/"
+                     + std::to_string((int)playlist.repeatMode()) + "/" + std::to_string(playlist.shuffle()) + "/" + std::to_string((int)(audio.volume() * 100.0f + 0.5f));
             };
             std::string written; { Engine::Guard g(engine); written = signature(); }
             auto last_write = std::chrono::steady_clock::now();
@@ -653,6 +632,7 @@ int main(int argc, char* argv[]) {
             // ── Start UI ──────────────────────────────────────────────────────
             LocalPlayer player(engine, audio, playlist);     // the engine above, as the interface sees it
             UIManager ui(player, config, config.last_dir.empty() ? "" : config.last_dir);
+            if (!started.say.empty()) ui.sayAtStart(started.say);
             g_ui    = &ui;
             if (listener) server.start(std::move(listener), core::localEndpointPath(endpoint));
             ui.quit_requested = [&server] { return server.shutdownRequested(); };   // remoct-x shutdown ends this player too

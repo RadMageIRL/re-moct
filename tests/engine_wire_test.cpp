@@ -241,6 +241,10 @@ static void test_requests_and_lists() {
     { Command k{ Cmd::GetStatus, "" }; k.id = 9; CHECK(decodeRequest(encode(k), r, why) && r.kind == Request::Kind::Status && r.id == 9); }
     CHECK(!decodeRequest(R"({"t":"cmd","cmd":"volume","number":500})", r, why) && why == "the volume is 0 to 200");
     // The five that only a connection understands.
+    // Several playlists: what names one says so, and what does not is written as before.
+    { Command k{ Cmd::PlayRow, "", 0.0, 4 }; k.list = 7; CHECK(decodeRequest(encode(k), r, why) && r.cmd.list == 7 && r.cmd.index == 4); k.list = 0; CHECK(encode(k).find("list") == std::string::npos && decodeRequest(encode(k), r, why) && r.cmd.list == 0);
+      CHECK(!decodeRequest(R"({"t":"cmd","cmd":"play_row","index":1,"list":-2})", r, why)); CHECK(!decodeRequest(R"({"t":"cmd","cmd":"play_row","index":1,"list":"2"})", r, why)); }
+    CHECK(decodeRequest(encodeRequest("rows", 5, {}, 500, 3), r, why) && r.kind == Request::Kind::Rows && r.from == 500 && r.list == 3); CHECK(encodeRequest("rows", 5, {}, 500).find("list") == std::string::npos && decodeRequest(encodeRequest("rows", 5, {}, 500), r, why) && r.list == 0);
     CHECK(decodeRequest(encodeRequest("subscribe", 3), r, why) && r.kind == Request::Kind::Subscribe && r.id == 3);
     CHECK(decodeRequest(encodeRequest("shutdown", 4), r, why) && r.kind == Request::Kind::Shutdown && r.id == 4);
     CHECK(decodeRequest(encodeRequest("queue_list", 5), r, why) && r.kind == Request::Kind::QueueList && r.from == 0);

@@ -80,6 +80,8 @@ set(REMOCT_SOURCES
     src/RemotePlayer.cpp          # experimental-detachengine: an engine in another process, as the interface sees it
     src/EngineCli.cpp             # experimental-detachengine: the command line as a client of a running engine
     src/PlaylistManager.cpp
+    src/Playlists.cpp
+    src/PlaylistStore.cpp
     src/CdDeck.cpp                # the CD beside the playlist
     src/LibraryScanner.cpp        # library slice 3: the [Library] section now drives it
     src/Config.cpp

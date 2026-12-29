@@ -93,7 +93,8 @@ struct Notice {
         CdGone,                     // the disc is gone; its rows were taken out. text: the drive. text2: "playing" when it was pulled out while it played
         CdMissing,                  // a CD track of the playlist was asked for and its disc is in no drive. text: the album, if it is known. text2: the entry
         CdSwapped,                  // another disc is in the drive than the loaded one; it is the loaded one now. text: the drive
-        Last = CdSwapped,           // (the highest number: a client knows none above it)
+        PlaylistsNotSaved,          // the playlists could not be written to disk; it is tried again. text: why
+        Last = PlaylistsNotSaved,   // (the highest number: a client knows none above it)
     };
     Kind        kind;
     std::string text;               // free for the kind's own use (TrackCounted: the title)
@@ -119,6 +120,8 @@ public:
     bool discAssumed() const { return disc_assumed_; }
     // What the row of a track of the loaded disc says, set by the engine.
     std::function<std::string(int track)> disc_row;
+    // Takes in what was read in the background, for all playlists. True: rows have changed.
+    std::function<bool()> drain;
     // The file at `path` is the podcast episode `id`, and it was just started
     // (Cmd::PlayPath). From here on the engine knows what an episode is: it does
     // not scrobble, the next track is not armed behind it, playback stops at its

@@ -47,12 +47,14 @@
 #include "PlaybackServices.h"
 #include "PlayerState.h"
 #include "PlaylistEdit.h"
+#include "Playlists.h"
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <condition_variable>
 #include <mutex>
 #include <string>
@@ -160,7 +162,16 @@ public:
 
     // Every change to the playlist and to the queue (PlaylistEdit.h). A client
     // has a const reference to the playlist and this, and nothing else.
-    PlaylistEdit& edit() { return edit_; }
+    // `list`: which playlist (0: the one that plays). It holds until the next call.
+    PlaylistEdit& edit(int list = 0) { return edit_.on(list); }
+
+    // ── Several playlists (Playlists.h) ──────────────────────────────────────
+    // The engine's, like everything that plays: they are there, are kept on disk and go on
+    // whether or not an interface is there. The object this engine was made with is always
+    // the list that plays. Playlists::open is the program's to call (PlaylistStart.h).
+    Playlists&       lists()       { return lists_; }
+    const Playlists& lists() const { return lists_; }
+    std::vector<ListInfo> listInfos();
 
     // Wires AudioManager's track-end and preload callbacks to the advance
     // policy. Once, before anything plays.
@@ -192,14 +203,16 @@ private:
     // Start what a row of the playlist or the queue names. by_name: somebody chose
     // just this one, so a CD track whose disc is not known to be anywhere is looked for.
     void start(const std::string& path, engineproto::Reply& r, bool by_name);
-    void startRow(std::size_t row, engineproto::Reply& r);           // select it and start it
+    void startRow(std::size_t row, engineproto::Reply& r, int list = 0);      // make its list the playing one, select it and start it
+    int  which(int list) const { return PlaylistEdit::which(lists_, list); }
+    void makePlaying(int list);                                      // starts nothing
     cdid::Note discNote(int track) const;                            // what is known of a track of the loaded disc
     // Why something from a CD does not play: into the reply, and to everybody as a notice.
     void sayCd(CdDeck::Start s, const std::string& path, engineproto::Reply& r);
     void afterDiscRow(CdDeck::Start s, engineproto::Reply& r);
     engineproto::Reply cd(const engineproto::Command& c);            // the Cd commands
     void onDiscChanged();
-    void playNamed(const std::string& text, engineproto::Reply& r, bool start);
+    void playNamed(const std::string& text, engineproto::Reply& r, bool start, int list = 0);
     void queueNamed(const std::string& text, engineproto::Reply& r);
     std::mutex                       q_mtx_;          // only for the command queue, never held with work
     std::deque<engineproto::Command> q_;
@@ -211,6 +224,9 @@ private:
     std::recursive_mutex mtx_;
     int                  depth_ = 0;              // how often the holder holds it; only the holder looks
     std::atomic<std::thread::id> owner_ {};
+    Playlists        lists_;
+    struct ListSum { std::uint64_t rev = 0, seconds = 0; bool discs = false; };
+    std::map<int, ListSum> list_sums_;            // what is not counted anew at every look
     PlaybackServices services_;
     PlaylistEdit     edit_;
     std::vector<AudioManager::DeviceInfo> devices_;    // the last list given

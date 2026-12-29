@@ -73,7 +73,7 @@ inline std::string entryId(const std::string& key, const std::string& line) {
 
 // What an engine owns: an interface that is attached to one never writes these.
 inline bool engineOwned(const std::string& key) {
-    if (key == "track" || key == "cdtrack" || key == "stat" || key == "playlist_current" || key == "volume" || key == "repeat_mode" || key == "shuffle"
+    if (key == "track" || key == "cdtrack" || key == "stat" || key == "playlist_current" || key == "playlist_sig" || key == "volume" || key == "repeat_mode" || key == "shuffle"
         || key == "eq_enabled") return true;
     return key.size() == 4 && key.compare(0, 3, "eq_") == 0;       // eq_0 to eq_9
 }

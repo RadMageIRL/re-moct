@@ -34,10 +34,14 @@ public:
     void clearDiscTitles() override { engine_.setDiscTitles({}, false); }
     void endOfPlayer() override { engine_.services().flushBook(); engine_.services().flushEpisode(); }
     const PlaylistManager& playlist() const override { return playlist_; }
-    PlaylistGate& edit() override                    { return engine_.edit(); }
-    bool savePlaylist(const std::string& p) override { return playlist_.savePlaylist(p); }
-    int  loadingCount() const override               { return playlist_.pendingCount(); }
-    bool isLoading() const override                  { return playlist_.isLoading(); }
+    PlaylistGate& edit(int list = 0) override        { return engine_.edit(list); }
+    bool                  severalLists() const override { return true; }
+    std::vector<ListInfo> lists() const override     { return engine_.listInfos(); }
+    int  playingList() const override                { return engine_.lists().playing(); }
+    int  shownList() const override                  { return engine_.lists().shownId(); }
+    void showList(int id) override                   { engine_.lists().shown(id); }
+    const PlaylistManager& rows(int id) const override { return std::as_const(engine_).lists().rows(id); }
+    void eachList(const std::function<void(const PlaylistManager&)>& f) override { engine_.lists().each([&](PlaylistManager& l) { f(l); }); }
 
     std::vector<services::Notice> takeNotices() override { return engine_.services().noticesSince(seen_); }
 

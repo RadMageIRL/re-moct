@@ -144,7 +144,7 @@ static void deck_beside_the_playlist(const std::string& name, const std::filesys
     r->command(Cmd::Stop); say(*r, Cmd::Next, "", 1); CHECK(c->discPlays() && r->cdCurrentTrack() == 2); r->command(Cmd::Stop); { const auto x = say(*r, Cmd::Next); CHECK(x.row_changed); } CHECK(!c->discPlays() && r->currentTrack().path == f3 && r->playlist().current() == 2);
     // 7. Into the playlist, on purpose, behind what is there. Not twice.
     const std::uint64_t gen2 = held([&] { return am.playGeneration(); });
-    CHECK(c->append({ 3, 1 }) == 2 && c->append({ 1 }) == 0 && r->playlist().size() == 5 && r->playlist().at(3).path == cdid::make(id, 3) && r->playlist().at(3).display_title == "Band - Song 3" && r->playlist().at(4).path == cdid::make(id, 1));
+    CHECK(c->append({ 3, 1 }, 0) == 2 && c->append({ 1 }, 0) == 0 && r->playlist().size() == 5 && r->playlist().at(3).path == cdid::make(id, 3) && r->playlist().at(3).display_title == "Band - Song 3" && r->playlist().at(4).path == cdid::make(id, 1));
     CHECK(held([&] { return am.playGeneration(); }) == gen2 && r->state() == PlaybackState::Playing);
     // Words that are found later (another release was chosen) are in the playlist too.
     { std::map<int, nowplaying::DiscTrack> t; for (int i = 1; i <= 3; ++i) t[i] = { "Tune " + std::to_string(i), "Band", "Disc" }; r->setDiscTitles(t, false); }
@@ -189,7 +189,7 @@ static void deck_beside_the_playlist(const std::string& name, const std::filesys
     CHECK(say(*r, Cmd::Play, cdid::make(id, 2), -1, true).result == Result::Refused && r->playlist().size() == 5 && r->state() == PlaybackState::Playing);
     CHECK(c->load("Z", false) == CdOpen::Ready && say(*r, Cmd::Play, cdid::make(id, 2), -1, true).result == Result::Ok && r->playlist().size() == 1 && r->cdCurrentTrack() == 2 && !c->discPlays());
     // 13. In the place of the playlist, on purpose: what was in it stops, with one command.
-    CHECK(c->load("Z", false) == CdOpen::Ready && c->append({}, true) == 3 && r->playlist().size() == 3 && r->playlist().at(0).path == cdid::make(id, 1) && r->state() == PlaybackState::Stopped);
+    CHECK(c->load("Z", false) == CdOpen::Ready && c->append({}, 0, true) == 3 && r->playlist().size() == 3 && r->playlist().at(0).path == cdid::make(id, 1) && r->state() == PlaybackState::Stopped);
     // A drive that is in use changes nothing.
     r->quietReader("Z"); CHECK(c->load("Z", true) == CdOpen::Busy && r->playlist().size() == 3); r->ripEnds();
     // 14. The old way, when somebody has set it: the disc is the playlist, and has no list of its own.

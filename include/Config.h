@@ -20,6 +20,12 @@ struct DigiConfig {
     std::string              last_dir;
     std::vector<std::string> playlist_paths;
     std::size_t              playlist_current = 0;
+    // Since 1.7 the playlists are kept in files of their own (Playlists.h), and what stands
+    // here is the first of them, so that an older version still finds it. The signature of
+    // these rows is written with them. An older version drops it: rows without it, or with
+    // one that does not fit, were written by an older version or by hand.
+    std::string              playlist_sig;
+    static std::string       playlistSignature(const std::vector<std::string>& paths);
     // The words of the CD tracks among playlist_paths (CdIdentity.h), by path. They
     // can not be read from anywhere while the disc is out of the drive.
     std::map<std::string, cdid::Note> cd_notes;

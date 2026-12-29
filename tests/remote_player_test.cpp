@@ -266,6 +266,10 @@ static void severalLists(World& w) {
     la.shown(one); nx.list = one; nx.index = -1; CHECK(a->execute(nx).result == engineproto::Result::Ok && la.playing() == one && a->playlist().size() == 2);        // the next key belongs to the list on screen then
     CHECK(la.remove(four) && !la.remove(one) && la.count() == 1);
 
+    // Its only track is repeated and the list is deleted: the track plays to its end, and then nothing.
+    { const int s = la.add("Short"); a->edit(s).addTrack(w.A); a->command(Cmd::SetRepeat, 0, 1); k.index = 0; k.list = s; CHECK(a->execute(k).started && la.remove(s) && a->state() == PlaybackState::Playing);
+      for (int i = 0; i < 300 && a->state() != PlaybackState::Stopped; ++i) { a->pump(); nap(20); } CHECK(a->state() == PlaybackState::Stopped); a->command(Cmd::SetRepeat, 0, 0); }
+
     // Everybody goes and somebody comes: the lists, the names, what plays and what was on screen are the engine's.
     const int five = la.add("Five"); a->edit(five).addTrack(w.A); la.shown(five); k.index = 0; k.list = one; CHECK(a->execute(k).started); const std::string before = w.localAll().substr(w.localAll().find("list="));
     a.reset(); b.reset(); nap(100); auto c = w.attach(); CHECK(c != nullptr); if (!c) return; ListsClient lc(*c);

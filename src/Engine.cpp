@@ -250,7 +250,7 @@ void Engine::onTrackEnd() {
             if (deck_.startPath(p.value()) != CdDeck::Start::Started && isCDTrackPath(p.value()))
                 audio_.stop();      // its disc is gone
             started();
-        }
+        } else audio_.stop();       // the list was emptied or deleted while it played
         return;
     }
 

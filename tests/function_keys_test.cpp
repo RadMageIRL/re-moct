@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <term.h>
 #include <unistd.h>
 #include <vector>
 
@@ -28,7 +29,10 @@ struct Term {
     int in[2]; FILE *r = nullptr, *w = nullptr; SCREEN* s = nullptr;
     explicit Term(const char* name) {
         g_term = name;
-        if (pipe(in) != 0) return;
+        // Asked first: newterm() leaks when there is no such definition.
+        int err = 0;
+        if (pipe(in) != 0 || setupterm(name, 1, &err) != OK) return;
+        del_curterm(cur_term);
         r = fdopen(in[0], "r"); w = std::fopen("/dev/null", "w");
         s = newterm(name, w, r);
         if (!s) return;

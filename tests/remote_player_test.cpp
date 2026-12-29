@@ -204,9 +204,10 @@ static void changes(World& w) {
     CHECK(a->playlist().savePlaylist((w.dir / "saved.m3u").string()) && fs::exists(w.dir / "saved.m3u"));      // from its copy of the rows
     // Three at once, at random: two clients on threads of their own and the engine's own side.
     e.clear(); std::atomic<bool> go { true }; std::atomic<int> made { 0 };
-    auto worker = [&](PlaylistGate& g, const std::function<const PlaylistManager&()>& list, const std::function<void(const std::function<void()>&)>& held, unsigned seed) {
+    auto worker = [&](const std::function<PlaylistGate&()>& gate, const std::function<const PlaylistManager&()>& list, const std::function<void(const std::function<void()>&)>& held, unsigned seed) {
         std::mt19937 rng(seed);
         for (int i = 0; i < 160; ++i) held([&] {
+            PlaylistGate& g = gate();                                       // edit() names the list for the call after it, so it belongs under the lock
             const std::size_t size = list().size(), at = size ? rng() % size : 0;
             switch (rng() % 9) { case 0: case 1: case 2: g.addIndexedTrack("/r/" + std::to_string(rng() % 300), "R", std::to_string(rng() % 99), 10); break; case 3: if (size) g.removeAt(at); break; case 4: if (size) g.moveUp(at); break; case 5: if (size) g.moveDown(at); break;
                                  case 6: if (size) g.setDisplayTitle(at, "t" + std::to_string(rng() % 9)); break; case 7: { PlaylistEntry x; x.path = "/q/" + std::to_string(rng() % 9); g.queueAdd(x); break; } default: if (list().queueSize()) g.queueRemoveAt(0); break; }
@@ -214,8 +215,8 @@ static void changes(World& w) {
         });
     };
     auto free = [](const std::function<void()>& f2) { f2(); };
-    std::thread t1([&] { worker(a->edit(), [&]() -> const PlaylistManager& { return a->playlist(); }, free, 1); }), t2([&] { worker(b->edit(), [&]() -> const PlaylistManager& { return b->playlist(); }, free, 2); });
-    worker(w.engine->edit(), [&]() -> const PlaylistManager& { return w.pl; }, [&](const std::function<void()>& f2) { Engine::Guard g(*w.engine); f2(); }, 3); t1.join(); t2.join(); (void)go;
+    std::thread t1([&] { worker([&]() -> PlaylistGate& { return a->edit(); }, [&]() -> const PlaylistManager& { return a->playlist(); }, free, 1); }), t2([&] { worker([&]() -> PlaylistGate& { return b->edit(); }, [&]() -> const PlaylistManager& { return b->playlist(); }, free, 2); });
+    worker([&]() -> PlaylistGate& { return w.engine->edit(); }, [&]() -> const PlaylistManager& { return w.pl; }, [&](const std::function<void()>& f2) { Engine::Guard g(*w.engine); f2(); }, 3); t1.join(); t2.join(); (void)go;
     CHECK(made.load() == 480 && seen());
     std::printf("changes: 480 by three at once, %zu rows left, the same everywhere\n", a->playlist().size());
 }

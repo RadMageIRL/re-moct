@@ -24,6 +24,8 @@ seeking, and two radio faults.
   cleared the playlist.
 - A CD seek moves by the distance shown. Previously, it went up to 1.6 seconds too far forward, and the
   position display was ahead of the audio by the same amount.
+- Choosing a position on a CD in the media controls of the desktop goes to that position. Previously, the
+  jump was measured from the position in the last file and ended in the wrong place.
 - Seeking on a CD, or starting another CD track, silences the previous position immediately. Previously,
   it could be heard until the drive had finished its current read, and occasionally up to 2.7 seconds of
   it followed.

@@ -1142,7 +1142,8 @@ void UIManager::flushPendingSeek() {
     // was requested (n/p or auto-advance inside the window) so it can't leak onto
     // a new track. Absolute is resolved HERE against the live position - never
     // folded at receive time (a drag stream would accumulate against a stale pos).
-    auto d = seek_.resolve((int)playlist_.current(), audio_.positionSec());
+    // A CD's place is the drive's. The file decoder's is that of the last file, or 0.
+    auto d = seek_.resolve((int)playlist_.current(), audio_.cdMode() ? audio_.cdSource().positionSec() : audio_.positionSec());
     if (!d) return;
     last_seek_apply_ = std::chrono::steady_clock::now();
     audio_.seekBy(*d);              // the one seekBy home (the MP3 bit-reservoir fix)

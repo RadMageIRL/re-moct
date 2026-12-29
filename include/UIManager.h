@@ -20,6 +20,7 @@ namespace cue { struct Album; }   // CueResolve.h; the browser holds one by poin
 #include <unordered_set>
 #include <optional>
 #include "MBLookup.h"
+#include "Playlists.h"
 #include "CdDeck.h"
 #include "CDRipper.h"
 #include "RadioBrowser.h"
@@ -54,7 +55,7 @@ class PlaylistManager;
 struct DigiConfig;
 
 enum class Pane      { DirBrowser, Playlist };
-enum class RightPane { Playlist, Visualizer, Help, TrackInfo, Bookmarks, Lyrics, About, Devices, EQ, Queue, Chapters, SearchResults };
+enum class RightPane { Playlist, Visualizer, Help, TrackInfo, Bookmarks, Lyrics, About, Devices, EQ, Queue, Chapters, SearchResults, Playlists };
 enum class SearchSource { Playlist, Browser };   // which list \-search targets (from focus_)
 
 // Modal overlays drawn on top of the normal layout
@@ -66,7 +67,7 @@ public:
     // tests inject a fake here (constructor injection - no setNotify global).
     // media == nullptr -> the production platform impl (core::mediaControl());
     // tests inject a fake here (constructor injection, the notify_ pattern).
-    UIManager(PlaylistManager& playlist, AudioManager& audio, CdDeck& deck,
+    UIManager(PlaylistManager& playlist, Playlists& lists, AudioManager& audio, CdDeck& deck,
               DigiConfig& config,
               const std::string& initial_dir = "",
               core::INotify* notify = nullptr,
@@ -75,6 +76,8 @@ public:
 
     void run();
     void requestRedraw() { redraw_needed_.store(true); }
+    // Something from before the first screen, on the status line.
+    void sayAtStart(const std::string& s) { status_msg_ = s; status_msg_ticks_ = 0; status_msg_yellow_ = true; }
     // Podcast episode finished (slice 3): if the ended track is the playing episode,
     // mark it played and stop, returning true so the auto-advance callback in main
     // does NOT advance into the music queue. Public: called from that callback.
@@ -243,7 +246,6 @@ private:
         std::string path;
         std::string display_title;
         int         duration_sec = 0;
-        std::size_t pl_index     = 0;   // meaningful only when source == Playlist
     };
     InfoSubject infoPaneSubject() const;
     // Does this browser row name a real FILE? A section pin, "..", "[Back]", an
@@ -397,7 +399,7 @@ private:
     // LibrarySearch (slice 7) is the ONE mode that applies on every keystroke rather
     // than on Enter, because it narrows a list instead of submitting a request. The
     // difference is one hook at handleGotoInput's single exit point.
-    enum class InputMode { Goto, SaveM3U, LoadM3U, StreamURL, StreamName, RadioSearch, LastfmKey, LastfmSecret, ListenBrainzToken, PlaylistSearch, RecDir, RecOffset, PodcastAddUrl, PodcastIndexSearch, PodcastIndexKey, PodcastIndexSecret, LibrarySearch };
+    enum class InputMode { Goto, SaveM3U, LoadM3U, StreamURL, StreamName, RadioSearch, LastfmKey, LastfmSecret, ListenBrainzToken, PlaylistSearch, RecDir, RecOffset, PodcastAddUrl, PodcastIndexSearch, PodcastIndexKey, PodcastIndexSecret, LibrarySearch, PlaylistName };
     bool        goto_active_  = false;
     InputMode   input_mode_   = InputMode::Goto;
     std::string goto_input_;
@@ -418,7 +420,8 @@ private:
     void gotoTabComplete();
     std::vector<std::string> gotoGetMatches(const std::string& partial) const;
 
-    PlaylistManager& playlist_;
+    PlaylistManager& playlist_;        // the list that PLAYS; what is on screen is viewed(), or shown()
+    Playlists&       lists_;
     AudioManager&    audio_;
     DigiConfig&      config_;
 
@@ -542,13 +545,35 @@ private:
     bool        cd_was_playing_ = false;
     std::string rip_drive_;                       // the drive a rip reads from
     // The list on screen. For everything that belongs to the cursor.
-    PlaylistManager&       shown()       { return cd_view_ ? deck_.rows() : playlist_; }
-    const PlaylistManager& shown() const { return cd_view_ ? std::as_const(deck_).rows() : playlist_; }
+    PlaylistManager&       shown()       { return cd_view_ ? deck_.rows() : viewed(); }
+    const PlaylistManager& shown() const { return cd_view_ ? std::as_const(deck_).rows() : viewed(); }
     const std::string&     cdDrive() const { return deck_.disc().drive; }   // "" = no disc is loaded
     int         cdTrackCount() const { return (int)deck_.disc().tracks.size(); }
     void        setCdView(bool on);
-    // Move the playlist's cursor, whichever list is on screen.
-    void        setPlaylistCursor(int row) { (cd_view_ ? parked_cursor_ : pl_cursor_) = row; }
+
+    // ── Several playlists (Playlists.h) ──────────────────────────────────────
+    // The playlist area shows one of them; another one may be playing. What belongs to the
+    // cursor, and every change of the rows, is for the one on screen; next, previous and
+    // the end of a track are for the one that plays. The other lists' cursors and scroll
+    // positions wait in places_.
+    int         viewed_ = 1;
+    std::map<int, std::pair<int, int>> places_;
+    PlaylistManager&       viewed()       { return lists_.rows(viewed_); }
+    const PlaylistManager& viewed() const { return std::as_const(lists_).rows(viewed_); }
+    void        showList(int id);
+    void        cycleList(int step);
+    void        playViewed();                     // the list on screen becomes the playing one
+    void        transportList();                  // ... if nothing plays
+    int         lists_cursor_ = 0;                // the manager (#)
+    int         lists_delete_ = 0;                // asked: delete this one?
+    enum class NameFor { New, Rename, Copy };
+    NameFor     lists_name_for_ = NameFor::New;
+    int         lists_name_id_  = 0;
+    void        openPlaylists();
+    void        drawPlaylists();
+    void        handlePlaylistsInput(int ch);
+    // Move the cursor of the playing list, whatever is on screen.
+    void        setPlaylistCursor(int row);
     // In the CD view: say that this key works on the playlist. True: said, do nothing.
     bool        refuseInCdView();
     void        onDiscChanged();                  // from the deck
@@ -1231,6 +1256,7 @@ private:
     const std::unordered_set<std::string>& sparkleWinners();
     std::unordered_set<std::string> sparkle_winners_;
     std::uint64_t sparkle_pl_rev_ = 0;
+    int           sparkle_list_   = 0;
     bool          sparkle_dirty_  = true;   // also set by invalidatePlayStats()
     static constexpr std::size_t kSparkleMaxTies = 3;
     // Cap on rendered results, and on the stat views for the same reason: never-played

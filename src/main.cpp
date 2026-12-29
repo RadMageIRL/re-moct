@@ -22,6 +22,8 @@
 #include "UIManager.h"
 #include "AudioManager.h"
 #include "PlaylistManager.h"
+#include "Playlists.h"
+#include "PlaylistStart.h"
 #include "Config.h"
 #include "StringUtils.h"
 #include "Version.h"
@@ -225,7 +227,8 @@ int main(int argc, char* argv[]) {
 
     try {
         AudioManager    audio;
-        PlaylistManager playlist;
+        PlaylistManager playlist;          // the playing list: always this object (Playlists.h)
+        Playlists       lists(playlist);
         CdDeck          deck(audio, playlist, MBLookup::computeDiscId);
         DigiConfig      config;
 
@@ -266,27 +269,8 @@ int main(int argc, char* argv[]) {
         for (int b = 0; b < AudioManager::EQ_BANDS; ++b)
             audio.setEqGain(b, config.eq_gains[b]);
 
-        // Restore saved playlist
-        for (const auto& path : config.playlist_paths) {
-            if (cdid::isPath(path)) {        // a CD track; its disc may be anywhere
-                const auto it = config.cd_notes.find(path);
-                deck.restore(path, it != config.cd_notes.end() ? it->second : cdid::Note{});
-            } else playlist.addTrack(path);
-        }
-        // Re-label restored radio entries with their persisted friendly names.
-        // addTrack derives a URL-based label ("RADIO: hls.m3u8"); the friendly
-        // name lives in config's name map. This mirrors UIManager::stationLabel's
-        // "RADIO: <name>" format so the playlist matches the [Radio] pane.
-        for (std::size_t i = 0; i < playlist.size(); ++i) {
-            const auto& e = playlist.at(i);
-            if (e.path.rfind("http://", 0) == 0 || e.path.rfind("https://", 0) == 0) {
-                std::string nm = config.radioStationName(e.path);
-                if (!nm.empty())
-                    playlist.setDisplayTitle(i, "RADIO: " + foldForDisplay(nm));
-            }
-        }
-        if (!config.playlist_paths.empty())
-            playlist.selectAt(config.playlist_current);
+        // The playlists; at the first start the one that remoct.conf holds (PlaylistStart.h)
+        const plstart::Started started = plstart::open(lists, config, deck);
 
         // ── Preload-only callback (after crossfade swap) ──────────────────
         // Accounts for WHAT the swap consumed - the one job the reconcile poll
@@ -385,7 +369,7 @@ int main(int argc, char* argv[]) {
                     if (g_ui) g_ui->onTrackReplayed();
                     if (deck.startPath(p.value()) != CdDeck::Start::Started && isCDTrackPath(p.value()))
                         audio.stop();      // its disc is gone
-                }
+                } else audio.stop();       // the list was emptied or deleted while it played
                 return;
             }
 
@@ -408,24 +392,27 @@ int main(int argc, char* argv[]) {
         });
 
         // ── Command-line args ─────────────────────────────────────────────
+        // Into the list that is shown.
+        PlaylistManager& opened = lists.rows(started.shown);
         for (int i = 1; i < argc; ++i) {
             std::string arg(argv[i]);
             if (PlaylistManager::isSupportedAudio(arg))
-                playlist.addTrack(arg);
+                opened.addTrack(arg);
             else if (cue::isSheetFile(arg)) {
                 // A cue sheet is its album. The sheet's path is part of every
                 // track's identity, so it is made absolute first.
                 std::error_code ec;
                 const auto abs = std::filesystem::absolute(cue::detail::toFsPath(arg), ec);
-                playlist.addCueAlbum(ec ? arg : cue::detail::fromFsPath(abs));
+                opened.addCueAlbum(ec ? arg : cue::detail::fromFsPath(abs));
             }
             else
-                playlist.addDirectory(arg);
+                opened.addDirectory(arg);
         }
 
         // ── Start UI ──────────────────────────────────────────────────────
-        UIManager ui(playlist, audio, deck, config,
+        UIManager ui(playlist, lists, audio, deck, config,
                      config.last_dir.empty() ? "" : config.last_dir);
+        if (!started.say.empty()) ui.sayAtStart(started.say);
         g_ui    = &ui;
         g_audio = &audio;
         std::signal(SIGSEGV, handle_sigsegv);
@@ -449,18 +436,10 @@ int main(int argc, char* argv[]) {
         config.eq_enabled       = audio.eqEnabled();
         for (int b = 0; b < AudioManager::EQ_BANDS; ++b)
             config.eq_gains[b]  = audio.getEqGain(b);
-        config.playlist_current = playlist.current();
-        config.playlist_paths.clear();
-        config.cd_notes.clear();
-        for (const auto& e : playlist.entries()) {
-            if (isLoadedCDPath(e.path)) continue;      // a disc loaded the old way
-            config.playlist_paths.push_back(e.path);
-            if (const cdid::Note* n = deck.note(e.path)) config.cd_notes[e.path] = *n;
-        }
-        // If we exited during CD playback the saved index would be CD-relative.
-        // Reset to 0 so next launch starts from beginning of file playlist.
-        if (config.playlist_current >= config.playlist_paths.size())
-            config.playlist_current = 0;
+        // The playlists are on disk already, up to the last second. remoct.conf gets the
+        // first of them, for older versions.
+        lists.save();
+        plstart::firstList(lists, deck, config);
         config.save();
 
     } catch (const std::exception& ex) {

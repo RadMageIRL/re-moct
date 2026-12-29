@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 
 struct PlaylistEntry {
     std::string path;
@@ -23,10 +24,17 @@ enum class RepeatMode { Off, One, All };
 class PlaylistManager {
 public:
     PlaylistManager()  = default;
-    ~PlaylistManager() {
-        loader_running_.store(false);
-        if (loader_thread_.joinable()) loader_thread_.join();
-    }
+    ~PlaylistManager() = default;            // its loader stops with it
+
+    // Several playlists (Playlists.h): this list's rows, its current row, its order of
+    // shuffle, its sorting and the folder it is reading go to `o`, and those of `o` come
+    // here. The queue, repeat and shuffle belong to playback and stay where they are.
+    void swapRows(PlaylistManager& o);
+    // Rows whose words are known already, all at once: what was saved.
+    void restoreRows(std::vector<PlaylistEntry> rows, std::size_t current);
+    // Read the tags of all files again, in the background; drainPending() puts in what
+    // has changed. A file that can not be read keeps the words it has.
+    void refreshAsync();
 
     // Mutation
     std::size_t addTrack(const std::string& path);
@@ -77,7 +85,7 @@ public:
                 ++i;
             }
         }
-        if (removed) ++content_rev_;   // membership changed; see contentRevision()
+        if (removed) { ++content_rev_; touched(); }   // membership changed; see contentRevision()
         if (old_current >= removed_before)
             current_ = old_current - removed_before;
         else
@@ -149,10 +157,12 @@ public:
     std::uint64_t contentRevision() const { return content_rev_; }
     // index identity for seek/auto-advance; UI "playing row" is UIManager::nowPlayingRow().
     std::size_t current() const { return current_; }
+    // Moves with EVERY change of the rows, order and titles too: is there anything to save?
+    std::uint64_t rowsRevision() const { return rows_rev_; }
     const PlaylistEntry&              at(std::size_t i) const { return entries_.at(i); }
     const std::vector<PlaylistEntry>& entries()         const { return entries_; }
     void setDisplayTitle(std::size_t i, const std::string& t) {
-        if (i < entries_.size()) entries_[i].display_title = t;
+        if (i < entries_.size()) { entries_[i].display_title = t; touched(); }
     }
 
     // Sort
@@ -217,14 +227,16 @@ public:
     // Background loader - non-blocking addDirectory
     void addDirectoryAsync(const std::string& dir_path);
     bool drainPending();   // call from UI tick; returns true if any added
-    int  pendingCount() const { return (int)pending_count_.load(); }
-    bool isLoading()    const { return loader_running_.load(); }
+    int  pendingCount() const { return loader_ ? loader_->pending.load() : 0; }
+    bool isLoading()    const { return loader_ && loader_->adding.load(); }
 
 private:
     void fireRepeatChange() { if (on_repeat_change_) on_repeat_change_(repeat_); }
     std::function<void(RepeatMode)> on_repeat_change_;   // see setRepeatChanged
     std::vector<PlaylistEntry> entries_;
     std::uint64_t content_rev_ = 0;   // see contentRevision()
+    std::uint64_t rows_rev_ = 0;      // see rowsRevision()
+    void touched() { ++rows_rev_; }
     std::size_t current_ = 0;
     RepeatMode  repeat_  = RepeatMode::Off;
     bool        shuffle_ = false;
@@ -238,7 +250,7 @@ private:
     int last_load_missing_ = 0;   // see lastLoadMissing()
 
     void rebuildShuffleOrder();
-    static void populateMetadata(PlaylistEntry& entry);
+    static bool populateMetadata(PlaylistEntry& entry);      // false: nothing could be read, the name stands in
     // One entry of a playlist file that is being loaded: an audio file, a CUE
     // virtual track, or a sheet (which stands for its album). Returns the rows
     // it gave and counts an entry whose file is gone in last_load_missing_.
@@ -270,12 +282,25 @@ private:
     std::size_t indexOfPath(const std::string& path) const;
 
     // Async loader internals
-    std::queue<std::string>  work_queue_;    // paths to scan (fed by addDirectoryAsync)
-    std::queue<PlaylistEntry> done_queue_;   // completed entries ready to add
-    std::mutex               work_mutex_;
-    std::mutex               done_mutex_;
-    std::atomic<int>         pending_count_ { 0 };
-    std::atomic<bool>        loader_running_{ false };
-    std::thread              loader_thread_;
-    void loaderWorker();
+    // Reads tags on a thread of its own. It goes along when the rows go (swapRows), so
+    // what it finds lands in the list that asked for it.
+    struct Loader {
+        // A refresh is for a row that is there already: where it was, and what it said then.
+        struct Refresh { std::string path; std::size_t row = 0; std::string title; };
+        struct Done    { PlaylistEntry entry; bool refresh = false; std::size_t row = 0; std::string title; };
+        std::queue<std::string> work;           // files to add: they go first
+        std::queue<Refresh>     again;
+        std::queue<Done>        done;
+        std::mutex        work_mutex, done_mutex;
+        std::atomic<int>  pending { 0 };        // files still to be added
+        std::atomic<bool> adding  { false };
+        std::atomic<bool> running { false };
+        std::atomic<bool> stop    { false };
+        std::thread       thread;
+        ~Loader() { stop.store(true); if (thread.joinable()) thread.join(); }
+        void run();
+        void start();
+    };
+    std::unique_ptr<Loader> loader_;
+    Loader& loader() { if (!loader_) loader_ = std::make_unique<Loader>(); return *loader_; }
 };

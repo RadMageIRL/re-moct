@@ -102,7 +102,7 @@ void CdDeck::dropRows(const Disc& d) {
     // Entries that carry a disc ID stay: they wait for their disc.
     if (d.drive.empty()) return;
     auto of = [&](const PlaylistEntry& e) { return isLoadedRowOf(e.path, d.drive); };
-    if (std::any_of(playlist_.entries().begin(), playlist_.entries().end(), of)) playlist_.removeIf(of);
+    each([&](PlaylistManager& l) { if (std::any_of(l.entries().begin(), l.entries().end(), of)) l.removeIf(of); });
     playlist_.queueRemoveIf(of);
 }
 
@@ -214,14 +214,14 @@ PlaylistEntry CdDeck::entryFor(int n, const NoteFn& note) {
     return e;
 }
 
-int CdDeck::append(const std::vector<int>& tracks, const NoteFn& note) {
+int CdDeck::append(PlaylistManager& to, const std::vector<int>& tracks, const NoteFn& note) {
     int added = 0;
     for (int n : tracks) {
         const PlaylistEntry e = entryFor(n, note);
         if (e.path.empty()) continue;
-        const auto& l = playlist_.entries();
+        const auto& l = to.entries();
         if (std::any_of(l.begin(), l.end(), [&](const PlaylistEntry& x) { return x.path == e.path; })) continue;
-        playlist_.addCDTrack(e.path, e.display_title, e.duration_sec);
+        to.addCDTrack(e.path, e.display_title, e.duration_sec);
         ++added;
     }
     return added;
@@ -241,16 +241,18 @@ void CdDeck::restore(const std::string& path, const cdid::Note& n) {
 
 void CdDeck::renameEntries(const NoteFn& note) {
     if (!disc_.loaded() || !note) return;
-    for (std::size_t i = 0; i < playlist_.size(); ++i) {
-        std::string id; int n = 0;
-        const std::string path = playlist_.at(i).path;
-        if (!cdid::parse(path, id, n) || id != disc_.id) continue;
-        cdid::Note w = note(n);
-        if (w.title.empty()) continue;                              // nothing better is known
-        w.duration_sec = playlist_.at(i).duration_sec;
-        notes_[path] = w;
-        playlist_.setDisplayTitle(i, titleOf(n, w));
-    }
+    each([&](PlaylistManager& l) {
+        for (std::size_t i = 0; i < l.size(); ++i) {
+            std::string id; int n = 0;
+            const std::string path = l.at(i).path;
+            if (!cdid::parse(path, id, n) || id != disc_.id) continue;
+            cdid::Note w = note(n);
+            if (w.title.empty()) continue;                          // nothing better is known
+            w.duration_sec = l.at(i).duration_sec;
+            notes_[path] = w;
+            l.setDisplayTitle(i, titleOf(n, w));
+        }
+    });
 }
 
 // ─── Whose turn it is ────────────────────────────────────────────────────────────

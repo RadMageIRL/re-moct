@@ -66,6 +66,9 @@ inline constexpr Entry kEntries[] = {
     { "Shift+E",      "In [Drives]: eject the CD drive", "E" },
 
     { nullptr, "Playlist" },
+    { "( and )",      "Previous / next playlist", "( )" },
+    { "Left / Right", "The same, with the focus on the playlist", "Left Right" },
+    { "#",            "All playlists: Enter show, n new, r rename, c copy, Shift+K / J move, d delete", "#" },
     { "d",            "Remove the track", "d" },
     { "Shift+K / J",  "Move the track up / down", "K J" },
     { "c",            "Clear the playlist", "c C" },

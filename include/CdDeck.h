@@ -113,7 +113,8 @@ public:
     // added. `note` gives the words for a number; without a title the row says
     // "CD Track NN".
     using NoteFn = std::function<cdid::Note(int track)>;
-    int append(const std::vector<int>& tracks, const NoteFn& note);
+    int append(const std::vector<int>& tracks, const NoteFn& note) { return append(playlist_, tracks, note); }
+    int append(PlaylistManager& to, const std::vector<int>& tracks, const NoteFn& note);
     // One such entry, for the play queue. Empty path: there is no such track.
     PlaylistEntry entryFor(int track, const NoteFn& note);
     std::vector<int> allTracks() const;       // hidden one first, if there is one
@@ -123,7 +124,11 @@ public:
     void setNote(const std::string& path, const cdid::Note& n) { notes_[path] = n; }
     // Put an entry back that was saved with the session.
     void restore(const std::string& path, const cdid::Note& n);
-    // The release of the loaded disc became known: rename its entries in the playlist.
+    // There are several playlists (Playlists.h): calls f for each of them. Without it there
+    // is the one.
+    using EachFn = std::function<void(const std::function<void(PlaylistManager&)>& f)>;
+    void setEach(EachFn each) { each_ = std::move(each); }
+    // The release of the loaded disc became known: rename its entries in the playlists.
     void renameEntries(const NoteFn& note);
     static std::string titleOf(int track, const cdid::Note& n);
 
@@ -194,6 +199,8 @@ private:
     Session          session_;
     std::function<void()> on_disc_changed_;
     std::function<std::vector<std::string>()> drives_;
+    EachFn           each_;
+    void each(const std::function<void(PlaylistManager&)>& f) { if (each_) each_(f); else f(playlist_); }
     std::function<bool(const std::string&)>   in_use_;
     bool             looked_ = false;
 

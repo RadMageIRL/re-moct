@@ -13,6 +13,8 @@
 // assumed to be fine.
 #include "LibraryIndex.h"
 
+#include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <algorithm>
 #include <filesystem>
@@ -275,10 +277,22 @@ std::size_t DigiConfig::mergeStatKeys() {
     return removed;
 }
 
+std::string DigiConfig::playlistSignature(const std::vector<std::string>& paths) {
+    std::uint64_t h = 1469598103934665603ull;            // FNV-1a
+    auto add = [&](unsigned char c) { h = (h ^ c) * 1099511628211ull; };
+    for (const std::string& p : paths) {
+        for (char c : p) add(c == '\r' || c == '\n' ? ' ' : (unsigned char)c);      // as save() writes it
+        add('\n');
+    }
+    char hex[17]; std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long)h);
+    return hex;
+}
+
 void DigiConfig::load() {
     std::ifstream f(configPath());
     if (!f) return;
     playlist_paths.clear();
+    playlist_sig.clear();
     cd_notes.clear();
     bookmarks.clear();
     fav_tracks.clear();
@@ -400,6 +414,7 @@ void DigiConfig::load() {
             if (b >= 0 && b <= 9) try { eq_gains[b] = std::stof(val); } catch (...) {}
         }
         else if (key == "track")    playlist_paths.push_back(val);
+        else if (key == "playlist_sig") playlist_sig = val;
         else if (key == "cdtrack") {
             // cdtrack=<path>\t<seconds>\t<assumed>\t<artist>\t<title>\t<album>
             std::vector<std::string> part(1);
@@ -639,6 +654,7 @@ void DigiConfig::save() const {
         if (!podcastindex_secret.empty()) f << "podcastindex-secret=" << secret::protect(podcastindex_secret) << "\n";
         for (int b = 0; b < 10; ++b)
             f << "eq_" << b << "=" << eq_gains[b] << "\n";
+        f << "playlist_sig=" << playlistSignature(playlist_paths) << "\n";
         for (const auto& p : playlist_paths)  f << "track="    << nl(p) << "\n";
         for (const auto& p : playlist_paths) {
             const auto it = cd_notes.find(p);

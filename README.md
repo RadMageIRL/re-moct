@@ -45,6 +45,9 @@ track and for a radio station, and images from earlier versions. The feature gui
 - Split-pane UI: directory browser + playlist/views; focus-aware list search (`\`) that
   jumps to a match in whichever pane has focus - the playlist, or any browser view
   (directories, feeds, episodes, radio, books, favorites, recent, drives)
+- **Several playlists in the same pane**: `(` and `)` go through them, `#` lists them to create,
+  rename, copy, move or delete. Showing one does not change what plays. They are saved
+  as you change them, with their last track
 - Page navigation (`PgUp`/`PgDn`/`Home`/`End`), cursor position readout in the playlist
   header (`[3/12]`), optional per-row file-type column (`Shift+F`)
 
@@ -278,6 +281,7 @@ wingui build linked statically, and BUILD.md gives its exact configure line.
 | `Ctrl+O` | Batch ReplayGain (normalize folder) | `Alt+Enter` | Fullscreen (Windows wingui) |
 | `Ctrl+N` | Nerd Font title icons toggle | `F6` | iHeart re-pin mode: off / ad-escape / hybrid / timed / live-edge |
 | `\|` / `g` / `%` | Library: collection search / genres / play-stat views | `@` | Add a folder to the library |
+| `(` / `)` | Previous / next playlist (or `Left` / `Right` in the playlist) | `#` | All playlists: show, new, rename, copy, move, delete |
 | `F4` | Switch between the CD and the playlist | `F9` | Loading a CD: keep / replace the playlist |
 | `~` | Reload `theme.conf` colours (live) | `i`, then `e` | Edit tags: `Enter` saves, `Esc` cancels |
 

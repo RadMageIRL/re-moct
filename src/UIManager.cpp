@@ -11,7 +11,6 @@
 #include "UIManager.h"
 #include "OpticalDrives.h"
 #include "ArtFetch.h"
-#include "FunctionKeys.h"
 #include "CoverArt.h"
 #include "PortUtil.h"   // port::exeDir - locate a bundled wingui font beside the exe
 #include "BrowserPins.h" // the one pinned-row order, shared by refreshDir and the sort
@@ -401,7 +400,7 @@ UIManager::UIManager(PlayerPort& player, DigiConfig& config,
     // imperceptible yet still catches a multibyte sequence on a slow link. PDCurses
     // reads discrete key events (no ESC ambiguity), so this is ncurses-only.
     set_escdelay(25);
-    fnkeys::define();        // F1 to F4 as PuTTY sends them
+    termkeys::define();      // F1 to F4, Home, End and arrows as PuTTY sends them
 #endif
     initColours();
     getmaxyx(stdscr, screen_rows_, screen_cols_);
@@ -1649,7 +1648,12 @@ void UIManager::settingsAdopted() {
 }
 
 int UIManager::readKey() {
+#ifdef PDCURSES
     const int ch = keyOrWake(input_wait_, kTickMs, ERR, [] { return getch(); });
+#else
+    const auto next = [](int ms) { timeout(ms); const int c = getch(); timeout(0); return c; };
+    const int ch = keyOrWake(input_wait_, kTickMs, ERR, [&] { return term_keys_.read(next, ERR); });
+#endif
 #ifdef _WIN32
     if (ch == ERR) napms(1);     // what blinks is only drawn in here (PDC_napms)
 #endif

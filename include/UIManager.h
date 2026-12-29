@@ -5,6 +5,7 @@
 namespace cue { struct Album; }   // CueResolve.h; the browser holds one by pointer
 #include "EngineProtocol.h"
 #include "InputWait.h"
+#include "TerminalKeys.h"
 #include "TextInput.h"
 #include "CursesSeam.h"
 #include <algorithm>
@@ -105,6 +106,9 @@ private:
     // Notifications seam (slice 7): injected fake in tests, core::notifier() in prod.
     core::INotify* notify_;
     static constexpr int kTickMs = 80;
+#ifndef PDCURSES
+    termkeys::Reader term_keys_;
+#endif
     InputWait input_wait_;
     int         readKey();            // a key as soon as there is one, or ERR after kTickMs
     void        manualNext();         // the case 'n' body, one home

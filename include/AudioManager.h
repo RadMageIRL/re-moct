@@ -254,8 +254,26 @@ private:
     // ma_decoder decoder_ + decoder_initialised_; "initialised" == non-null).
     // Mutated on the main thread only in device-stopped windows - the same
     // synchronization the plain bool relied on - EXCEPT the one audio-thread
-    // mutation: the initCrossfade swap.
-    std::unique_ptr<LocalFileSource> file_src_;
+    // mutation: the initCrossfade swap. Other threads look at it at any time
+    // (positionSec), so the pointer is an atomic, and the swap is one step: there
+    // is no moment without a source.
+    class CurrentSource {
+    public:
+        CurrentSource() = default;
+        ~CurrentSource() { reset(); }
+        CurrentSource(const CurrentSource&) = delete;
+        CurrentSource& operator=(const CurrentSource&) = delete;
+        LocalFileSource* get() const        { return p_.load(std::memory_order_acquire); }
+        LocalFileSource* operator->() const { return get(); }
+        explicit operator bool() const      { return get() != nullptr; }
+        std::unique_ptr<LocalFileSource> exchange(std::unique_ptr<LocalFileSource> s) {
+            return std::unique_ptr<LocalFileSource>(p_.exchange(s.release(), std::memory_order_acq_rel));
+        }
+        void reset(std::unique_ptr<LocalFileSource> s = {}) { exchange(std::move(s)); }
+    private:
+        std::atomic<LocalFileSource*> p_ { nullptr };
+    };
+    CurrentSource file_src_;
     ma_device   device_  {};
     bool device_initialised_  = false;
     // Radio and CD play through a device of one kind: stereo, f32, 44.1 kHz, shared. For a
@@ -292,6 +310,11 @@ private:
 
     void initCrossfade();    // swap decoders, start fade
     void teardownNext();     // discard preloaded decoder
+    // Odd while the data callback runs. The callback only counts and never waits.
+    // Whoever has un-published something that it may still be reading waits for the end
+    // of that one callback (a few milliseconds at most), and may then free it.
+    std::atomic<uint32_t> callback_count_ { 0 };
+    void waitForCallback() const;
     // Install a swap the audio thread has already performed. MAIN THREAD ONLY,
     // and acquires no lock: its two callers (pollEvents, teardownNext) are both
     // UI-thread, and teardownNext runs with state_mutex_ already held.
@@ -448,8 +471,11 @@ private:
     std::atomic<bool>    cd_bpm_reset_  { false };  // seek requested → restart window
     int                  cd_bpm_track_  { -1 };     // CD track being accumulated (cb-owned)
     bool                 cd_bpm_taken_  = false;    // this window has been analysed (UI thread)
+    std::atomic<bool>    cd_bpm_copying_ { false }; // being copied out: the callback leaves it alone
 
-    mutable std::array<float, VIZ_BUF_SIZE> viz_buf_ {};
+    // Written by the audio thread, read by whoever draws. Each sample is an atomic: the
+    // reader may see a sample that is one block newer than its neighbour, never half of one.
+    std::array<std::atomic<float>, VIZ_BUF_SIZE> viz_buf_ {};
     std::atomic<int> viz_write_pos_ { 0 };
 
     TrackEndCallback on_track_end_;

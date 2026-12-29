@@ -219,14 +219,13 @@ void LocalFileSource::Core::seek(uint64_t frame, double warm) {
         if (ma_decoder_read_pcm_frames(&dec, scratch, std::min<ma_uint64>(skip, 1024), &got) != MA_SUCCESS || got == 0) break;
         skip -= got;
     }
+    // Without a converter the decoder knows best, for it may have stopped short of the seek.
+    if (!rs.ready()) { ma_uint64 c = 0; if (ma_decoder_get_cursor_in_pcm_frames(&dec, &c) == MA_SUCCESS) frame = c; }
     at.store(frame, std::memory_order_relaxed);
 }
 
-// Without a converter the decoder knows best, for it may have stopped short of a seek.
-uint64_t LocalFileSource::Core::cursor() {
-    if (rs.ready()) return at.load(std::memory_order_relaxed);
-    ma_uint64 c = 0; ma_decoder_get_cursor_in_pcm_frames(&dec, &c); return c;
-}
+// For any thread. Never the decoder's own count: the thread that decodes writes it.
+uint64_t LocalFileSource::Core::cursor() const { return at.load(std::memory_order_relaxed); }
 
 bool LocalFileSource::Core::length(uint64_t& frames) {
     ma_uint64 n = 0;

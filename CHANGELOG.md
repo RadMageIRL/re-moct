@@ -172,6 +172,12 @@ Adds several playlists that are kept between sessions.
 
 - Choosing a position on a CD in the media controls of the desktop goes to that position. Previously, the
   jump was measured from the position in the last file and ended in the wrong place.
+- **Changing the playlist or the queue at the moment of a track change is safe.** Previously, the prepared
+  track could be released while it was still being read, which could end the program or leave playback
+  silent.
+- Two changes to the equalizer in quick succession both take effect. Previously, the second could be ignored
+  until the next change.
+- The playback position and the samples for the spectrum are passed between threads safely.
 
 ### Notes
 

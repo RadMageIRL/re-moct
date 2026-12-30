@@ -1470,6 +1470,7 @@ private:
     static std::vector<std::string> listDrives();
     void enterDriveList();
     void activateDrive(const std::string& drive_entry);
+    bool loadDisc(const std::string& spec);
     // CD-S3: is the rip selection partial? ONE predicate, read by the modal's
     // [C] row, its summary line, its height and the commit keys - rather than
     // four places free to disagree about what "partial" means. Empty is NOT

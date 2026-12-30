@@ -35,6 +35,9 @@ instances that run at the same time, and play counts.
   playback ended after one track.
 - Playback stops after the last track of a CD. Previously, the display continued to show playback.
 - Starting a rip stops playback of the same CD. Previously, the next track could start during the rip.
+- On Linux, a hidden track before track 1 has its row `00`, as on Windows.
+- On Linux, tracks marked for a rip and their titles no longer carry over to another disc. Previously, the rip of
+  the new disc covered only the tracks marked on the previous one.
 - `n` and `p` in the tag editor and the visualizer follow the queue and work with CD tracks.
 - A rip that is refused no longer blocks further rips until RE-MOCT is restarted.
 - On Linux, messages from `notify-send` no longer appear on the screen.

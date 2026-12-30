@@ -503,11 +503,9 @@ UIManager::~UIManager() {
         config_.save();
     }
 #endif
-#ifdef _WIN32
-    // MBLookup/CDRipper cancel stay gated: CD is slice 6.
+    // Before the parts of the interface go that a lookup or a rip still reports to.
     mb_lookup_.cancel();
     cd_ripper_.cancel();
-#endif
     destroyWindows();
     endwin();
 }
@@ -10750,6 +10748,71 @@ bool UIManager::cdSelectionIsPartial() const {
     return rows > 0 && marked < rows;
 }
 
+// Opens the disc in a drive and puts its tracks into the playlist, on both systems.
+// spec: "D" on Windows, "sr0" on Linux, as parseCDPath reads it.
+bool UIManager::loadDisc(const std::string& spec) {
+    // Stop file playback and switch to CD mode
+    if (audio_.cdMode()) audio_.closeCD();
+    if (!audio_.openCD(spec)) return false;
+    // Purge any existing CD track entries for this drive letter
+    // (handles re-inserting same drive or switching discs)
+    std::string prefix = spec + ":CD Track ";
+    playlist_.removeIf([&](const PlaylistEntry& e) {
+        return e.path.substr(0, prefix.size()) == prefix;
+    });
+    dropReleaseIfDiscChanged();   // same disc -> keeps the choice; new disc -> drops it
+    cd_drive_letter_ = spec;
+    cd_poll_ticks_   = 0;
+    cd_fail_count_   = 0;
+    // CD-S3: drop any rip selection from the previous disc. The synthetic
+    // paths are disc-INDEPENDENT ("G:CD Track 05" matches track 5 of
+    // whatever is in G:), so carrying them across a swap would silently
+    // select tracks on a disc the user never marked. The failure
+    // directions are not symmetric: clearing costs a redone selection,
+    // not clearing rips the wrong thing. This runs on every open, which
+    // is also the path the CD poll re-enters on media change.
+    cd_sel_.clear();
+    // Same reasoning, one field over: the synthetic paths are
+    // disc-INDEPENDENT, so a title resolved for the PREVIOUS disc would
+    // still be found by track number on this one. That is precisely how a
+    // stale release reached the scrobbler. Cleared on every open, which is
+    // also the path the CD poll re-enters on media change.
+    clearCdIdentity();
+    // Populate playlist with CD tracks
+    playlist_.clear();
+    // The hidden track goes first, because it is first on the disc.
+    // Detection is the TOC and nothing else - the pregap length is known
+    // the moment the disc is identified, so the row appears instantly
+    // with no read, no spin-up and no wait. The cost of that is a row
+    // that can turn out to be silence, which is accepted and ruled.
+    //
+    // Track number 0, so it reads as not one of the disc's numbered
+    // tracks at a glance, and so the path grammar needs no change:
+    // "G:CD Track 00" already parses and already yields 0.
+    {
+        const auto& ctracks = audio_.cdTracks();
+        if (!ctracks.empty()) {
+            if (const auto span = htoa::span(ctracks[0].lba())) {
+                const std::string htitle = "CD Track 00";
+                playlist_.addCDTrack(spec + ":" + htitle, htitle,
+                                     (int)(span->sectors / htoa::kSectorsPerSecond));
+            }
+        }
+    }
+    for (const auto& t : audio_.cdTracks()) {
+        std::string title = std::string("CD Track ") +
+                            (t.number < 10 ? "0" : "") +
+                            std::to_string(t.number);
+        // Add a fake path so PlaylistManager can hold it
+        playlist_.addCDTrack(spec + ":" + title, title, t.duration_sec);
+    }
+    pl_cursor_ = 0; pl_scroll_ = 0;
+    right_pane_ = RightPane::Playlist;
+    // The same disc in new rows: they get its titles again.
+    { std::lock_guard<std::mutex> lk(mb_mutex_); if (!mb_release_.title.empty()) mb_titles_pending_.store(true); }
+    return true;
+}
+
 void UIManager::activateDrive(const std::string& drive_entry) {
 #ifdef _WIN32
     // Check if this is a CD-ROM drive
@@ -10760,67 +10823,7 @@ void UIManager::activateDrive(const std::string& drive_entry) {
     if (GetDriveTypeW(wdrive.c_str()) == DRIVE_CDROM) {
         // Extract single drive letter (e.g. "D" from "D:\")
         std::string letter = drive_entry.substr(0, 1);
-        // Stop file playback and switch to CD mode
-        if (audio_.cdMode()) audio_.closeCD();
-        if (audio_.openCD(letter)) {
-            // Purge any existing CD track entries for this drive letter
-            // (handles re-inserting same drive or switching discs)
-            std::string prefix = letter + ":CD Track ";
-            playlist_.removeIf([&](const PlaylistEntry& e) {
-                return e.path.substr(0, prefix.size()) == prefix;
-            });
-            dropReleaseIfDiscChanged();   // same disc -> keeps the choice; new disc -> drops it
-            cd_drive_letter_ = letter;
-            cd_poll_ticks_   = 0;
-            cd_fail_count_   = 0;
-            // CD-S3: drop any rip selection from the previous disc. The synthetic
-            // paths are disc-INDEPENDENT ("G:CD Track 05" matches track 5 of
-            // whatever is in G:), so carrying them across a swap would silently
-            // select tracks on a disc the user never marked. The failure
-            // directions are not symmetric: clearing costs a redone selection,
-            // not clearing rips the wrong thing. This runs on every open, which
-            // is also the path the CD poll re-enters on media change.
-            cd_sel_.clear();
-            // Same reasoning, one field over: the synthetic paths are
-            // disc-INDEPENDENT, so a title resolved for the PREVIOUS disc would
-            // still be found by track number on this one. That is precisely how a
-            // stale release reached the scrobbler. Cleared on every open, which is
-            // also the path the CD poll re-enters on media change.
-            clearCdIdentity();
-            // Populate playlist with CD tracks
-            playlist_.clear();
-            // The hidden track goes first, because it is first on the disc.
-            // Detection is the TOC and nothing else - the pregap length is known
-            // the moment the disc is identified, so the row appears instantly
-            // with no read, no spin-up and no wait. The cost of that is a row
-            // that can turn out to be silence, which is accepted and ruled.
-            //
-            // Track number 0, so it reads as not one of the disc's numbered
-            // tracks at a glance, and so the path grammar needs no change:
-            // "G:CD Track 00" already parses and already yields 0.
-            {
-                const auto& ctracks = audio_.cdTracks();
-                if (!ctracks.empty()) {
-                    if (const auto span = htoa::span(ctracks[0].lba())) {
-                        const std::string htitle = "CD Track 00";
-                        playlist_.addCDTrack(letter + ":" + htitle, htitle,
-                                             (int)(span->sectors / htoa::kSectorsPerSecond));
-                    }
-                }
-            }
-            for (const auto& t : audio_.cdTracks()) {
-                std::string title = std::string("CD Track ") +
-                                    (t.number < 10 ? "0" : "") +
-                                    std::to_string(t.number);
-                // Add a fake path so PlaylistManager can hold it
-                playlist_.addCDTrack(letter + ":" + title, title, t.duration_sec);
-            }
-            pl_cursor_ = 0; pl_scroll_ = 0;
-            right_pane_ = RightPane::Playlist;
-            // The same disc in new rows: they get its titles again.
-            { std::lock_guard<std::mutex> lk(mb_mutex_); if (!mb_release_.title.empty()) mb_titles_pending_.store(true); }
-            return;
-        }
+        if (loadDisc(letter)) return;
         // Fall through to normal browse if CD open failed
     }
 #else
@@ -10830,30 +10833,8 @@ void UIManager::activateDrive(const std::string& drive_entry) {
         // spec = device basename ("sr0"); CdIoSgIo maps it to /dev/sr0, and the
         // same basename is the CD-path key ("sr0:CD Track NN") parseCDPath reads.
         std::string spec = drive_entry.substr(5);           // strip "/dev/"
-        if (audio_.cdMode()) audio_.closeCD();
-        if (audio_.openCD(spec)) {
-            std::string prefix = spec + ":CD Track ";
-            playlist_.removeIf([&](const PlaylistEntry& e) {
-                return e.path.substr(0, prefix.size()) == prefix;
-            });
-            dropReleaseIfDiscChanged();   // see the Windows twin above
-            cd_drive_letter_ = spec;
-            cd_poll_ticks_   = 0;
-            cd_fail_count_   = 0;
-            playlist_.clear();
-            for (const auto& t : audio_.cdTracks()) {
-                std::string title = std::string("CD Track ") +
-                                    (t.number < 10 ? "0" : "") +
-                                    std::to_string(t.number);
-                playlist_.addCDTrack(spec + ":" + title, title, t.duration_sec);
-            }
-            pl_cursor_ = 0; pl_scroll_ = 0;
-            right_pane_ = RightPane::Playlist;
-            // The same disc in new rows: they get its titles again.
-            { std::lock_guard<std::mutex> lk(mb_mutex_); if (!mb_release_.title.empty()) mb_titles_pending_.store(true); }
-            return;
-        }
-        return;   // CD open failed - don't try to browse a device node as a dir
+        (void)loadDisc(spec);
+        return;   // if it could not be opened: a device is no folder
     }
 #endif
     if (fs::exists(drive_entry)) {

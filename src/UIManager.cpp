@@ -509,11 +509,9 @@ UIManager::~UIManager() {
         config_.save();
     }
 #endif
-#ifdef _WIN32
-    // MBLookup/CDRipper cancel stay gated: CD is slice 6.
+    // Before the parts of the interface go that a lookup or a rip still reports to.
     mb_lookup_.cancel();
     cd_ripper_.cancel();
-#endif
     destroyWindows();
     endwin();
 }

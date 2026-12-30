@@ -361,6 +361,17 @@ target_include_directories(config_stats_test PRIVATE
 target_link_libraries(config_stats_test PRIVATE ${SECRET_LIBS})
 add_test(NAME config_stats_test COMMAND config_stats_test)
 
+# Two players on one remoct.conf (ConfMerge.h, DigiConfig::save).
+add_executable(config_share_test
+    config_share_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/Config.cpp
+    ${SECRET_IMPL}   # Config.cpp -> secret::protect/unprotect
+)
+target_include_directories(config_share_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib)
+target_link_libraries(config_share_test PRIVATE ${SECRET_LIBS})
+add_test(NAME config_share_test COMMAND config_share_test)
+
 add_executable(podcast_state_test
     podcast_state_test.cpp
     ${CMAKE_SOURCE_DIR}/src/Config.cpp

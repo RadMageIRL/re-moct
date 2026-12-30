@@ -1966,6 +1966,7 @@ void UIManager::run() {
         }
         takeRipWords();
         tellUnreadSectors();
+        tellDisplacedPlaylist();
         if (!rip_status_.empty() && !rip_hold_ && !cd_ripper_.isActive()) {
             // Post-completion linger only (this branch runs after !isActive; per-track
             // statuses during an active rip are held by the else-if below and never
@@ -7171,6 +7172,21 @@ void UIManager::tellUnreadSectors() {
     cd_unread_said_ = n;
     if (!first) return;
     status_msg_        = "CD track " + std::to_string(audio_.cdCurrentTrack()) + ": some of it can not be read, silence instead";
+    status_msg_ticks_  = 0;
+    status_msg_yellow_ = true;
+    redraw_needed_.store(true);
+}
+
+// Another player had saved a playlist of its own when this one (or the one before it)
+// saved: that list was not thrown away, and this says where it is.
+void UIManager::tellDisplacedPlaylist() {
+    if (config_.displaced_playlist.empty()) return;
+    const std::string file = std::move(config_.displaced_playlist);
+    config_.displaced_playlist.clear();
+    Log::writef("config", "playlist changed by two players, the other one is kept: %s", file.c_str());
+    const std::size_t cut = file.find_last_of("/\\");
+    status_msg_        = foldForDisplay("Playlist changed by two players, the other one is kept in the settings folder: "
+                                        + (cut == std::string::npos ? file : file.substr(cut + 1)));
     status_msg_ticks_  = 0;
     status_msg_yellow_ = true;
     redraw_needed_.store(true);

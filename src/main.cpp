@@ -272,6 +272,29 @@ int main(int argc, char* argv[]) {
         if (!config.playlist_paths.empty())
             playlist.selectAt(config.playlist_current);
 
+        // Every save writes the present values, not those of the start: a crash or a
+        // second player otherwise brings back an old volume or playlist.
+        config.before_save = [&] {
+            if (g_ui) config.last_dir = g_ui->currentDir();
+            config.volume       = audio.volume();
+            config.repeat_mode  = (int)playlist.repeatMode();
+            config.shuffle      = playlist.shuffle();
+            config.eq_enabled   = audio.eqEnabled();
+            for (int b = 0; b < AudioManager::EQ_BANDS; ++b)
+                config.eq_gains[b] = audio.getEqGain(b);
+            // Rows of a disc are not saved, so the row is counted without them. On such a
+            // row the next start begins at the top.
+            config.playlist_paths.clear();
+            config.playlist_current = 0;
+            const auto rows = playlist.entries();
+            for (std::size_t i = 0; i < rows.size(); ++i) {
+                if (isCDTrackPath(rows[i].path)) continue;
+                if (i == playlist.current()) config.playlist_current = config.playlist_paths.size();
+                config.playlist_paths.push_back(rows[i].path);
+            }
+        };
+        config.settled();
+
         // ── Preload-only callback (after crossfade swap) ──────────────────
         // Accounts for WHAT the swap consumed - the one job the reconcile poll
         // (XF C3, UIManager::reconcileNextArm) cannot do, because only this
@@ -480,25 +503,6 @@ int main(int argc, char* argv[]) {
         ui.run();
 
         // ── Save config on exit ───────────────────────────────────────────
-        config.last_dir         = ui.currentDir();
-        config.volume           = audio.volume();
-        config.repeat_mode      = (int)playlist.repeatMode();
-        config.shuffle          = playlist.shuffle();
-        // toast_enabled is toggled in-place via UIManager's config reference, so
-        // it is already current here - no copy needed.
-        config.eq_enabled       = audio.eqEnabled();
-        for (int b = 0; b < AudioManager::EQ_BANDS; ++b)
-            config.eq_gains[b]  = audio.getEqGain(b);
-        config.playlist_current = playlist.current();
-        config.playlist_paths.clear();
-        for (const auto& e : playlist.entries()) {
-            if (isCDTrackPath(e.path)) continue;
-            config.playlist_paths.push_back(e.path);
-        }
-        // If we exited during CD playback the saved index would be CD-relative.
-        // Reset to 0 so next launch starts from beginning of file playlist.
-        if (config.playlist_current >= config.playlist_paths.size())
-            config.playlist_current = 0;
         config.save();
 
     } catch (const std::exception& ex) {

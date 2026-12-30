@@ -901,6 +901,7 @@ private:
     bool              rip_hold_ = false;
     void takeRipWords();
     void tellUnreadSectors();
+    void tellDisplacedPlaylist();
     std::uint32_t cd_unread_said_ = 0, cd_unread_logged_ = 0;   // of the CD track that plays
 
     // [THEME:name] tag on the cwd line, shown on a theme switch (Ctrl+T / F8):

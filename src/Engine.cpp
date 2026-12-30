@@ -707,9 +707,9 @@ Integrations::Facts Engine::facts() const {
     f.stream = audio_.streamMode();
     if (f.stream) { f.station_line = audio_.streamNowPlaying(); f.station_art = audio_.streamArtUrl(); }
     f.file   = audio_.currentTrack().path;
-    f.live_position = audio_.positionSec();
-    // The card's slider: a station has no length; a CD's place is the drive's and
-    // not the file decoder's, which is at 0 then.
+    // A CD's place is the drive's. The file decoder's is that of the last file, or 0.
+    f.live_position = audio_.cdMode() ? audio_.cdSource().positionSec() : audio_.positionSec();
+    // The card's slider: a station has no length.
     if (f.stream)               f.card_position = (double)audio_.streamPositionSec();
     else if (audio_.cdMode()) { f.card_position = (double)audio_.cdPositionSec(); f.card_duration = (double)audio_.cdDurationSec(); }
     else                      { f.card_position = f.live_position; f.card_duration = audio_.durationSec(); }

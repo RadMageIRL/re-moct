@@ -361,6 +361,15 @@ target_include_directories(config_stats_test PRIVATE
 target_link_libraries(config_stats_test PRIVATE ${SECRET_LIBS})
 add_test(NAME config_stats_test COMMAND config_stats_test)
 
+# The patch on lib/miniaudio.h for a sound device that can not be opened again. Its own
+# copy of miniaudio, with WASAPI: the other tests have the silent backend only.
+if(WIN32)
+    add_executable(wasapi_reroute_test wasapi_reroute_test.cpp)
+    target_include_directories(wasapi_reroute_test PRIVATE ${CMAKE_SOURCE_DIR}/lib)
+    add_test(NAME wasapi_reroute_test COMMAND wasapi_reroute_test)
+    set_tests_properties(wasapi_reroute_test PROPERTIES TIMEOUT 60)
+endif()
+
 # Two players on one remoct.conf (ConfMerge.h, DigiConfig::save).
 add_executable(config_share_test
     config_share_test.cpp

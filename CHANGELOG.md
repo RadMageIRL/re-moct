@@ -349,6 +349,55 @@ development candidate, with no release tag, package or download.
 - The tags of a cue track cannot be edited, because the tags of the album file describe the whole album.
 - Lyrics files are not looked up for cue tracks.
 
+## [1.6.10] - 2026-12-30
+
+Maintenance release. Corrects keys over PuTTY, `screen` and `tmux` that triggered other shortcuts, CD
+seeking, two radio faults, and faults at the change from one track to the next.
+
+### Fixed
+
+- **A key that the terminal type does not describe no longer triggers shortcuts.** RE-MOCT read each
+  character of such a key as a shortcut. This affected, for example, `Ctrl+Right` over PuTTY and in
+  `screen`, which cleared the playlist and stopped playback. These keys now do nothing.
+- **`Home` and `End` work over PuTTY.** Previously, they moved the playback position back, as did
+  `Ctrl+Left`.
+- **`F2` and `F3` work over PuTTY with its default keyboard settings.** Previously, the keys `F1` to `F4`
+  closed a pane, moved the playback position back or reloaded the theme. The PuTTY settings "Linux",
+  "VT400", "Xterm R6" and "Xterm 216+" also work.
+- `Alt` with a letter acts as `Esc` only. Previously, the letter also triggered its shortcut, and `Alt+C`
+  cleared the playlist.
+- A CD seek moves by the distance shown. Previously, it went up to 1.6 seconds too far forward, and the
+  position display was ahead of the audio by the same amount.
+- Choosing a position on a CD in the media controls of the desktop goes to that position. Previously, the
+  jump was measured from the position in the last file and ended in the wrong place.
+- The media controls of the desktop show "stopped" after a file or station that has no title. Previously, they
+  continued to show playback.
+- While a file without an artist tag plays, the media controls of the desktop no longer show the title of
+  the previous track.
+- Seeking on a CD, or starting another CD track, silences the previous position immediately. Previously,
+  it could be heard until the drive had finished its current read, and occasionally up to 2.7 seconds of
+  it followed.
+- When a drive returns less audio than requested during CD playback, the missing part is played as silence.
+  Previously, audio from an earlier read could be repeated.
+- A station that connects late no longer replaces a file or CD that was started in the meantime, and no
+  longer starts after playback was stopped.
+- On Windows, a radio segment that was cut off during the transfer is requested again. Previously, the
+  part that had arrived was taken for the whole segment.
+- **Changing the playlist or the queue at the moment of a track change is safe.** Previously, the prepared
+  track could be released while it was still being read, which could end the program or leave playback
+  silent.
+- Two changes to the equalizer in quick succession both take effect. Previously, the second could be ignored
+  until the next change.
+- The BPM of a CD track is no longer calculated from two positions when a seek or a track change occurs at
+  the moment of the analysis.
+- The playback position and the samples for the spectrum are passed between threads safely.
+
+### Limitations
+
+- With the PuTTY setting "SCO" the function keys have no effect, and with "VT100+" only `F1` to `F4` do.
+  Their other sequences have a different meaning in other terminals.
+- The ARM packages of this version are tested in emulation only. 1.6.8 was tested on a Raspberry Pi 4.
+
 ## [1.6.9] - 2026-12-28
 
 Maintenance release. Corrects the volume of CD and radio playback, CD metadata lookup, the BPM of CDs,

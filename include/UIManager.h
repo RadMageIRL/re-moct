@@ -110,6 +110,7 @@ private:
     void wireMediaControl();           // ctor: register sinks + command handler
     void pumpMedia();                  // per tick: the bus, then the queued commands
     void publishMediaPosition();       // per tick: position, or clear once stopped
+    void forgetMedia();
     // The loop's playback work, each a function of its own because two callers need
     // it: run(), and the stand-in while a write to the terminal does not come back.
     void flushDueSeek();
@@ -137,6 +138,8 @@ private:
     // two features are orthogonal).
     std::string media_last_artist_, media_last_track_, media_last_art_;
     bool        media_last_valid_ = false;
+    bool        media_active_     = false;     // it was told that something plays or is paused
+    bool        media_last_radio_ = false; int media_last_row_ = 0; std::string media_last_file_;      // what that title belongs to
     void        manualNext();         // the case 'n' body, one home (OS Next routes here too)
     void        manualPrevious();     // the case 'p' body, one home
     // Same name/arity as the pre-slice-7 free function, so every toast call site

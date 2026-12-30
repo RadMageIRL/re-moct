@@ -26,6 +26,10 @@ seeking, two radio faults, and faults at the change from one track to the next.
   position display was ahead of the audio by the same amount.
 - Choosing a position on a CD in the media controls of the desktop goes to that position. Previously, the
   jump was measured from the position in the last file and ended in the wrong place.
+- The media controls of the desktop show "stopped" after a file or station that has no title. Previously, they
+  continued to show playback.
+- While a file without an artist tag plays, the media controls of the desktop no longer show the title of
+  the previous track.
 - Seeking on a CD, or starting another CD track, silences the previous position immediately. Previously,
   it could be heard until the drive had finished its current read, and occasionally up to 2.7 seconds of
   it followed.

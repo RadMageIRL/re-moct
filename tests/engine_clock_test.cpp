@@ -649,34 +649,34 @@ int main() {
         auto lastSet = [&] { Engine::Guard g(engine); return ledger.sets.empty() ? -1.0 : ledger.sets.back(); };
         auto settled = [&] { Sleep(180); };                                       // three looks of the services
 
-        // The trigger is "the current row changed while a file is loaded", as it was.
+        // What counts is that a file was started (PlayCount.h), not that the row changed.
         CHECK(cmd({ Cmd::PlayRow, "", 0.0, 0 }).started); settled();
-        CHECK(plays().empty());                                 // the row the list stood on: no change, no count (as before)
+        CHECK(plays() == std::vector<std::string>{ A });        // the row the list stood on counts as well
         CHECK(cmd({ Cmd::PlayRow, "", 0.0, 1 }).started); settled();
-        CHECK(plays() == std::vector<std::string>{ B });
-        CHECK(until([&] { return plays().size() == 2; }, 4000));                  // B ends, the clock advances to C
+        CHECK(plays() == (std::vector<std::string>{ A, B }));
+        CHECK(until([&] { return plays().size() == 3; }, 4000));                  // B ends, the clock advances to C
         CHECK(plays().back() == C);
         CHECK(cmd({ Cmd::PlayRow, "", 0.0, 2 }).started); settled();
-        CHECK(plays().size() == 2);                             // the same row again: not counted
+        CHECK(plays().size() == 3);                             // the same row again: not counted
         CHECK(cmd({ Cmd::QueueAdd, A }).result == engineproto::Result::Ok);
         cmd({ Cmd::Next }); settled();
-        CHECK(plays().size() == 2);                             // from the queue: the row did not move
+        CHECK(plays().size() == 4 && plays().back() == A);      // from the queue: counted, though the row did not move
         { Engine::Guard g(engine); pl.selectAt(0); engine.services().rowMoved(); }   // rows moved for a reason that is no start
         settled();
-        CHECK(plays().size() == 2);
-        { Engine::Guard g(engine); pl.selectAt(1); }            // moved and nobody said so: counted, with the file that is loaded
+        CHECK(plays().size() == 4);
+        { Engine::Guard g(engine); pl.selectAt(1); }            // moved and nobody said so: nothing was started, so no play either
         settled();
-        CHECK(plays().size() == 3 && plays().back() == A);
+        CHECK(plays().size() == 4);
         {   // each count was told to whoever listens, with the title
             Engine::Guard g(engine);
             int told = 0;
             for (const auto& n : engine.services().takeNotices()) told += (n.kind == services::Notice::Kind::TrackCounted && !n.text.empty());
-            CHECK(told == 3);
+            CHECK(told == 4);
         }
 
         // The audiobook: nothing remembered, so nothing is sought.
         CHECK(cmd({ Cmd::PlayRow, "", 0.0, 3 }).started);
-        CHECK(until([&] { return plays().size() == 4; }, 2000) && plays().back() == BOOK);
+        CHECK(until([&] { return plays().size() == 5; }, 2000) && plays().back() == BOOK);
         { Engine::Guard g(engine); CHECK(am.durationSec() > 39.0 && am.durationSec() < 41.0); }
         Sleep(400);
         CHECK(pos() < 3.0);
@@ -974,9 +974,9 @@ int main() {
         { Engine::Guard g(engine); engine.edit().cycleSort(); }
         settled(); CHECK(plays() == 1);
         { Engine::Guard g(engine); CHECK(am.state() == PlaybackState::Playing && am.currentTrack().path == LONGA); }   // and it played on through all of it
-        // The same shift made past the gate is read as a play: the gate is what tells the two apart.
+        // The same shift made past the gate is no play either: nothing was started.
         { Engine::Guard g(engine); const std::size_t cur = view.current(); pl.selectAt(cur == 0 ? 1 : 0); }
-        settled(); CHECK(plays() == 2);
+        settled(); CHECK(plays() == 1);
         // Queued while a next track is armed: the queued one is heard next, not the armed one.
         std::string queued;
         {

@@ -37,6 +37,8 @@ Adds several playlists that are kept between sessions.
   silent.
 - Two changes to the equalizer in quick succession both take effect. Previously, the second could be ignored
   until the next change.
+- The BPM of a CD track is no longer calculated from two positions when a seek or a track change occurs at
+  the moment of the analysis.
 - The playback position and the samples for the spectrum are passed between threads safely.
 
 ### Notes

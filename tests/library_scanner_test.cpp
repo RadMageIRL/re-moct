@@ -97,7 +97,8 @@ static void test_extension_lift() {
         CHECK(PlaylistManager::isSupportedAudio(p), "playlist accepts %s", p);
     }
     const char* notAudio[] = {"a.txt","a.jpg","a.m3u","a","a.","a.mp3.txt",".mp3",".hidden",
-                              "dir.mp3/file","a.mp3x","",".","..","a.MP3.bak"};
+                              "dir.mp3/file","a.mp3x","",".","..","a.MP3.bak",
+                              "a.wma"};                        // there is no decoder for it
     for (const char* p : notAudio) {
         CHECK(!audioext::isSupportedAudio(p), "audioext rejects [%s]", p);
         CHECK(!PlaylistManager::isSupportedAudio(p), "playlist rejects [%s]", p);

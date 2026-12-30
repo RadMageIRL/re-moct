@@ -792,7 +792,7 @@ if(WIN32 AND REMOCT_STATIC_PROBE)
     target_compile_definitions(cd_rip_verify_test PRIVATE FLAC__NO_DLL)
 endif()
 add_test(NAME cd_rip_verify_test COMMAND cd_rip_verify_test)
-set_tests_properties(cd_rip_verify_test PROPERTIES TIMEOUT 240)
+set_tests_properties(cd_rip_verify_test PROPERTIES TIMEOUT 900)
 
 # ── Phase 4 slice (a) - the plugin C-ABI: freeze the contract against a
 # disposable plugin ──────────────────────────────────────────────────────────

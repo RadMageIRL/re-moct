@@ -891,6 +891,15 @@ private:
     int         rec_pulse_ = 0, rec_pulse_tick_ = 0;
     std::string rip_status_;   // shown in cmdline during/after rip
     int         rip_msg_ticks_ = 0;  // auto-clear counter
+    // The ripper speaks from its own thread. What it says is laid down here and taken over
+    // by the loop. A last word that names a problem is yellow and stays until a key is hit.
+    std::mutex        rip_said_mutex_;
+    std::string       rip_said_;
+    bool              rip_said_problem_ = false;
+    std::atomic<bool> rip_said_new_ { false };
+    std::string       rip_problem_;       // that last word
+    bool              rip_hold_ = false;
+    void takeRipWords();
 
     // [THEME:name] tag on the cwd line, shown on a theme switch (Ctrl+T / F8):
     // bold, then dimmed near the end, gone after ~10s. Counts ~80ms loop ticks

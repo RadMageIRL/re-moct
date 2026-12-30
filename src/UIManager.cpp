@@ -1964,7 +1964,8 @@ void UIManager::run() {
                 }
             }
         }
-        if (!rip_status_.empty() && !cd_ripper_.isActive()) {
+        takeRipWords();
+        if (!rip_status_.empty() && !rip_hold_ && !cd_ripper_.isActive()) {
             // Post-completion linger only (this branch runs after !isActive; per-track
             // statuses during an active rip are held by the else-if below and never
             // expire here). ~5s to match podcast-download completion. This line is
@@ -6359,9 +6360,11 @@ void UIManager::drawCmdLine() {
                      || rip_status_.find("failed") != std::string::npos
                      || rip_status_.find("cancelled") != std::string::npos);
         (void)is_err;
-        wattron(win_cmdline_, COLOR_PAIR(CP_STATUS_OK) | (is_done ? A_BOLD : 0));
+        const bool  problem = !rip_problem_.empty() && rip_status_ == rip_problem_;
+        const short pair    = problem ? CP_MODE : CP_STATUS_OK;
+        wattron(win_cmdline_, COLOR_PAIR(pair) | (is_done || problem ? A_BOLD : 0));
         mvwaddnstr(win_cmdline_, 0, 1, rip_status_.c_str(), screen_cols_ - 2);
-        wattroff(win_cmdline_, COLOR_PAIR(CP_STATUS_OK) | (is_done ? A_BOLD : 0));
+        wattroff(win_cmdline_, COLOR_PAIR(pair) | (is_done || problem ? A_BOLD : 0));
         wnoutrefresh(win_cmdline_);
         return;
     }
@@ -7144,7 +7147,18 @@ void UIManager::handleTagEditInput(int ch) {
     redraw_needed_.store(true);
 }
 
+void UIManager::takeRipWords() {
+    if (!rip_said_new_.exchange(false)) return;
+    std::lock_guard<std::mutex> lk(rip_said_mutex_);
+    rip_status_    = rip_said_;
+    rip_msg_ticks_ = 0;
+    rip_hold_      = rip_said_problem_;
+    rip_problem_   = rip_said_problem_ ? rip_said_ : std::string();
+    redraw_needed_.store(true);
+}
+
 void UIManager::handleInput(int ch) {
+    rip_hold_ = false;             // somebody is here and has seen it
     // slice 6: overlay input is common. The RipConfirm modal (^Y) is live on Linux;
     // both MB modals are live on Linux now (^F is no longer gated).
     if (ui_overlay_ == UIOverlay::MBSearch) { handleMBSearchInput(ch); return; }
@@ -7581,12 +7595,15 @@ void UIManager::handleInput(int ch) {
         // worker embeds and writes THESE bytes instead of re-fetching a front
         // cover and quietly overriding the choice. Empty = it fetches as before.
         cd_ripper_.setArtOverride(rip_art_bytes_);
-        cd_ripper_.start(audio_, tracks, out_dir, rel, chosen, std::move(opt),
+        const bool ripping = cd_ripper_.start(audio_, tracks, out_dir, rel, chosen, std::move(opt),
             [this](const RipProgress& p) {
-                rip_status_ = p.status_msg;
-                rip_msg_ticks_ = 0;
-                redraw_needed_.store(true);
+                { std::lock_guard<std::mutex> lk(rip_said_mutex_); rip_said_ = p.status_msg; rip_said_problem_ = p.problem; }
+                rip_said_new_.store(true);
             }, sel.toc_indices, sel.htoa, disc_override);
+        // The ripper has the drive for itself. What was playing from the disc stops here: left
+        // as it was, its silence counted as the end of the track, and the next one began
+        // beside the rip.
+        if (ripping) audio_.stop();
         cd_sel_.clear();   // consumed, mirroring how marked_ is cleared after a convert
         return;
     }

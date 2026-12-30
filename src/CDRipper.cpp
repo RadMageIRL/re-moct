@@ -299,10 +299,24 @@ static bool readSectors(core::ICdDevice& dev, uint32_t lba, int count,
 // deliberate and long-standing - a silent sector beats aborting a whole rip -
 // but returning `true` while saying nothing is how a truncated file gets handed
 // over looking complete, which is the shape CD-S4 closed one level up.
+//
+// `end` is the first sector behind the audio. With the read offset of the drive the
+// first track may begin before the disc and the last one end behind it. Nothing is there
+// to be read, so silence is right in those sectors, and they are not counted.
+//
+// False only when nothing was put in: a single sector without `filled_out`, or a drive
+// that holds no disc any more (`gone`). Silence to the end of a disc that was taken out
+// is no rip.
 static bool readSectorsWithRetry(core::ICdDevice& dev, uint32_t lba, int count,
                                  uint8_t* pcm_buf, bool use_c2,
                                  int* c2_errors = nullptr,
-                                 uint32_t* filled_out = nullptr) {
+                                 uint32_t* filled_out = nullptr,
+                                 uint32_t end = 0xFFFFFFFFu, bool* gone = nullptr) {
+    auto fill = [&](int s) {
+        std::memset(pcm_buf + s*SECTOR_BYTES, 0, SECTOR_BYTES);
+        const uint32_t at = lba + (uint32_t)s;
+        if (filled_out && (int32_t)at >= 0 && at < end) ++(*filled_out);
+    };
     for (int attempt = 0; attempt <= 4; ++attempt) {
         if (readSectors(dev, lba, count, pcm_buf, use_c2, c2_errors))
             return true;
@@ -310,19 +324,22 @@ static bool readSectorsWithRetry(core::ICdDevice& dev, uint32_t lba, int count,
         if (count > 1 && attempt == 1) {
             // Fall back to single-sector reads
             if (c2_errors) *c2_errors = 0;
+            int read = 0;
             for (int s = 0; s < count; ++s) {
                 int c2e = 0;
-                if (!readSectors(dev, lba+s, 1,
-                                 pcm_buf + s*SECTOR_BYTES, use_c2, &c2e)) {
-                    std::memset(pcm_buf + s*SECTOR_BYTES, 0, SECTOR_BYTES);
-                    if (filled_out) ++(*filled_out);
-                }
+                if (readSectors(dev, lba+s, 1,
+                                pcm_buf + s*SECTOR_BYTES, use_c2, &c2e)) ++read;
+                else fill(s);
                 if (c2_errors) *c2_errors += c2e;
             }
+            if (read == 0 && gone && !dev.mediaPresent()) { *gone = true; return false; }
             return true; // silence > abort
         }
     }
-    return false;
+    if (gone && !dev.mediaPresent()) { *gone = true; return false; }
+    if (count != 1 || !filled_out) return false;
+    fill(0);                    // the last block of a track may be a single sector
+    return true;
 }
 
 // ─── Drive speed control ──────────────────────────────────────────────────────
@@ -361,6 +378,14 @@ static void flushDriveCache(core::ICdDevice& dev, uint32_t target_lba, uint32_t 
         if (lo + (uint32_t)done + (uint32_t)n >= end) break;
         readSectorsWithRetry(dev, lo + (uint32_t)done, n, buf.data(), use_c2, &c2);
     }
+}
+
+// Every file of a track is on disk and holds something.
+static bool filesThere(const std::vector<CDRipper::RipOutput>& outs) {
+    std::error_code ec;
+    for (const auto& o : outs)
+        if (const auto n = fs::file_size(o.path, ec); ec || n == 0) return false;
+    return !outs.empty();
 }
 
 // ─── What [B] can say after reading a track twice ─────────────────────────────
@@ -1282,7 +1307,9 @@ ARTrackResult CDRipper::ripTrack(core::ICdDevice&   dev,
 
         if (!readSectorsWithRetry(dev, lba, (int)this_read, raw_buf,
                                   use_c2, &c2_errs,
-                                  account ? &account->filled : nullptr)) {
+                                  account ? &account->filled : nullptr,
+                                  is_last ? track.lba() + track.length_lba : 0xFFFFFFFFu,
+                                  account ? &account->disc_gone : nullptr)) {
             ok = false; break;
         }
 
@@ -1853,6 +1880,12 @@ void CDRipper::worker(std::string          drive_letter,
     // ripTrack. Combined after the loop for true album gain, then destroyed.
     std::vector<ebur128_state*> album_states(toc_track_count, nullptr);
     bool any_error = false;
+    // What became of each track, by TOC index: is it on disk, and how many of its sectors
+    // are silence because the drive could not deliver them. Everything that is said at the
+    // end comes from here.
+    struct Extracted { bool saved = false; uint32_t silent = 0; };
+    std::vector<Extracted> extracted(toc_track_count);
+    bool disc_gone = false;
     // [B] only: tracks whose two reads were the same, were not, or could not be compared.
     int  reads_same = 0, reads_differ = 0, reads_open = 0;
 
@@ -1905,16 +1938,24 @@ void CDRipper::worker(std::string          drive_letter,
         ctdb_state.ctdb_crc   = ar.ctdb_crc;
         ctdb_state.ctdb_bytes = ar.ctdb_bytes;
 
-        // Check for rip failure (empty CRC and not-queried = encoder init failed)
-        if (!isLocal(mode) && ar.crc_v1 == 0 && ar.crc_v2 == 0 && !cancel_.load()) {
-            any_error = true;
-            if (cb) {
-                RipProgress p; p.state=RipState::Error;
-                p.status_msg = "Read error on track "+std::to_string(tnum)
-                             + " -- disc may be scratched. Other tracks saved.";
-                cb(p);
+        // The track was not saved: the disc is gone, or the file could not be written. Told by
+        // the account and not by checksums of zero, which a track of silence has too. The rip
+        // ends there. In the local modes it goes on with the next track, as long as there is
+        // a disc.
+        if (!acct.complete && !cancel_.load()) {
+            disc_gone = acct.disc_gone;
+            FILE* lf = port::fopenUtf8(log_path, "a");
+            if (lf) {
+                fprintf(lf, "\nTrack %d NOT SAVED: %s\n", tnum,
+                        disc_gone ? "there is no disc in the drive any more"
+                                  : "its file could not be written");
+                fclose(lf);
             }
-            break;
+            if (!isLocal(mode) || disc_gone) {
+                any_error = true;
+                if (ebur_kept) ebur128_destroy(&ebur_kept);
+                break;
+            }
         }
 
         // ── AccurateRip verification ───────────────────────────────────────
@@ -2147,6 +2188,7 @@ void CDRipper::worker(std::string          drive_letter,
 
             RGResult      rg2;
             ebur128_state* ebur_p2 = nullptr;
+            ReadAccount   acct2;
             ARTrackResult ar2 = ripTrack(*dev, trk, i, toc_track_count,
                                          item.is_first, item.is_last,
                                          use_c2,
@@ -2156,8 +2198,8 @@ void CDRipper::worker(std::string          drive_letter,
                                          ctdb_state.ctdb_bytes,
                                          pressing_offset,
                                          ctdb_total_bytes,
-                                         &ebur_p2);
-            if (ar2.crc_v1 != 0 || ar2.crc_v2 != 0) {
+                                         &ebur_p2, &acct2);
+            if (acct2.complete) {
                 ar2 = checkAR(ar2);
                 pass_count = 2;
                 {
@@ -2173,8 +2215,8 @@ void CDRipper::worker(std::string          drive_letter,
                     }
                 }
                 if (ar2.status == ARStatus::Matched_v1 ||
-                    ar2.status == ARStatus::Matched_v2) {
-                    // Pass 2 verified — atomically replace Pass 1 files
+                    ar2.status == ARStatus::Matched_v2 || acct2.filled < acct.filled) {
+                    // Pass 2 verified, or it could read more of the track - atomically replace Pass 1 files
                     std::error_code ec2;
                     for (size_t k = 0; k < outs.size(); ++k) {
                         fs::remove(outs[k].path, ec2);
@@ -2182,6 +2224,7 @@ void CDRipper::worker(std::string          drive_letter,
                     }
                     ar = ar2;
                     rg = rg2;
+                    acct = acct2;
                     // Pass 2 audio is now the kept audio: its loudness state is
                     // the one album gain must use. Drop Pass 1's.
                     if (ebur_kept) ebur128_destroy(&ebur_kept);
@@ -2248,13 +2291,26 @@ void CDRipper::worker(std::string          drive_letter,
         ar_results[i]    = ar;
         rg_results[i]    = rg;
         album_states[i]  = ebur_kept;   // null if this track failed; owned until album calc
+        extracted[i]     = { acct.complete && filesThere(outs), acct.filled };
+        if (acct.complete && acct.filled) {
+            FILE* lf = port::fopenUtf8(log_path, "a");
+            if (lf) {
+                fprintf(lf, "Track %d INCOMPLETE: %u unreadable sector%s, silence instead\n", tnum, acct.filled, acct.filled == 1 ? "" : "s");
+                fclose(lf);
+            }
+        }
 
         // Report AR result with Pass label matching dBpoweramp style
         if (cb) {
             RipProgress p; p.state=RipState::Ripping;
             p.track=s+1; p.total=sel_count; p.pct=100;
             std::string pass_tag = (pass_count == 1) ? " [Pass 1]" : " [Pass 1 & 2]";
-            switch(ar.status) {
+            if (extracted[i].saved && extracted[i].silent && mode != RipMode::LocalVerify)
+                p.status_msg = "Track "+std::to_string(tnum)+" INCOMPLETE, "+std::to_string(extracted[i].silent)
+                             +(extracted[i].silent == 1 ? " unreadable sector" : " unreadable sectors")+", silence instead";
+            else if (!extracted[i].saved && mode != RipMode::LocalVerify)
+                p.status_msg = "Track "+std::to_string(tnum)+" NOT saved, see log";
+            else switch(ar.status) {
             case ARStatus::Matched_v2:
                 p.status_msg = "Track "+std::to_string(tnum)
                              +" Accurate (conf "+std::to_string(ar.confidence)+")"
@@ -2353,8 +2409,8 @@ void CDRipper::worker(std::string          drive_letter,
     std::string  htoa_title;         // what it ended up called
     ReadAccount  htoa_acct;
     uint32_t     htoa_sectors = 0;
-    bool         htoa_written = false;
-    if (rip_htoa && !cancel_.load() && !tracks.empty()) {
+    bool         htoa_written = false, htoa_failed = false;
+    if (rip_htoa && !cancel_.load() && !tracks.empty() && !disc_gone) {
         const auto span = htoa::span(tracks[0].lba());
         if (span) {
             htoa_sectors = span->sectors;
@@ -2412,7 +2468,8 @@ void CDRipper::worker(std::string          drive_letter,
                      &htoa_acct);
             if (hebur) ebur128_destroy(&hebur);
 
-            if (!houts.empty() && !cancel_.load()) {
+            htoa_failed = !cancel_.load() && !(htoa_acct.complete && filesThere(houts));
+            if (!htoa_failed && !cancel_.load()) {
                 htoa_file    = houts.front().path;
                 htoa_written = true;
                 // Track ReplayGain describes this file and is written. Album
@@ -2469,7 +2526,8 @@ void CDRipper::worker(std::string          drive_letter,
 
             if (cb) {
                 RipProgress p; p.state = RipState::Ripping;
-                p.status_msg = htoa_acct.filled
+                p.status_msg = htoa_failed ? std::string("Hidden track NOT saved, see log")
+                    : htoa_acct.filled
                     ? "Hidden track INCOMPLETE - " + std::to_string(htoa_acct.filled)
                       + " unreadable sectors filled with silence"
                     : "Hidden track extracted (" + std::to_string(span->sectors) + " sectors)";
@@ -2528,6 +2586,7 @@ void CDRipper::worker(std::string          drive_letter,
     for (const ripsel::Item& item : plan) {
         if (cancel_.load()) break;
         const int i = item.toc_index;
+        if (!extracted[i].saved) continue;
         const CDTrack& trk = tracks[i];
         int tnum = trk.number;
         const MBTrack* mt = nullptr;
@@ -2568,7 +2627,14 @@ void CDRipper::worker(std::string          drive_letter,
     // measured: a 3-track cue still carrying the full disc's DISCID. It cannot be
     // burned back and cannot drive gapless reconstruction, so it is not a partial
     // cue, it is a broken one. Skipped outright; the log says so.
-    if (!cancel_.load() && whole_disc) {
+    // The same for a disc of which not every track could be saved.
+    int not_saved = 0, with_gaps = 0; uint32_t silent_sectors = 0;
+    for (const ripsel::Item& item : plan) {
+        const Extracted& e = extracted[(size_t)item.toc_index];
+        if (!e.saved) ++not_saved;
+        else if (e.silent) { ++with_gaps; silent_sectors += e.silent; }
+    }
+    if (!cancel_.load() && whole_disc && not_saved == 0) {
         std::string cue_path = out_dir + kSep + sanitizePath(
             rel.artist.empty() ? rel.title
             : rel.artist + " - " + rel.title) + ".cue";
@@ -2671,6 +2737,7 @@ void CDRipper::worker(std::string          drive_letter,
             }
             for (const ripsel::Item& item : plan) {
                 const int i = item.toc_index;
+                if (!extracted[i].saved) continue;
                 const CDTrack& trk = tracks[i];
                 int tnum = trk.number;
                 const MBTrack* mt = nullptr;
@@ -2776,7 +2843,9 @@ void CDRipper::worker(std::string          drive_letter,
             // already reading it would break. They are distinct paths, so a
             // reader indexing by block is correct either way; a human skimming
             // is the one at risk.
-            j["schema_version"] = 4;
+            // 5 = the "extraction" block: which tracks were saved, and how many of their
+            // sectors are silence because the drive could not deliver them.
+            j["schema_version"] = 5;
             j["disc"] = {
                 {"artist", rel.artist}, {"album", rel.title},
                 {"date", rel.date},     {"mb_id", rel.mb_id},
@@ -2864,6 +2933,16 @@ void CDRipper::worker(std::string          drive_letter,
                 j["htoa"] = h;
             }
 
+            json ex;
+            ex["complete"] = not_saved == 0 && with_gaps == 0 && !any_error;
+            ex["tracks"]   = json::array();
+            for (const ripsel::Item& item : plan) {
+                const Extracted& e = extracted[(size_t)item.toc_index];
+                ex["tracks"].push_back({ {"n", tracks[(size_t)item.toc_index].number},
+                                         {"saved", e.saved}, {"sectors_silent", e.silent} });
+            }
+            j["extraction"] = ex;
+
             auto arStr = [](ARStatus s) -> const char* {
                 switch (s) {
                     case ARStatus::Matched_v2:   return "matched_v2";
@@ -2938,6 +3017,13 @@ void CDRipper::worker(std::string          drive_letter,
                 else ++ar_none;
             }
             fprintf(lf, "\n=== Summary ===\n");
+            if (sel_count) {
+                fprintf(lf, "Extraction: %d of %d tracks saved", sel_count - not_saved, sel_count);
+                if (with_gaps) fprintf(lf, ", %d INCOMPLETE (%u unreadable sector%s, silence instead)\n", with_gaps, silent_sectors, silent_sectors == 1 ? "" : "s");
+                else           fprintf(lf, ", no sector replaced by silence\n");
+            }
+            if (htoa_failed) fprintf(lf, "Hidden track NOT saved\n");
+            if (whole_disc && not_saved) fprintf(lf, "CUE sheet : SKIPPED (it would name files that do not exist)\n");
             // The fourth term appears ONLY when it is non-zero. In AccurateRip
             // mode checkAR always assigns a real verdict, so ar_nq is 0 there and
             // this line stays character-identical - the stop condition.
@@ -2990,10 +3076,35 @@ void CDRipper::worker(std::string          drive_letter,
         state_.store(RipState::Cancelled);
         if (cb) { RipProgress p; p.state=RipState::Cancelled;
                   p.status_msg="Rip cancelled."; cb(p); }
-    } else if (any_error) {
+    } else if (any_error || not_saved || htoa_failed) {
+        // What is not there is said first, and never beside the word "complete".
         state_.store(RipState::Error);
-        if (cb) { RipProgress p; p.state=RipState::Error;
-                  p.status_msg="Rip error -- check disc."; cb(p); }
+        if (cb) {
+            RipProgress p; p.state=RipState::Error; p.problem = true;
+            std::ostringstream ss;
+            ss << "Rip failed" << (disc_gone ? ", there is no disc in the drive any more" : "") << ": ";
+            if (sel_count)   ss << (sel_count - not_saved) << " of " << sel_count << (sel_count == 1 ? " track" : " tracks") << " saved";
+            if (with_gaps)   ss << ", " << with_gaps << " with gaps";
+            if (htoa_failed) ss << (sel_count ? ", " : "") << "hidden track not saved";
+            ss << ", see the log  -> " << out_dir;
+            p.status_msg = ss.str();
+            cb(p);
+        }
+    } else if (with_gaps || htoa_acct.filled) {
+        state_.store(RipState::Done);
+        if (cb) {
+            RipProgress p; p.state=RipState::Done; p.track=sel_count; p.total=sel_count; p.pct=100; p.problem = true;
+            std::ostringstream ss;
+            ss << "Rip finished with gaps: ";
+            if (with_gaps) ss << with_gaps << " of " << sel_count << (sel_count == 1 ? " track, " : " tracks, ")
+                              << silent_sectors << (silent_sectors == 1 ? " unreadable sector" : " unreadable sectors") << ", silence instead";
+            if (with_gaps && htoa_acct.filled) ss << ", ";
+            if (htoa_acct.filled) ss << "hidden track: " << htoa_acct.filled << (htoa_acct.filled == 1 ? " unreadable sector" : " unreadable sectors");
+            if (reads_differ) ss << ", " << reads_differ << " read differently the second time";
+            ss << ", see the log  -> " << out_dir;
+            p.status_msg = ss.str();
+            cb(p);
+        }
     } else {
         // Build summary. Only the two MATCHED counts, because only they are
         // said: the completion message reports v2 and v1 against sel_count and
@@ -3023,6 +3134,7 @@ void CDRipper::worker(std::string          drive_letter,
                 if (reads_differ && reads_open) ss << ", ";
                 if (reads_open) ss << reads_open << (reads_open == 1 ? " track" : " tracks") << " not verified";
                 ss << ", see the log  -> " << out_dir;
+                p.problem = true;
             }
             p.status_msg = ss.str();
             cb(p);
@@ -3068,9 +3180,11 @@ bool CDRipper::start(AudioManager&               audio,
             ? (rip_htoa ? std::vector<ripsel::Item>{}      // HTOA on its own
                         : ripsel::planAll(toc_track_count))     // untouched default
             : ripsel::plan(toc_track_count, selected_toc);
-    if (plan.empty() && !rip_htoa)
-        return false;                 // nothing selected: refuse, as the format
-                                      // picker already does at zero formats
+    // A refusal hands the ripper back: it is not at work.
+    if (plan.empty() && !rip_htoa) {  // nothing selected: refuse, as the format
+        active_.store(false);         // picker already does at zero formats
+        return false;
+    }
     // CD-S2: CTDB is ONE CRC32 over the whole disc's audio and has no partial
     // form. Run over a subset it is wrong two independent ways: ctdb_total_bytes
     // is summed over the full TOC while only selected tracks feed bytes, so the
@@ -3082,8 +3196,10 @@ bool CDRipper::start(AudioManager&               audio,
     // anything at all is written. CD-S3 makes the combination unselectable by
     // showing [C] unavailable while the selection is partial; this makes it
     // unexecutable. Neither half assumes the other has been done.
-    if (mode == RipMode::CUETools && !ripsel::isWholeDisc(toc_track_count, plan))
+    if (mode == RipMode::CUETools && !ripsel::isWholeDisc(toc_track_count, plan)) {
+        active_.store(false);
         return false;
+    }
     thread_ = std::thread(&CDRipper::worker, this,
                           dl, tracks, std::move(plan), out_dir, rel, mode, std::move(opt), cb,
                           disc_override, std::move(dev), drv_offset, drv_model,

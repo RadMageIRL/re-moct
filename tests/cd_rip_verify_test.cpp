@@ -6,12 +6,17 @@
 // Until 1.6.6 [B] compared two AccurateRip checksums that are not computed in this mode.
 // Both were zero, and the log said "passes identical" whatever the drive had delivered.
 //
+// And in every mode: what is said at the end of a rip is what became of it. Silence put in
+// for sectors that could not be read, a track that was not saved, a disc that was taken
+// out: named on the screen, in the log and in disc.json, and never beside "complete".
+//
 // Nothing goes out (core::http() is defined here and refuses) and nothing is heard (the
 // silent backend only). HONEST LIMIT: an imitation. What a scratched disc in a real drive
 // does is not shown here, and neither is a drive with a cache of more than 4 MB.
 #include "AudioManager.h"
 #include "CDRipper.h"
 #include "PortUtil.h"
+#include "private_temp.h"
 #include "core/ICdIo.h"
 #include "core/IHttp.h"
 
@@ -25,6 +30,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <nlohmann/json.hpp>
 
 static int g_fail = 0;
 #define CHECK(cond) do { if (!(cond)) { ++g_fail; std::printf("FAIL %s:%d  [%s] %s\n", __FILE__, __LINE__, g_case, #cond); } } while (0)
@@ -38,16 +44,18 @@ IHttp& http() {
 }
 }
 
-// 1405 = 52 reads of 27 sectors and one of a single sector: that one has no second way to
-// be read, so a track can also fail as a whole.
+// 1405 = 52 reads of 27 sectors and one of a single sector, which has a way of its own to
+// be given up on.
 static constexpr uint32_t LEN = 1405;
 static constexpr int      TRACKS = 3;
 static constexpr int64_t  SECTORS = (int64_t)LEN * TRACKS;
+static constexpr int64_t  ALL = SECTORS + 1000;             // with room for a hidden track
 static constexpr int64_t  SILENT = 200;                    // this sector of the disc is silence
 static constexpr std::size_t CACHE = 4096 * 1024 / 2352;   // sectors a drive remembers
 
+static int64_t audioEnd();                                  // the first sector behind the last track
 static int16_t sampleAt(int64_t n, int ch) {
-    if (n < 0 || n >= SECTORS * 588 || n / 588 == SILENT) return 0;
+    if (n < 0 || n >= audioEnd() * 588 || n / 588 == SILENT) return 0;
     return (int16_t)((n * 7919 + ch * 101) % 30011 - 15000);
 }
 
@@ -61,13 +69,18 @@ struct Disc {
     int64_t cut = -1;               // "yes", with fewer bytes than asked for
     bool    cut_alone = false;      // ... also when it is asked for on its own
     int     slow_ms = 0;
+    int     quiet = 0;              // this track is digital silence
+    int     pregap = 0;             // sectors in front of track 1
+    int64_t out_at = -1;            // when this sector is asked for, the disc is gone
+    bool    gone = false;
     std::string model = "IMITATION DRIVE";
     // what happened
-    std::vector<int> from_disc = std::vector<int>((std::size_t)SECTORS, 0), asked = from_disc;
+    std::vector<int> from_disc = std::vector<int>((std::size_t)ALL, 0), asked = from_disc;
     std::deque<int64_t> cache;
     std::vector<int> stamp = from_disc;
 };
 static Disc g_disc;
+static int64_t audioEnd() { return SECTORS + g_disc.pregap; }
 
 struct Device final : core::ICdDevice {
     static void msf(core::CdTocEntry& e, uint32_t f) {
@@ -77,7 +90,7 @@ struct Device final : core::ICdDevice {
         t.first = 1; t.last = TRACKS;
         for (int i = 0; i <= TRACKS; ++i) {
             t.entries[(size_t)i].track = i < TRACKS ? (uint8_t)(i + 1) : (uint8_t)0xAA;
-            msf(t.entries[(size_t)i], 150 + (uint32_t)i * LEN);
+            msf(t.entries[(size_t)i], 150 + (uint32_t)g_disc.pregap + (uint32_t)i * LEN);
         }
         return true;
     }
@@ -87,7 +100,9 @@ struct Device final : core::ICdDevice {
         if (c2) return false;                                   // a drive without C2
         if (d.slow_ms) port::sleepMs((uint32_t)d.slow_ms);
         for (int64_t s = lba; s < (int64_t)lba + n; ++s) {
-            if (s >= SECTORS) return false;
+            if (s >= SECTORS + d.pregap) return false;
+            if (s == d.out_at) d.gone = true;
+            if (d.gone) return false;
             const int nth = ++d.asked[(std::size_t)s];
             if (d.bad.count(s) || (s == d.bad_at_first && nth <= d.bad_for) || (s == d.bad_later && nth > d.good_for)) return false;
         }
@@ -100,14 +115,14 @@ struct Device final : core::ICdDevice {
                 d.cache.push_back(s); if (d.cache.size() > CACHE) d.cache.pop_front();
             }
             auto* p = reinterpret_cast<int16_t*>(static_cast<uint8_t*>(out) + got);
-            for (int i = 0; i < 588; ++i) for (int ch = 0; ch < 2; ++ch) p[2 * i + ch] = sampleAt(s * 588 + i, ch);
+            for (int i = 0; i < 588; ++i) for (int ch = 0; ch < 2; ++ch) p[2 * i + ch] = d.quiet && s / LEN == d.quiet - 1 ? 0 : sampleAt(s * 588 + i, ch);
             if (s == d.shaky) p[0] = (int16_t)(100 + d.stamp[(std::size_t)s]);
             got += 2352;
         }
         return true;
     }
     void setSpeed(uint16_t) override {}
-    bool mediaPresent() override { return true; }
+    bool mediaPresent() override { return !g_disc.gone; }
     std::string model() override { return g_disc.model; }
 };
 struct Io final : core::ICdIo {
@@ -152,6 +167,7 @@ static long wrong(const fs::path& path, int t, int offset, int64_t silent = -1) 
 }
 
 int main() {
+    PrivateTemp own;
     const fs::path dir = fs::temp_directory_path() / ("remoct_cd_verify_" + std::to_string(port::tickMs()));
     const MBRelease none;
     RipOptions wav; wav.formats = { RipFormat::Wav };
@@ -159,20 +175,24 @@ int main() {
     CDRipper rip;
     int run = 0;
 
-    struct Result { bool ran = false; std::string said, log, seen; fs::path dir; };
+    struct Result { bool ran = false, problem = false; RipState end = RipState::Idle; std::string said, log, seen; fs::path dir; nlohmann::json disc; };
+    std::string in_the_way;                                  // a folder with the name of a file
+    bool hidden = false;
     // `break_off`: cancel in the middle of the second read of the first track.
     auto go = [&](const Disc& d, RipMode mode, bool break_off = false) {
         Result r; g_disc = d;
         r.dir = dir / std::to_string(++run);
         std::error_code ec; fs::create_directories(r.dir, ec);
+        if (!in_the_way.empty()) fs::create_directories(r.dir / in_the_way, ec);
         if (!audio.openCD("F")) { std::printf("no drive, not even the imitation\n"); return r; }
-        g_disc.cache.clear(); g_disc.from_disc.assign((std::size_t)SECTORS, 0); g_disc.asked = g_disc.from_disc;
+        g_disc.cache.clear(); g_disc.from_disc.assign((std::size_t)ALL, 0); g_disc.asked = g_disc.from_disc;
         std::atomic<int> rounds { 0 }; int last = 0;
         if (!rip.start(audio, audio.cdTracks(), r.dir.string(), none, mode, wav, [&](const RipProgress& p) {
-                if (p.state == RipState::Done) r.said = p.status_msg; else r.seen += p.status_msg + "\n";
+                if (p.state == RipState::Done || p.state == RipState::Error) { r.said = p.status_msg; r.problem = p.problem; r.end = p.state; }
+                else r.seen += p.status_msg + "\n";
                 if (p.pct < last) ++rounds;
                 last = p.pct;
-            })) return r;
+            }, {}, hidden)) return r;
         const uint32_t t0 = port::tickMs();
         while (rip.isActive() && port::tickMs() - t0 < 120000) {
             if (break_off && rounds.load() >= 1) { rip.cancel(); break; }
@@ -180,8 +200,15 @@ int main() {
         }
         r.ran = !rip.isActive();
         for (const auto& e : fs::directory_iterator(r.dir / "logs", ec)) r.log += slurp(e.path());
+        r.disc = nlohmann::json::parse(slurp(r.dir / "disc.json"), nullptr, false);
         audio.closeCD();
         return r;
+    };
+    auto silent = [](const Result& r, int t) {             // what disc.json says of a track: -1 = not saved
+        if (!r.disc.contains("extraction")) return -2;
+        for (const auto& e : r.disc["extraction"]["tracks"])
+            if (e["n"] == t) return e["saved"] == true ? e["sectors_silent"].get<int>() : -1;
+        return -3;
     };
     auto file = [](const Result& r, int t) { return r.dir / ("0" + std::to_string(t) + ".wav"); };
     auto line = [](const Result& r, int t) {               // the verdict of one track
@@ -206,7 +233,7 @@ int main() {
         // Read from the disc twice, every sector: not once from the disc and once from the
         // memory of the drive.
         bool twice = true;
-        for (int n : g_disc.from_disc) twice &= n >= 2;
+        for (int64_t s = 0; s < SECTORS; ++s) twice &= g_disc.from_disc[(std::size_t)s] >= 2;
         CHECK(twice);
         CHECK(has(r.log, "Two reads: 3 the same, 0 different, 0 not verified / 3 total"));
         CHECK(has(r.said, "Rip complete!  Read twice, the same: 3 / 3 tracks"));
@@ -236,8 +263,9 @@ int main() {
         CHECK(has(line(r, 2), "(sectors replaced by silence: pass1 2  pass2 2)"));
         CHECK(has(line(r, 1), "OK (passes identical)") && has(line(r, 3), "OK (passes identical)"));
         CHECK(has(r.log, "Two reads: 2 the same, 0 different, 1 not verified / 3 total"));
-        CHECK(has(r.said, "Rip complete, but 1 track not verified, see the log"));
+        CHECK(has(r.said, "Rip finished with gaps: 1 of 3 tracks, 2 unreadable sectors, silence instead, see the log") && r.problem);
         CHECK(has(r.seen, "Track 2 ripped, NOT verified"));
+        CHECK(silent(r, 1) == 0 && silent(r, 2) == 2 && silent(r, 3) == 0);
     }
     g_case = "unreadable in the first read only";
     {
@@ -271,20 +299,14 @@ int main() {
         CHECK(has(line(r, 2), "NOT VERIFIED (some audio could not be read)") && has(line(r, 2), "pass1 1  pass2 1"));
         CHECK(wrong(file(r, 2), 2, 0, LEN + 40) == 0);
     }
-    g_case = "a read that does not come to its end";
+    g_case = "the last sector of a track, a read of its own";
     {
-        Disc d; d.bad = { 2 * LEN - 1 };                     // the last sector of track 2
+        // Silence like any other. Until 1.6.10 the whole track was given up for it.
+        Disc d; d.bad = { 2 * LEN - 1 };
         auto r = go(d, RipMode::LocalVerify);
-        std::error_code ec;
-        CHECK(has(line(r, 2), "NOT VERIFIED (pass 1 did not finish, the track was not saved)") && !has(line(r, 2), "CRC32"));
-        CHECK(!fs::exists(file(r, 2), ec) && fs::exists(file(r, 1), ec) && fs::exists(file(r, 3), ec));
-        CHECK(has(r.said, "1 track not verified") && has(r.seen, "Track 2 NOT saved"));
-        // Only when it is read again. The reads that empty the drive's memory before the
-        // second pass of track 1 touch this sector too, so its first pass is the second time.
-        Disc q; q.bad_later = 2 * LEN - 1; q.good_for = 2;
-        r = go(q, RipMode::LocalVerify);
-        CHECK(has(line(r, 2), "NOT VERIFIED (pass 2 did not finish)") && !has(line(r, 2), "CRC32"));
-        CHECK(wrong(file(r, 2), 2, 0) == 0 && has(r.log, "Two reads: 2 the same, 0 different, 1 not verified / 3 total"));
+        CHECK(has(line(r, 2), "NOT VERIFIED (some audio could not be read)") && has(line(r, 2), "pass1 1  pass2 1"));
+        CHECK(wrong(file(r, 2), 2, 0, 2 * LEN - 1) == 0 && silent(r, 2) == 1);
+        CHECK(has(r.said, "Rip finished with gaps: 1 of 3 tracks, 1 unreadable sector, silence instead"));
     }
     g_case = "a drive with an offset";
     {
@@ -297,6 +319,19 @@ int main() {
         r = go(d, RipMode::LocalVerify);
         CHECK(has(line(r, 1), "NOT VERIFIED (some audio could not be read)") && has(line(r, 1), "pass1 1  pass2 1"));
         CHECK(wrong(file(r, 1), 1, 12, LEN) == 0);
+    }
+    g_case = "an offset beyond the end of the disc";
+    {
+        // The last track ends one sector behind the disc and the first one may begin before it.
+        // Silence is right there: no gap, and nothing to warn of.
+        for (const char* model : { "MATSHITA DVD-RAM UJ", "BCD24XHM -  CD-ROM" }) {
+            Disc d; d.model = model;
+            const auto r = go(d, RipMode::Local);
+            const auto at = r.log.find("offset ");
+            const int off = at == std::string::npos ? 0 : std::atoi(r.log.c_str() + at + 7);
+            CHECK(off > 588 || off < 0);
+            CHECK(has(r.said, "Rip complete!") && !r.problem && silent(r, 1) == 0 && silent(r, 3) == 0);
+        }
     }
     g_case = "cancelled";
     {
@@ -312,7 +347,79 @@ int main() {
         for (int t = 1; t <= TRACKS; ++t) CHECK(wrong(file(r, t), t, 0) == 0);
     }
 
-    CHECK(g_requests == 0);
+    for (const RipMode mode : { RipMode::Local, RipMode::AccurateRip, RipMode::CUETools }) {
+        g_case = mode == RipMode::Local ? "Local" : mode == RipMode::AccurateRip ? "AccurateRip" : "CUETools";
+        std::error_code ec;
+        {   // whole: said so, in all three places
+            const auto r = go({}, mode);
+            CHECK(r.end == RipState::Done && !r.problem && has(r.said, "Rip complete!"));
+            CHECK(has(r.log, "Extraction: 3 of 3 tracks saved, no sector replaced by silence") && !has(r.log, "INCOMPLETE"));
+            CHECK(r.disc["schema_version"] == 5 && r.disc["extraction"]["complete"] == true && silent(r, 2) == 0);
+        }
+        {   // sectors that can not be read
+            Disc d; d.bad = { LEN + 100, LEN + 700, 2 * LEN + 5 };
+            const auto r = go(d, mode);
+            CHECK(r.end == RipState::Done && r.problem && !has(r.said, "complete"));
+            CHECK(has(r.said, "Rip finished with gaps: 2 of 3 tracks, 3 unreadable sectors, silence instead, see the log"));
+            CHECK(has(r.seen, "Track 2 INCOMPLETE, 2 unreadable sectors, silence instead"));
+            CHECK(has(r.seen, "Track 3 INCOMPLETE, 1 unreadable sector, silence instead"));
+            CHECK(has(r.log, "Track 2 INCOMPLETE: 2 unreadable sectors") && has(r.log, "Extraction: 3 of 3 tracks saved, 2 INCOMPLETE (3 unreadable sectors"));
+            CHECK(r.disc["extraction"]["complete"] == false && silent(r, 1) == 0 && silent(r, 2) == 2 && silent(r, 3) == 1);
+        }
+        {   // a track of silence is a track
+            Disc d; d.quiet = 2;
+            const auto r = go(d, mode);
+            CHECK(r.end == RipState::Done && !r.problem && has(r.said, "Rip complete!"));
+            CHECK(fs::exists(file(r, 2), ec) && fs::exists(file(r, 3), ec));
+        }
+        {   // a file that can not be written
+            in_the_way = "02.wav";
+            const auto r = go({}, mode);
+            in_the_way.clear();
+            CHECK(r.end == RipState::Error && r.problem && !has(r.said, "complete"));
+            CHECK(has(r.said, mode == RipMode::Local ? "Rip failed: 2 of 3 tracks saved" : "Rip failed: 1 of 3 tracks saved"));
+            CHECK(has(r.log, "Track 2 NOT SAVED: its file could not be written") && silent(r, 2) == -1);
+            bool list = false, sheet = false;               // neither names a file that is not there
+            for (const auto& e : fs::directory_iterator(r.dir, ec)) {
+                if (e.path().extension() == ".m3u8") { list = true; const auto m = slurp(e.path()); CHECK(has(m, "01.wav") && !has(m, "02.wav")); }
+                sheet |= e.path().extension() == ".cue";
+            }
+            CHECK(list && !sheet);
+        }
+        {   // the disc is taken out: the rip ends, and does not write silence to its end
+            Disc d; d.out_at = LEN + 300;
+            const auto r = go(d, mode);
+            CHECK(r.end == RipState::Error && r.problem && has(r.said, "Rip failed, there is no disc in the drive any more: 1 of 3 tracks saved"));
+            CHECK(!fs::exists(file(r, 2), ec) && !fs::exists(file(r, 3), ec) && fs::exists(file(r, 1), ec));
+        }
+    }
+    g_case = "the hidden track";
+    {
+        std::error_code ec;
+        Disc d; d.pregap = 900; hidden = true;
+        auto file0 = [&](const Result& r) { for (const auto& e : fs::directory_iterator(r.dir, ec)) if (e.path().filename().string().rfind("00 - ", 0) == 0) return e.path().filename().string(); return std::string(); };
+        auto r = go(d, RipMode::Local);
+        const std::string name = file0(r);
+        CHECK(r.end == RipState::Done && !r.problem && !name.empty() && r.disc["htoa"]["complete"] == true);
+        d.bad = { 100 };
+        r = go(d, RipMode::Local);
+        CHECK(r.end == RipState::Done && r.problem && has(r.said, "Rip finished with gaps: hidden track: 1 unreadable sector"));
+        d.bad.clear(); in_the_way = name;
+        r = go(d, RipMode::Local);
+        in_the_way.clear();
+        CHECK(r.end == RipState::Error && has(r.said, "Rip failed: hidden track not saved") && !r.disc.contains("htoa"));
+        CHECK(!has(r.seen, "Hidden track extracted"));
+        hidden = false;
+    }
+    g_case = "a rip that is refused";
+    {
+        g_disc = {};
+        CHECK(audio.openCD("F"));
+        CHECK(!rip.start(audio, audio.cdTracks(), dir.string(), none, RipMode::CUETools, wav, nullptr, { 0 }));
+        CHECK(!rip.isActive());                              // and the next one can begin
+        audio.closeCD();
+        CHECK(go({}, RipMode::Local).end == RipState::Done);
+    }
     std::printf("cd_rip_verify_test: %s, %d rips\n", g_fail ? "FAILED" : "ALL PASS", run);
     return g_fail ? 1 : 0;
 }

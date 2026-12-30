@@ -82,6 +82,7 @@ struct ReadAccount {
     // checksums are switched off there, so both are zero on every read.
     bool     complete = false;
     uint32_t pcm_crc  = 0;
+    bool     disc_gone = false;            // out: it broke off because the drive holds no disc any more
 };
 
 // ─── ReplayGain result ────────────────────────────────────────────────────────
@@ -110,6 +111,7 @@ struct RipProgress {
     int         total    = 0;
     int         pct      = 0;
     std::string status_msg;
+    bool        problem  = false;   // the last word, and not everything was read and saved
 };
 
 class CDRipper {

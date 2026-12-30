@@ -344,18 +344,21 @@ static int runAttached() {
         // read. What this interface changes it writes itself, merged into the file
         // (SettingsMerge.h), and says so; what the engine owns it never writes.
         player.settleSettings();
+        std::uint64_t known = player.settingsRevision();      // before the file is read, so that nothing is missed
         DigiConfig config;
         config.attached_client = true;
         config.load();
         applyCueSettings(config);
-        std::uint64_t told = config.saves(), known = player.settingsRevision();
+        std::uint64_t told = config.saves();
         auto looked = std::chrono::steady_clock::now();
         auto lookAfterSettings = [&] {
             if (const auto now = std::chrono::steady_clock::now(); now - looked > std::chrono::milliseconds(400)) {
                 looked = now;
                 if (config.unsaved()) config.save();
             }
-            if (config.saves() != told) { told = config.saves(); player.settingsWritten(); known = player.settingsRevision(); }
+            // The number after that is not taken for known: the engine may have written in between,
+            // a counted play for example. Reading a file that did not change costs little.
+            if (config.saves() != told) { told = config.saves(); player.settingsWritten(); }
             if (player.settingsRevision() != known) { known = player.settingsRevision(); config.poke(); }
         };
         std::string last_dir;

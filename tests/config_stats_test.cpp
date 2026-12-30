@@ -23,6 +23,7 @@
 // the redirect took before writing anything - the real config is never touched.
 
 #include "Config.h"
+#include "private_temp.h"
 
 #include <cstdio>
 #include <filesystem>
@@ -275,6 +276,7 @@ static void test_migration_on_disk() {
 }
 
 int main() {
+    PrivateTemp own_temp;                                    // two runs at a time do not meet
     test_merge_sums_counts();
     test_sum_preserved_at_scale();
     test_idempotent();

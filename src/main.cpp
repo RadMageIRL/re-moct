@@ -1,5 +1,9 @@
 // RE-MOCT – entry point
 
+#ifdef __linux__
+#  include <cstdarg>
+#  include <dlfcn.h>
+#endif
 #include <iostream>
 #include <stdexcept>
 #include <csignal>
@@ -19,6 +23,7 @@
 #  include <objbase.h>     // CoInitializeEx, PropVariant*
 #endif
 
+#include "Leave.h"
 #include "UIManager.h"
 #include "AudioManager.h"
 #include "PlaylistManager.h"
@@ -171,6 +176,25 @@ static void win32_console_init() {
 static void win32_console_init() {}
 #endif
 
+#ifdef __linux__
+// The sound library writes its complaints to the terminal, straight across the player's
+// screen. They go to the log. Looked up at run time: the program does not link ALSA.
+static void alsaSays(const char* file, int line, const char* function, int err, const char* fmt, ...) {
+    char text[400];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(text, sizeof text, fmt, ap);
+    va_end(ap);
+    Log::writef("alsa", "%s (%s:%d %s, %d)", text, file ? file : "", line, function ? function : "", err);
+}
+static void quietAlsa() {
+    using Handler = void (*)(const char*, int, const char*, int, const char*, ...);
+    void* lib = dlopen("libasound.so.2", RTLD_NOW);           // stays loaded: the player needs it
+    if (!lib) return;
+    if (const auto set = reinterpret_cast<int (*)(Handler)>(dlsym(lib, "snd_lib_error_set_handler"))) set(&alsaSays);
+}
+#endif
+
 static UIManager*    g_ui    = nullptr;
 static AudioManager* g_audio = nullptr;
 
@@ -222,6 +246,7 @@ int main(int argc, char* argv[]) {
 
     win32_console_init();
 #ifdef __linux__
+    quietAlsa();
     tlschain::logTo() = +[](const std::string& s) { Log::write("tls", s); };
 #endif
 
@@ -271,6 +296,22 @@ int main(int argc, char* argv[]) {
 
         // The playlists; at the first start the one that remoct.conf holds (PlaylistStart.h)
         const plstart::Started started = plstart::open(lists, config, deck);
+
+        // Every save writes the present values, not those of the start: a crash or a
+        // second player otherwise brings back an old volume or playlist.
+        config.before_save = [&] {
+            if (g_ui) config.last_dir = g_ui->currentDir();
+            config.volume       = audio.volume();
+            config.repeat_mode  = (int)playlist.repeatMode();
+            config.shuffle      = playlist.shuffle();
+            config.eq_enabled   = audio.eqEnabled();
+            for (int b = 0; b < AudioManager::EQ_BANDS; ++b)
+                config.eq_gains[b] = audio.getEqGain(b);
+            // The playlists have files of their own. remoct.conf gets the first of them,
+            // for older versions.
+            plstart::firstList(lists, deck, config);
+        };
+        config.settled();
 
         // ── Preload-only callback (after crossfade swap) ──────────────────
         // Accounts for WHAT the swap consumed - the one job the reconcile poll
@@ -416,6 +457,7 @@ int main(int argc, char* argv[]) {
         g_ui    = &ui;
         g_audio = &audio;
         std::signal(SIGSEGV, handle_sigsegv);
+        leave::listen();
 
         // NOTE deliberately NO custom SIGWINCH handler: ncursesw installs its
         // own at initscr(), which is what turns a terminal resize into
@@ -427,19 +469,7 @@ int main(int argc, char* argv[]) {
         ui.run();
 
         // ── Save config on exit ───────────────────────────────────────────
-        config.last_dir         = ui.currentDir();
-        config.volume           = audio.volume();
-        config.repeat_mode      = (int)playlist.repeatMode();
-        config.shuffle          = playlist.shuffle();
-        // toast_enabled is toggled in-place via UIManager's config reference, so
-        // it is already current here - no copy needed.
-        config.eq_enabled       = audio.eqEnabled();
-        for (int b = 0; b < AudioManager::EQ_BANDS; ++b)
-            config.eq_gains[b]  = audio.getEqGain(b);
-        // The playlists are on disk already, up to the last second. remoct.conf gets the
-        // first of them, for older versions.
-        lists.save();
-        plstart::firstList(lists, deck, config);
+        lists.save();                  // on disk already, up to the last second
         config.save();
 
     } catch (const std::exception& ex) {

@@ -1,4 +1,5 @@
 #include "PlaylistStore.h"
+#include "SaveLock.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -291,6 +292,7 @@ Loaded load(const std::string& dir) {
         List l; l.id = p.id;
         const std::string file = listFile(dir, p.id);
         if (!readFile(file, text)) { out.problems.push_back("list " + std::to_string(p.id) + " can not be read"); continue; }
+        out.texts[file] = text;
         switch (parseList(text, l)) {
             case Read::Ok: break;
             case Read::Newer:
@@ -343,6 +345,64 @@ void Writer::add(Op op) {
 void Writer::put(const std::string& path, std::string content) { add({ path, std::move(content), false }); }
 void Writer::drop(const std::string& path)                     { add({ path, {}, true }); }
 
+void Writer::known(std::map<std::string, std::string> texts) {
+    std::lock_guard<std::mutex> l(m_);
+    known_ = std::move(texts);
+}
+
+std::vector<std::string> Writer::kept() {
+    std::lock_guard<std::mutex> l(m_);
+    std::vector<std::string> out;
+    std::swap(out, kept_);
+    return out;
+}
+
+// On the writing thread. known_ and other_ are used by it alone once it runs.
+bool Writer::keepOther(const Op& op) {
+    const fs::path file(op.path);
+    if (file.extension() != ".list") return true;                 // the index is worth no copy
+    std::string now;
+    if (!readFile(op.path, now)) return true;                     // not there: nothing to lose
+    const auto k = known_.find(op.path);
+    if (now == op.content || (k != known_.end() && now == k->second)) return true;
+    auto paths = [](const List& l) { std::vector<std::string> v; for (const Row& r : l.rows) v.push_back(r.entry.path); return v; };
+    List theirs, last, mine;
+    if (parseList(now, theirs) != Read::Ok) return true;          // load() has looked after a damaged one
+    auto same = [&](const List& l) { return l.name == theirs.name && paths(l) == paths(theirs); };
+    // Lengths and titles that were read meanwhile are no change of the list.
+    if (k != known_.end() && parseList(k->second, last) == Read::Ok && same(last)) return true;
+    if (!op.drop && parseList(op.content, mine) == Read::Ok && same(mine)) return true;
+    if (theirs.rows.empty()) return true;
+
+    // The same list grown further goes into the same file.
+    std::string to;
+    if (const auto o = other_.find(op.path); o != other_.end()) {
+        List before; std::string text;
+        if (readFile(o->second, text) && parseList(text, before) == Read::Ok && before.name == cleanName(theirs.name.substr(0, 90) + " (2)")) {
+            const auto have = paths(theirs), had = paths(before);
+            if (std::all_of(had.begin(), had.end(), [&](const std::string& p) { return std::find(have.begin(), have.end(), p) != have.end(); }))
+                to = o->second;
+        }
+    }
+    const std::string name = cleanName(theirs.name.substr(0, 90) + " (2)");
+    const bool fresh = to.empty();
+    std::string why;
+    if (fresh) {
+        int id = 0;
+        std::error_code ec;
+        for (fs::directory_iterator it(file.parent_path(), ec), end; !ec && it != end; it.increment(ec))
+            if (long long n = 0; it->path().extension() == ".list" && number(it->path().stem().string(), n) && n < (1 << 30)) id = std::max(id, (int)n);
+        to = listFile(file.parent_path().string(), id + 1);
+    }
+    theirs.name = name;
+    if (!writeFile(to, formatList(theirs), &why)) return false;
+    // Not among the known ones: should this player give the same number to a list that is
+    // not written yet, the kept one moves on to the next number.
+    other_[op.path] = to;
+    if (fresh) { std::lock_guard<std::mutex> l(m_); kept_.push_back(theirs.name); }
+    return true;
+}
+
 void Writer::flush() {
     std::unique_lock<std::mutex> l(m_);
     idle_.wait(l, [&] { return ops_.empty() && !busy_; });
@@ -365,11 +425,17 @@ void Writer::run() {
         busy_ = true;
         l.unlock();
         std::string why; bool ok = true;
-        if (op.drop) {
+        {
+        const SaveLock one_at_a_time((fs::path(op.path).parent_path() / "lock").string());
+        if (!keepOther(op)) {
+            ok = false; why = "another player has changed it, and its version could not be kept";
+        } else if (op.drop) {
             std::error_code ec;
             fs::remove(op.path, ec);
             if (ec) { ok = false; why = "remove: " + ec.message(); }
         } else ok = writeFile(op.path, op.content, &why);
+        if (ok) known_[op.path] = op.drop ? std::string() : op.content;
+        }
         l.lock();
         busy_ = false;
         if (ok) failed_.erase(op.path); else failed_[op.path] = why;

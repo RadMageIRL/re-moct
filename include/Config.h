@@ -1,6 +1,8 @@
 #pragma once
 #include <map>
 #include "CdIdentity.h"
+#include "ConfMerge.h"
+#include <functional>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -283,5 +285,23 @@ struct DigiConfig {
     static std::string configPath();
     static std::string themePath();
     void load();
+    // Writes what this player changed; the rest stays as the file has it (ConfMerge.h),
+    // so a second player does not undo what the first one saved.
     void save() const;
+
+    // Copies what lives outside this struct (volume, playlist, ...) into it. Called before
+    // each save, so that no save writes the values of the start over the present ones.
+    std::function<void()> before_save;
+    // After the start: what is in the program now is what was read, not a change.
+    void settled();
+    // Two players changed the playlist: the list this one displaced is in this file.
+    // Kept in the settings until it has been told.
+    mutable std::string displaced_playlist;
+
+private:
+    std::string text() const;
+    void keepDisplaced(const std::vector<std::string>& tracks) const;
+    mutable confmerge::Merger         merger_;
+    mutable std::vector<std::string>  displaced_;        // what that file holds
+    mutable std::string               displaced_file_;   // written by this player
 };

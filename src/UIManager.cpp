@@ -35,6 +35,7 @@
 #include "Config.h"
 #include "CueResolve.h"     // cue sheets: the album a .cue row opens, and what a virtual track path means
 #include "LrcData.h"
+#include "Leave.h"
 #include "Toast.h"
 // IHeartDeepLog moved into the streaming plugin (slice c) - the host no longer
 // includes it. Ctrl+A toggles it across the ABI via audio_.setDeepLog().
@@ -170,6 +171,8 @@ void winguiPaintTickTrampoline() { if (g_wingui_ui) g_wingui_ui->onWinguiPaintTi
 // The previous proc is always called - this observes, it does not intercept.
 WNDPROC g_prev_wndproc = nullptr;
 LRESULT CALLBACK remoctWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    // Ctrl+C: the port calls exit() on the spot. As the X instead, see Leave.h.
+    if (msg == WM_CHAR && wp == 3) { msg = WM_CLOSE; wp = 0; lp = 0; }
     // RAISE A FLAG ONLY. Drawing from inside a window handler is what aborted the
     // process on the resize path - see onWinguiLiveResize for the full account.
     if (msg == WM_MOVING && g_wingui_ui) g_wingui_ui->onWinguiLiveMove();
@@ -339,6 +342,7 @@ UIManager::UIManager(PlaylistManager& playlist, Playlists& lists, AudioManager& 
     // the RE-MOCT caption. Colour / transparent-bg parity (PDC_ORIGINAL_COLORS
     // vs use_default_colors) is tuned on the Task-4 visual re-probe, not here.
     PDC_set_title("RE-MOCT");
+    PDC_set_function_key(FUNCTION_KEY_SHUT_DOWN, leave::WINDOW_CLOSED);   // the X: Leave.h
     applyOsTitleBarTheme();   // dark/light window chrome to match the OS
     // Hide wingui's "Font" menu bar (a light Win32 menu that ignores the dark
     // title bar; the font is config-driven now) via wingui's OWN toggle rather
@@ -488,6 +492,10 @@ UIManager::~UIManager() {
     if (podcast_dl_thread_.joinable()) podcast_dl_thread_.join();
     if (podcast_art_thread_.joinable()) podcast_art_thread_.join();      // art fetch is bounded by bytesByUrl's timeout
     if (podcast_chap_thread_.joinable()) podcast_chap_thread_.join();    // chapters fetch is bounded by its 15s timeout
+    // The cover picker's list and preview, and the cover chosen for a rip.
+    if (rip_art_thread_.joinable())   rip_art_thread_.join();
+    if (art_index_thread_.joinable()) art_index_thread_.join();
+    if (art_thumb_thread_.joinable()) art_thumb_thread_.join();
     flushPodcastProgress();   // persist the resume position if quitting mid-episode
     if (mb_search_win_) { delwin(mb_search_win_); mb_search_win_ = nullptr; }
     if (mb_pick_win_)   { delwin(mb_pick_win_);   mb_pick_win_   = nullptr; }
@@ -1412,7 +1420,7 @@ void UIManager::cycleList(int step) {
 void UIManager::playViewed() {
     if (lists_.playing() == viewed_) return;
     lists_.play(viewed_);
-    last_playlist_current_for_sync_ = -1;        // whichever row it is, it is another track
+    play_count_.otherList();                     // whichever row it is, it is another track
 }
 
 void UIManager::setPlaylistCursor(int row) {
@@ -1458,7 +1466,6 @@ void UIManager::onDiscChanged() {
     if (cd_view_) { pl_cursor_ = 0; pl_scroll_ = 0; }
     else          { parked_cursor_ = 0; parked_scroll_ = 0; }
     pl_cursor_ = std::clamp(pl_cursor_, 0, std::max(0, (int)shown().size() - 1));
-    if (!cd_view_) last_playlist_current_for_sync_ = (int)playlist_.current();
     // Tracks of this disc that are in the playlist brought their words along.
     PlaylistManager& rows = deck_.rows();
     for (std::size_t i = 0; i < rows.size(); ++i) {
@@ -1570,6 +1577,7 @@ void UIManager::resumeSession() {
         if (cdid::isPath(path)) sayCdStart(CdDeck::Start::NoDisc, path);
         else                    showTrackToast("That can not be played any more", "", "");
     }
+    play_count_.goesOn(path, audio_.playGeneration(), (int)playlist_.current());
     redraw_needed_.store(true);
 }
 
@@ -1678,7 +1686,6 @@ void UIManager::handleCdAddInput(int ch) {
                 deck_.dropSession();
                 playlist_.clear();
                 audio_.clearNext();
-                last_playlist_current_for_sync_ = 0;
             } else viewed().clear();
             addCdTracks(deck_.allTracks());
             setCdView(false);
@@ -1868,24 +1875,16 @@ void UIManager::checkSleepTimer() {
 }
 
 void UIManager::noteTrackChange() {
-    int cur = (int)playlist_.current();
-    if (cur != last_playlist_current_for_sync_) {
-        last_playlist_current_for_sync_ = cur;
-        // Toast for a new FILE track. Skip when the newly current entry is a
-        // radio stream: streams aren't reflected in audio_.currentTrack()
-        // (it still holds the last file), so toasting here re-announces the
-        // stale file - the double toast on file->radio. The radio path
-        // (beginStream -> "Negotiating/Streaming") owns stream toasts.
-        bool curIsStream = (cur >= 0 && (size_t)cur < playlist_.size()
-                            && isStreamPath(playlist_.at((size_t)cur).path));
-        const auto& track = audio_.currentTrack();
-        if (!curIsStream && !track.path.empty()) {
-            config_.recordPlay(track.path);
-            invalidatePlayStats();   // the one thing that changes the source
-            if (config_.toast_enabled)
-                showTrackToast(track.title, track.artist, track.album);
-        }
-    }
+    // Files only: a stream or a disc leaves the last file standing in currentTrack(),
+    // and the radio path (beginStream -> "Negotiating/Streaming") owns stream toasts.
+    const auto& track = audio_.currentTrack();
+    const bool  file  = audio_.state() != PlaybackState::Stopped && !audio_.streamMode()
+                      && !audio_.streamConnecting() && !audio_.cdMode() && !isPlayingPodcast();
+    if (!play_count_.begins(file, track.path, audio_.playGeneration(), (int)playlist_.current())) return;
+    config_.recordPlay(track.path);
+    invalidatePlayStats();   // the one thing that changes the source
+    if (config_.toast_enabled)
+        showTrackToast(track.title, track.artist, track.album);
 }
 
 // Run by the stand-in (StandIn.h), and only while the UI thread is held up in a
@@ -1911,7 +1910,8 @@ void UIManager::show(WINDOW* w) { StandIn::Away a(stand_in_.get()); wrefresh(w);
 int  UIManager::readKey() {
     StandIn::Away a(stand_in_.get());
 #ifdef PDCURSES
-    const int ch = keyOrWake(input_wait_, kTickMs, ERR, [] { return getch(); });
+    int ch = keyOrWake(input_wait_, kTickMs, ERR, [] { return getch(); });
+    if (ch == leave::WINDOW_CLOSED) { leave::asked().store(true); ch = ERR; }   // whatever is open: no dialog gets to see it
 #else
     const auto next = [](int ms) { timeout(ms); const int c = getch(); timeout(0); return c; };
     const int ch = keyOrWake(input_wait_, kTickMs, ERR, [&] { return term_keys_.read(next, ERR); });
@@ -1923,7 +1923,6 @@ int  UIManager::readKey() {
 }
 
 void UIManager::run() {
-    last_playlist_current_for_sync_ = (int)playlist_.current();
     // Directory watch - poll every ~2s for changes
     constexpr int DIR_POLL_INTERVAL = 25;
     audio_.setWake([this] { input_wait_.wake(); });
@@ -1937,6 +1936,7 @@ void UIManager::run() {
 #endif
 
     while (running_) {
+        if (leave::asked().load()) { audio_.stop(); break; }   // as Ctrl+Q does, from anywhere
         servicePendingMove();     // WM_MOVING repaint; never touches geometry
         // Catches a live-resize raised while the drag was in progress (or after it
         // ended, when the modal paint timer has already stopped). Cheap no-op when
@@ -2207,6 +2207,12 @@ void UIManager::run() {
             redraw_needed_.store(true);
         if (const std::string why = lists_.takeError(); !why.empty())
             showTrackToast("The playlists could not be saved", why, "");
+        if (const std::string name = lists_.takeKept(); !name.empty()) {
+            status_msg_        = foldForDisplay("Playlist changed by two players, the other version is there from the next start: " + name);
+            status_msg_ticks_  = 0;
+            status_msg_yellow_ = true;
+            redraw_needed_.store(true);
+        }
         // A lookup that asks again shows it in the header.
         if (const int n = mb_lookup_.attempt(); n != mb_attempt_shown_) { mb_attempt_shown_ = n; redraw_needed_.store(true); }
         // Clear MB error message after ~5 seconds (62 ticks * 80ms)
@@ -2290,7 +2296,10 @@ void UIManager::run() {
                 }
             }
         }
-        if (!rip_status_.empty() && !cd_ripper_.isActive()) {
+        takeRipWords();
+        tellUnreadSectors();
+        tellDisplacedPlaylist();
+        if (!rip_status_.empty() && !rip_hold_ && !cd_ripper_.isActive()) {
             // Post-completion linger only (this branch runs after !isActive; per-track
             // statuses during an active rip are held by the else-if below and never
             // expire here). ~5s to match podcast-download completion. This line is
@@ -4358,7 +4367,7 @@ static std::string fileTypeTag(const std::string& path_in) {
     if (ext == "AIF") ext = "AIFF";
     if (ext == "MP4") ext = "M4A";
     static const char* known[] = { "FLAC", "MP3", "OGG", "OPUS", "WAV",
-                                   "AIFF", "M4A", "M4B", "WMA", "AAC", "WV" };
+                                   "AIFF", "M4A", "M4B", "AAC", "WV" };
     for (const char* k : known)
         if (ext == k) return ext;
     return "";   // unknown extension: no tag (safer than guessing)
@@ -4976,7 +4985,6 @@ void UIManager::handlePlaylistsInput(int ch) {
         if (!lists_.remove(gone)) return;
         places_.erase(gone);
         armed_next_.clear();
-        last_playlist_current_for_sync_ = (int)playlist_.current();     // no change of track
         if (viewed_ == gone) {
             const int keep = lists_cursor_;
             showList(lists_.shownId());
@@ -6919,9 +6927,11 @@ void UIManager::drawCmdLine() {
                      || rip_status_.find("failed") != std::string::npos
                      || rip_status_.find("cancelled") != std::string::npos);
         (void)is_err;
-        wattron(win_cmdline_, COLOR_PAIR(CP_STATUS_OK) | (is_done ? A_BOLD : 0));
+        const bool  problem = !rip_problem_.empty() && rip_status_ == rip_problem_;
+        const short pair    = problem ? CP_MODE : CP_STATUS_OK;
+        wattron(win_cmdline_, COLOR_PAIR(pair) | (is_done || problem ? A_BOLD : 0));
         mvwaddnstr(win_cmdline_, 0, 1, rip_status_.c_str(), screen_cols_ - 2);
-        wattroff(win_cmdline_, COLOR_PAIR(CP_STATUS_OK) | (is_done ? A_BOLD : 0));
+        wattroff(win_cmdline_, COLOR_PAIR(pair) | (is_done || problem ? A_BOLD : 0));
         wnoutrefresh(win_cmdline_);
         return;
     }
@@ -7706,7 +7716,51 @@ void UIManager::handleTagEditInput(int ch) {
     redraw_needed_.store(true);
 }
 
+void UIManager::takeRipWords() {
+    if (!rip_said_new_.exchange(false)) return;
+    std::lock_guard<std::mutex> lk(rip_said_mutex_);
+    rip_status_    = rip_said_;
+    rip_msg_ticks_ = 0;
+    rip_hold_      = rip_said_problem_;
+    rip_problem_   = rip_said_problem_ ? rip_said_ : std::string();
+    redraw_needed_.store(true);
+}
+
+// Where the disc that plays could not be read there is silence. That is said once for each
+// track, and written down as it grows.
+void UIManager::tellUnreadSectors() {
+    const std::uint32_t n = audio_.cdMode() ? audio_.cdSource().unreadSectors() : 0;
+    if (n < cd_unread_said_ || n == 0) cd_unread_logged_ = 0;
+    const bool first = n > 0 && cd_unread_logged_ == 0;
+    if (first || n >= 2 * cd_unread_logged_ + 1) {
+        if (n > 0) Log::writef("cd", "track %d: %u unreadable sectors so far, silence instead", audio_.cdCurrentTrack(), (unsigned)n);
+        cd_unread_logged_ = n;
+    }
+    cd_unread_said_ = n;
+    if (!first) return;
+    status_msg_        = "CD track " + std::to_string(audio_.cdCurrentTrack()) + ": some of it can not be read, silence instead";
+    status_msg_ticks_  = 0;
+    status_msg_yellow_ = true;
+    redraw_needed_.store(true);
+}
+
+// Another player had saved a playlist of its own when this one (or the one before it)
+// saved: that list was not thrown away, and this says where it is.
+void UIManager::tellDisplacedPlaylist() {
+    if (config_.displaced_playlist.empty()) return;
+    const std::string file = std::move(config_.displaced_playlist);
+    config_.displaced_playlist.clear();
+    Log::writef("config", "playlist changed by two players, the other one is kept: %s", file.c_str());
+    const std::size_t cut = file.find_last_of("/\\");
+    status_msg_        = foldForDisplay("Playlist changed by two players, the other one is kept in the settings folder: "
+                                        + (cut == std::string::npos ? file : file.substr(cut + 1)));
+    status_msg_ticks_  = 0;
+    status_msg_yellow_ = true;
+    redraw_needed_.store(true);
+}
+
 void UIManager::handleInput(int ch) {
+    rip_hold_ = false;             // somebody is here and has seen it
     // slice 6: overlay input is common. The RipConfirm modal (^Y) is live on Linux;
     // both MB modals are live on Linux now (^F is no longer gated).
     if (ui_overlay_ == UIOverlay::MBSearch) { handleMBSearchInput(ch); return; }
@@ -8156,9 +8210,8 @@ void UIManager::handleInput(int ch) {
         rip_hidden_sec_ = cd.hidden_sec;
         cd_ripper_.start({ cd.drive, cd.model, cd.read_offset, cd.leadout_frame, cd.data_frames }, tracks, out_dir, rel, chosen, std::move(opt),
             [this](const RipProgress& p) {
-                rip_status_ = p.status_msg;
-                rip_msg_ticks_ = 0;
-                redraw_needed_.store(true);
+                { std::lock_guard<std::mutex> lk(rip_said_mutex_); rip_said_ = p.status_msg; rip_said_problem_ = p.problem; }
+                rip_said_new_.store(true);
             }, sel.toc_indices, sel.htoa, disc_override);
         cd_sel_.clear();   // consumed, mirroring how marked_ is cleared after a convert
         return;
@@ -8969,7 +9022,6 @@ void UIManager::handleInput(int ch) {
             config_.save();
             if (config_.follow_playing) {   // snap to the playing row now, not next track change
                 if (auto row = nowPlayingRow()) pl_cursor_ = (int)*row;
-                last_playlist_current_for_sync_ = (int)playlist_.current();  // keep the sync marker coherent
             }
             redraw_needed_.store(true);
             showTrackToast(config_.follow_playing ? "Follow playing: ON"
@@ -9602,7 +9654,6 @@ void UIManager::handleInput(int ch) {
             // Cycle playlist sort mode
             if (refuseInCdView()) break;
             viewed().cycleSort();
-            last_playlist_current_for_sync_ = (int)playlist_.current();
             pl_cursor_ = (int)viewed().current();
             break;
         case 'O':
@@ -10015,7 +10066,6 @@ void UIManager::handleInput(int ch) {
                 viewed().moveUp((std::size_t)pl_cursor_);
                 if (pl_cursor_ > 0) --pl_cursor_;   // scroll follows via the draw-time invariant
                 // Prevent cursor sync from snapping us away
-                last_playlist_current_for_sync_ = (int)playlist_.current();
                 // Keep the follow-sync from stealing the cursor onto the playing
                 // track when the move shifts its row index - we are deliberately
                 // moving pl_cursor_ ourselves. Refreshing the marker means the
@@ -10030,7 +10080,6 @@ void UIManager::handleInput(int ch) {
             if (focus_ == Pane::Playlist && pl_cursor_ < (int)viewed().size()) {
                 viewed().moveDown((std::size_t)pl_cursor_);
                 if (pl_cursor_ + 1 < (int)viewed().size()) ++pl_cursor_;   // scroll follows via the invariant
-                last_playlist_current_for_sync_ = (int)playlist_.current();
                 // Same follow-sync marker refresh as K above.
                 if (auto npr = nowPlayingRow()) last_now_playing_row_ = (int)*npr;
             }
@@ -10051,7 +10100,6 @@ void UIManager::handleInput(int ch) {
                 // Deleting an entry above the playing track shifts current()'s
                 // index; resync the marker so the follow logic doesn't read it as
                 // a track change and snap the cursor to the playing row.
-                last_playlist_current_for_sync_ = (int)playlist_.current();
                 // Same for the follow-sync marker (same family as the K/J fix):
                 // the deletion shifted the playing row's index, not the track.
                 if (auto npr = nowPlayingRow()) last_now_playing_row_ = (int)*npr;
@@ -11429,7 +11477,7 @@ void UIManager::activateDrive(const std::string& drive_entry) {
             case CdDeck::Open::Ready:
                 right_pane_ = RightPane::Playlist;
                 if (own) setCdView(true);
-                else { pl_cursor_ = 0; pl_scroll_ = 0; last_playlist_current_for_sync_ = 0; }
+                else { pl_cursor_ = 0; pl_scroll_ = 0; }
                 redraw_needed_.store(true);
                 return;
             case CdDeck::Open::Busy:
@@ -13254,6 +13302,8 @@ void UIManager::playEpisodeFile(const std::string& local_path, const std::string
                                 const std::string& art_url, bool art_is_feed,
                                 const std::string& art_disk,
                                 const std::string& chapters_url) {
+    // The episode before this one ends here: its place is kept under its own name.
+    if (!podcast_playing_id_.empty() && podcast_playing_id_ != id) flushPodcastProgress();
     audio_.play(local_path);
     podcast_playing_id_     = id;
     podcast_playing_path_   = local_path;

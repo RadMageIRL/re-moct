@@ -204,6 +204,7 @@ bool CDSource::playTrack(int track_number) {
     paused_.store(false);
     reader_stop_.store(false);
     media_removed_.store(false);
+    unread_.store(0);
     flushing_.store(false);
 
     reader_thread_ = std::thread(&CDSource::readerWorker, this);
@@ -222,8 +223,12 @@ void CDSource::stop() {
 void CDSource::readerWorker() {
     static constexpr int BUF_SECTORS = SECTORS_PER_READ;
     static constexpr int BUF_BYTES   = SECTOR_BYTES * BUF_SECTORS;
+    // This much still to be heard, and there is time to ask the drive again.
+    static constexpr int PATIENCE = 44100 * 2;
     std::vector<uint8_t> buf(BUF_BYTES);
-    int consecutive_errors = 0;
+    uint32_t dead    = 0;       // sectors given up on, one after the other
+    uint32_t careful = 0;       // up to here one sector at a time: the block failed as a whole
+    bool     begun   = false;   // the first block of this place is in the ring
 
     while (!reader_stop_.load()) {
         if (paused_.load()) { port::sleepMs(20); continue; }
@@ -236,7 +241,7 @@ void CDSource::readerWorker() {
         }
 
         uint32_t remaining = track_end_lba_.load() - lba;
-        int      count     = std::min((uint32_t)BUF_SECTORS, remaining);
+        int      count     = lba < careful ? 1 : (int)std::min((uint32_t)BUF_SECTORS, remaining);
         if (count == 0) break;
 
         // Throttle if ring is more than half full, and never write over what the audio
@@ -246,34 +251,44 @@ void CDSource::readerWorker() {
             continue;
         }
 
-        if (!readSectors(lba, count, buf.data())) {
-            ++consecutive_errors;
-
-            // Check if media is still present
-            bool media_ok = dev_ && dev_->mediaPresent();
-            if (!media_ok || consecutive_errors >= 10) {
-                // Drive ejected or unreadable — hard stop
-                // Flush ring so callback outputs silence immediately
-                dropRing();
-                current_track_.store(kNoTrack);
-                playing_.store(false);
-                media_removed_.store(true);
-                break;
-            }
-
-            // Transient read error — output silence and skip sector
-            int silence_samples = count * SECTOR_SAMPLES * 2;
-            std::vector<int16_t> silence(silence_samples, 0);
-            ringWrite(silence.data(), silence_samples);
-            current_lba_.store(lba + count);
-            port::sleepMs(50);  // brief back-off before retry
+        const int got = readSectors(lba, count, buf.data());
+        if (got > 0) {
+            // A drive can answer with less than it was asked for. What came is heard, and
+            // the next read asks for the rest.
+            dead = 0;
+            if (lba + (uint32_t)got >= careful) begun = true;      // a damaged start is read with care to the end of its block
+            ringWrite(reinterpret_cast<const int16_t*>(buf.data()), got * SECTOR_SAMPLES * 2);
+            current_lba_.store(lba + (uint32_t)got);
             continue;
         }
 
-        consecutive_errors = 0;
-        int samples = count * SECTOR_SAMPLES * 2;
-        ringWrite(reinterpret_cast<const int16_t*>(buf.data()), samples);
-        current_lba_.store(lba + count);
+        const bool media_ok = dev_ && dev_->mediaPresent();
+        // Again, sector by sector: one bad place does not cost the sectors around it. Only
+        // while there is something to hear, or before anything is: a wait that nobody hears.
+        const bool time = !begun || ringAvailable() >= PATIENCE;
+        if (media_ok && lba >= careful && time) {
+            careful = lba + (uint32_t)count;
+            port::sleepMs(50);
+            continue;
+        }
+        if (lba < careful && !time) count = (int)(careful - lba);   // no time for the rest of the block
+        dead += (uint32_t)count;
+        if (!media_ok || dead >= (uint32_t)BUF_SECTORS * 10) {
+            // Drive ejected or unreadable - hard stop
+            // Flush ring so callback outputs silence immediately
+            dropRing();
+            current_track_.store(kNoTrack);
+            playing_.store(false);
+            media_removed_.store(true);
+            break;
+        }
+
+        // Given up on: silence, and it is counted (unreadSectors), so that it can be said.
+        std::memset(buf.data(), 0, (size_t)count * SECTOR_BYTES);
+        ringWrite(reinterpret_cast<const int16_t*>(buf.data()), count * SECTOR_SAMPLES * 2);
+        unread_.fetch_add((uint32_t)count);
+        current_lba_.store(lba + (uint32_t)count);
+        port::sleepMs(50);
     }
 }
 
@@ -308,17 +323,13 @@ bool CDSource::seekTo(double seconds) {
     return true;
 }
 
-bool CDSource::readSectors(uint32_t lba, int count, uint8_t* buf) {
+int CDSource::readSectors(uint32_t lba, int count, uint8_t* buf) {
     // Plain CDDA read, no C2 (playback path). The RAW_READ_INFO shape — including
     // the Windows 2048-byte DiskOffset scale quirk — lives in the seam impl.
     const std::size_t want = (std::size_t)SECTOR_BYTES * count;
     std::size_t got = 0;
-    if (!dev_ || !dev_->readRaw(lba, (uint32_t)count, false, buf, want, got)) return false;
-    // A drive can answer with less than it was asked for. The rest of the buffer still
-    // holds the read before this one: what was not read is silence, as in a rip.
-    got &= ~(std::size_t)3;                              // whole stereo samples
-    if (got < want) std::memset(buf + got, 0, want - got);
-    return true;
+    if (!dev_ || !dev_->readRaw(lba, (uint32_t)count, false, buf, want, got)) return 0;
+    return (int)(std::min(got, want) / SECTOR_BYTES);
 }
 
 // ─── Audio callback interface ─────────────────────────────────────────────────

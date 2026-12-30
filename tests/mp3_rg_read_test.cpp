@@ -17,6 +17,7 @@
 // re-parsed), so the assert covers the exact code playback uses.
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio.h"
+#include "private_temp.h"
 #include "LocalFileSource.h"
 #include "Mp3Encoder.h"
 #include "StringUtils.h"   // utf8_to_wide (TagLib::FileName is wide on Windows)
@@ -65,6 +66,7 @@ static float readBack(const std::string& path) {
 }
 
 int main() {
+    PrivateTemp own_temp;                                    // two runs at a time do not meet
     const std::string root = (fs::temp_directory_path() / "remoct_mp3rg_test").string();
     std::error_code ec;
     fs::remove_all(root, ec);

@@ -132,6 +132,9 @@ inline std::string logDir() {
         base = std::string(h) + "/.local/state";
     else return tempDir();                    // last resort: scratch
     std::string dir = base + "/re-moct";
+    // Every parent: a new account has not even ~/.local, and nothing was ever logged there.
+    for (std::size_t i = base.find('/', 1); i != std::string::npos; i = base.find('/', i + 1))
+        ::mkdir(base.substr(0, i).c_str(), 0755);
     ::mkdir(base.c_str(), 0755);              // best-effort parents
     ::mkdir(dir.c_str(), 0755);
     return dir + "/";

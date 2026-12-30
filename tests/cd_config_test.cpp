@@ -55,7 +55,8 @@ int main() {
     CHECK(d.cd_notes[p1].artist == "Bj\xC3\xB6rk" && d.cd_notes[p1].title == "A=B # C" && d.cd_notes[p1].album.empty()
           && d.cd_notes[p1].duration_sec == 187 && d.cd_notes[p1].assumed);
     CHECK(d.cd_notes[p2].artist == "One Two" && d.cd_notes[p2].album == "The Album" && !d.cd_notes[p2].assumed);
-    const std::string once = file(); d.save(); CHECK(file() == once);
+    d.save(); const std::string once = file(); d.save(); CHECK(file() == once);
+    { DigiConfig again; again.load(); CHECK(again.playlist_paths == c.playlist_paths && again.cd_notes.size() == 2); }
 
     // Damaged lines cost their own words and nothing else.
     write("cdtrack=\ncdtrack=" + p1 + "\ncdtrack=G:CD Track 01\t1\t0\ta\tb\tc\ncdtrack=" + p2 + "\tmany\t0\ta\tb\tc\ntrack=" + p1 + "\nvolume=0.5\n");

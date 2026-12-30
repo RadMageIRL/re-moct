@@ -12,10 +12,14 @@
 // cannot repeat that. The test targets are built as part of the gate rather than
 // assumed to be fine.
 #include "LibraryIndex.h"
+#include "SaveLock.h"
 
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <iterator>
+#include <set>
+#include <sstream>
 #include <algorithm>
 #include <filesystem>
 #include <system_error>
@@ -24,6 +28,10 @@
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
+#else
+#  include <fcntl.h>
+#  include <sys/file.h>
+#  include <unistd.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -288,9 +296,58 @@ std::string DigiConfig::playlistSignature(const std::vector<std::string>& paths)
     return hex;
 }
 
+namespace {
+
+#ifdef _WIN32
+// Somebody has the file open for a moment: another player, a virus scanner, a backup.
+bool busyFile() {
+    const DWORD e = GetLastError();
+    return e == ERROR_SHARING_VIOLATION || e == ERROR_ACCESS_DENIED || e == ERROR_LOCK_VIOLATION;
+}
+constexpr int BUSY_TRIES = 100;                          // of 10 ms
+#endif
+
+std::string readAll(const std::string& path) {
+#ifdef _WIN32
+    // Opened so that it does not stand in the way of a player that replaces the file.
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int i = 0; i < BUSY_TRIES; ++i) {
+        h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE || !busyFile()) break;
+        Sleep(10);
+    }
+    std::string all;
+    if (h == INVALID_HANDLE_VALUE) return all;
+    char  buf[16384];
+    DWORD n = 0;
+    while (ReadFile(h, buf, sizeof buf, &n, nullptr) && n > 0) all.append(buf, n);
+    CloseHandle(h);
+    return all;
+#else
+    std::ifstream f(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+#endif
+}
+
+std::string revealSecret(const std::string& key, const std::string& value) {
+    if (key != "lastfm-secret" && key != "lastfm-session" && key != "lastfm-pending" &&
+        key != "lb-token" && key != "podcastindex-secret") return value;
+    return secret::unprotect(value).value_or(value);
+}
+
+} // namespace
+
 void DigiConfig::load() {
-    std::ifstream f(configPath());
-    if (!f) return;
+    std::string on_disk;
+    {
+        const SaveLock one_at_a_time(configPath() + ".lock");
+        on_disk = readAll(configPath());
+    }
+    std::istringstream f(on_disk);
+    // Whatever way this function is left: from here on changes are counted.
+    struct Begin { DigiConfig& c; const std::string& t; ~Begin() { c.merger_.begin(t, c.text()); } } begin { *this, on_disk };
+    if (on_disk.empty()) return;
     playlist_paths.clear();
     playlist_sig.clear();
     cd_notes.clear();
@@ -318,6 +375,7 @@ void DigiConfig::load() {
         if (!val.empty() && val.back() == '\r') val.pop_back();
 
         if      (key == "last_dir")         last_dir          = val;
+        else if (key == "displaced_playlist") displaced_playlist = val;
         else if (key == "playlist_current") try { playlist_current = (std::size_t)std::stoul(val); } catch (...) {}
         else if (key == "volume")           try { volume          = std::stof(val); } catch (...) {}
         else if (key == "crossfade")        try { crossfade_secs  = std::stof(val); } catch (...) {}
@@ -562,10 +620,7 @@ void DigiConfig::load() {
     }
 }
 
-void DigiConfig::save() const {
-    const std::string dest = configPath();
-    const std::string tmp  = dest + ".tmp";
-
+std::string DigiConfig::text() const {
     // Strip line-structure-breaking control chars from a persisted value. CR/LF
     // would split one logical value across config lines on reload. Tabs are left
     // intact here (they are legal in paths and only dangerous in the station
@@ -575,15 +630,12 @@ void DigiConfig::save() const {
         return s;
     };
 
-    // Write the full config to a sibling temp file first, then atomically swap it
-    // over the real file. A crash, full disk, or power loss mid-write can only
-    // damage the temp; the live config is replaced in one step or not at all.
     {
-        std::ofstream f(tmp, std::ios::trunc);
-        if (!f) return;
+        std::ostringstream f;
         f << "# RE-MOCT configuration - auto-generated\n";
         f << "last_dir="         << nl(last_dir)     << "\n";
         f << "playlist_current=" << playlist_current << "\n";
+        if (!displaced_playlist.empty()) f << "displaced_playlist=" << nl(displaced_playlist) << "\n";
         f << "volume="           << volume           << "\n";
         f << "crossfade="        << crossfade_secs   << "\n";
         f << "repeat_mode="      << repeat_mode      << "\n";
@@ -722,6 +774,78 @@ void DigiConfig::save() const {
               << "|" << (long long)kv.second.last_played << "\n";
             ++written;
         }
+        return f.str();
+    }
+}
+
+void DigiConfig::settled() {
+    if (before_save) before_save();
+    merger_.settle(text());
+}
+
+// The list another player saved and this one is about to replace. Nobody can say which of
+// the two is wanted, so it stays as a playlist file beside the settings.
+void DigiConfig::keepDisplaced(const std::vector<std::string>& tracks) const {
+    if (tracks.empty()) return;
+    // The same list grown further goes into the same file.
+    const std::set<std::string> now(tracks.begin(), tracks.end());
+    const bool more = !displaced_file_.empty() &&
+        std::all_of(displaced_.begin(), displaced_.end(), [&](const std::string& t) { return now.count(t) > 0; });
+    std::string file = displaced_file_;
+    if (!more) {
+        char when[32] = {};
+        const std::time_t t = std::time(nullptr);
+        if (const std::tm* tm = std::localtime(&t)) std::strftime(when, sizeof when, "%Y%m%d-%H%M%S", tm);
+        const fs::path dir = fs::path(configPath()).parent_path();
+        std::error_code ec;
+        for (int i = 1; i < 100; ++i) {
+            file = (dir / ("playlist-" + std::string(when) + (i > 1 ? "-" + std::to_string(i) : "") + ".m3u8")).string();
+            if (!fs::exists(file, ec)) break;
+        }
+    }
+    std::ofstream f(file, std::ios::trunc);
+    f << "#EXTM3U\n";
+    for (const auto& t : tracks) f << t.substr(t.find('=') + 1) << "\n";
+    f.flush();
+    if (!f.good()) return;
+    displaced_ = tracks;
+    displaced_file_ = displaced_playlist = file;
+}
+
+void DigiConfig::save() const {
+    if (before_save) before_save();
+    const std::string dest = configPath();
+#ifdef _WIN32
+    const std::string tmp  = dest + "." + std::to_string(GetCurrentProcessId()) + ".tmp";
+#else
+    const std::string tmp  = dest + "." + std::to_string(::getpid()) + ".tmp";
+#endif
+    const SaveLock one_at_a_time(dest + ".lock");
+
+    std::string out = text();
+    if (merger_.begun()) {
+        const std::string on_disk = readAll(dest);
+        confmerge::Result r = merger_.merge(on_disk.empty() ? out : on_disk, out, revealSecret);
+        // A list from a version with several playlists is in a file of its own (PlaylistStore.h)
+        // and looked after there. One of an older version stands here only.
+        if (!r.kept.empty()) {
+            std::vector<std::string> paths;
+            for (const std::string& t : r.kept) paths.push_back(t.substr(t.find('=') + 1));
+            if (on_disk.find("\nplaylist_sig=" + playlistSignature(paths)) != std::string::npos) r.kept.clear();
+        }
+        keepDisplaced(r.kept);
+        if (!r.kept.empty() && !displaced_playlist.empty())
+            r.text += "displaced_playlist=" + displaced_playlist + "\n";
+        out = std::move(r.text);
+    }
+
+    // Write the full config to a sibling temp file first, then atomically swap it
+    // over the real file. A crash, full disk, or power loss mid-write can only
+    // damage the temp; the live config is replaced in one step or not at all.
+    {
+        std::ofstream f(tmp, std::ios::trunc);
+        if (!f) return;
+        f << out;
         f.flush();
         if (!f.good()) {                 // write failed - leave the live config untouched
             f.close();
@@ -735,8 +859,15 @@ void DigiConfig::save() const {
     // flushes the metadata to disk before returning. POSIX rename() already
     // replaces atomically.
 #ifdef _WIN32
-    bool ok = MoveFileExA(tmp.c_str(), dest.c_str(),
-                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    // A file that is just being read can not be replaced; a moment later it can. Without
+    // the wait the fallback below wrote over the live file piece by piece.
+    bool ok = false;
+    for (int i = 0; i < BUSY_TRIES && !ok; ++i) {
+        ok = MoveFileExA(tmp.c_str(), dest.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+        if (!ok && !busyFile()) break;
+        if (!ok) Sleep(10);
+    }
 #else
     std::error_code ec;
     fs::rename(tmp, dest, ec);
@@ -746,7 +877,8 @@ void DigiConfig::save() const {
         // Swap failed (locked target, cross-volume temp, ...). Fall back to a
         // best-effort non-atomic overwrite so settings still persist this run.
         std::error_code ec2;
-        fs::copy_file(tmp, dest, fs::copy_options::overwrite_existing, ec2);
+        ok = fs::copy_file(tmp, dest, fs::copy_options::overwrite_existing, ec2) && !ec2;
         std::error_code ec3; fs::remove(tmp, ec3);
     }
+    if (ok && merger_.begun()) merger_.wrote(out);
 }

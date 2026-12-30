@@ -9,6 +9,7 @@
 //      so a run can never touch the real remoct.conf. Pure, both matrix jobs.
 
 #include "PodcastFeed.h"
+#include "private_temp.h"
 #include "Config.h"
 
 #include <cstdio>
@@ -38,6 +39,7 @@ static PodcastEpisode makeEp(const std::string& guid, const std::string& url,
 }
 
 int main() {
+    PrivateTemp own_temp;                                    // two runs at a time do not meet
     // ── podcastEpisodeId precedence ────────────────────────────────────────
     check(podcastEpisodeId(makeEp("g1", "u1", "T", "D")) == "g1", "id: guid wins");
     check(podcastEpisodeId(makeEp("", "u1", "T", "D")) == "u1", "id: audio_url when no guid");

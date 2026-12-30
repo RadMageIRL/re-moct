@@ -267,6 +267,44 @@ static void damage() {
 
 // A folder that can not be written to: it is said once, the lists go on, and all of it is
 // written when it can be again.
+// Two players at the same lists. Neither writes over what the other one has done.
+static void twoPlayers() {
+    const std::string d = folder("two");
+    { PlaylistManager p; Playlists l(p); l.open(d); fill(p, { "/1", "/2" }); l.save(); }
+    PlaylistManager p; Playlists a(p); a.open(d);
+    PlaylistManager q; Playlists b(q); b.open(d);
+    b.save();                                             // nothing changed: nothing to keep
+    CHECK(b.takeKept().empty());
+    fill(p, { "/1", "/2", "/a" }); a.save();
+    CHECK(a.takeKept().empty());
+    // A list this player has added and not written yet: its number may be the one the kept one takes.
+    const int own = b.add("Own");
+    fill(q, { "/1", "/2", "/b" }); fill(b.rows(own), { "/own" }); b.save();
+    const std::string kept = b.takeKept();
+    CHECK(kept.find("(2)") != std::string::npos);
+    fill(q, { "/1", "/2", "/b", "/b2" }); b.save();       // its own version by now: not kept again
+    CHECK(b.takeKept().empty());
+    std::set<V> all;
+    {
+        PlaylistManager r; Playlists l(r); const auto o = l.open(d);
+        CHECK(o.problems.empty());
+        l.each([&](PlaylistManager& x) { all.insert(paths(x)); });
+        CHECK(all.count({ "/1", "/2", "/a" }) && all.count({ "/1", "/2", "/b", "/b2" }) && all.count({ "/own" }));
+    }
+    // Removed here, changed there in the meantime: what was changed stays.
+    const std::string e = folder("two-drop");
+    int two = 0;
+    { PlaylistManager x; Playlists l(x); l.open(e); fill(x, { "/1" }); two = l.add("Two"); fill(l.rows(two), { "/t" }); l.save(); }
+    PlaylistManager x; Playlists f(x); f.open(e);
+    PlaylistManager y; Playlists g(y); g.open(e);
+    fill(f.rows(two), { "/t", "/new" }); f.save();
+    CHECK(g.remove(two)); g.save();
+    CHECK(!g.takeKept().empty());
+    PlaylistManager z; Playlists l(z); l.open(e);
+    std::set<V> left; l.each([&](PlaylistManager& w) { left.insert(paths(w)); });
+    CHECK(left.count({ "/t", "/new" }) && !left.count({ "/t" }));
+}
+
 static void full() {
     const std::string d = folder("full");
     PlaylistManager p; Playlists l(p); l.open(d);
@@ -336,6 +374,7 @@ int main(int argc, char** argv) {
     shuffle();
     onDisk();
     damage();
+    twoPlayers();
     full();
     killed(argv[0]);
     fs::remove_all(fs::path(folder("end")).parent_path());

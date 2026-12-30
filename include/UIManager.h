@@ -3,6 +3,7 @@
 #include <memory>
 namespace cue { struct Album; }   // CueResolve.h; the browser holds one by pointer
 #include "InputWait.h"
+#include "PlayCount.h"
 #include "StandIn.h"
 #include "TerminalKeys.h"
 #include "TextInput.h"
@@ -337,7 +338,7 @@ private:
     // Playlist
     int pl_scroll_ = 0;
     int pl_cursor_ = 0;
-    int last_playlist_current_for_sync_ = 0;  // for move-up/down cursor fix
+    PlayCount play_count_;                    // when a listen begins, for counts and toasts
     // Queue-aware preload (XF C3), UI-thread-only mirrors for NextArm.h's
     // reconcile: the last path handed to preloadNext, and the failure latch.
     // Never read back from AudioManager - next_path_ is audio-thread-mutated.
@@ -958,6 +959,18 @@ private:
     int         rec_pulse_ = 0, rec_pulse_tick_ = 0;
     std::string rip_status_;   // shown in cmdline during/after rip
     int         rip_msg_ticks_ = 0;  // auto-clear counter
+    // The ripper speaks from its own thread. What it says is laid down here and taken over
+    // by the loop. A last word that names a problem is yellow and stays until a key is hit.
+    std::mutex        rip_said_mutex_;
+    std::string       rip_said_;
+    bool              rip_said_problem_ = false;
+    std::atomic<bool> rip_said_new_ { false };
+    std::string       rip_problem_;       // that last word
+    bool              rip_hold_ = false;
+    void takeRipWords();
+    void tellUnreadSectors();
+    void tellDisplacedPlaylist();
+    std::uint32_t cd_unread_said_ = 0, cd_unread_logged_ = 0;   // of the CD track that plays
 
     // [THEME:name] tag on the cwd line, shown on a theme switch (Ctrl+T / F8):
     // bold, then dimmed near the end, gone after ~10s. Counts ~80ms loop ticks

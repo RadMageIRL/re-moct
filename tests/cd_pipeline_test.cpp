@@ -15,8 +15,9 @@
 //   2. seekTo: ring flush + reader restart at the target LBA (75 sectors/sec)
 //   3. pause: silence out, ring NOT consumed, exact continuity on resume
 //   4. consumer stall: producer backpressure (no ring overwrite) — continuity after
-//   5. transient read error: exactly count*SECTOR_SAMPLES*2 silence samples written
-//      in-stream, LBA advanced past the bad batch (the silence-fill parity)
+//   5. read errors: asked again while there is time, so a passing one is not heard and
+//      a bad sector costs itself and not its block; what stays unread is silence of
+//      exactly its length, and it is counted
 //   6. media removal: ring flushed, hard stop, media_removed latched, silence out
 //   7. playTrack while playing: old reader joined, ring flushed, new track's data
 //   8. stop()/stopReader()/close() teardown states
@@ -24,8 +25,7 @@
 //      callback is doing at that moment: nothing of the old place comes after it,
 //      neither while the drive is slow nor from a race for the ring
 //  10. a jump back from the tail never looks like the end of the track
-//  11. a read that delivers less than asked is filled up with silence, not with what
-//      the read before it had left in the buffer
+//  11. a read that delivers less than asked: what is missing is asked for again
 //
 // HONEST LIMIT: the consumer here is a test thread pacing itself, not the real
 // 44.1kHz audio callback — real-time cadence and device interplay stay covered by
@@ -68,6 +68,7 @@ struct FakeState {                         // outlives any device CDSource disca
     // is the only readRaw caller, so plain load/sub ordering is fine).
     std::atomic<uint32_t> fail_at_lba { 0xFFFFFFFFu };
     std::atomic<int>      fail_budget { 0 };
+    std::atomic<uint32_t> bad_sector  { 0xFFFFFFFFu };   // no read that holds this one works
     std::atomic<int>      raw_calls   { 0 };
     std::atomic<bool>     saw_want_c2 { false };   // playback path must never ask for C2
     std::atomic<bool>     say_lba     { false };   // every sample is the number of its sector
@@ -89,6 +90,7 @@ public:
             st_->fail_budget.fetch_sub(1);
             return false;
         }
+        if (const uint32_t b = st_->bad_sector.load(); b >= lba && b < lba + sectors) return false;
         st_->reading.store(true);
         if (const int ms = st_->read_ms.load()) port::sleepMs(ms);
         auto* p = static_cast<int16_t*>(out);
@@ -434,23 +436,49 @@ int main() {
         CHECK(cd.currentTrack() == CDSource::kNoTrack);   // not 0: 0 is the hidden track
     }
 
-    // ── 5. Transient read error: exact silence-fill, LBA advances past batch ──
+    // ── 5. Read errors ───────────────────────────────────────────────────────
     {
-        // Batches start at T1_LBA (32) and advance 20: the batch at LBA 132 fails
-        // once -> 20 sectors of silence in-stream, data resumes at 152.
-        // F0-S1: was 182/282/302 — those were batch positions in the OLD, ATIME-
-        // based read origin. Same scenario, restated in LBA space.
+        // Batches start at T1_LBA (32) and advance 20, so one begins at 132, with 1.3 s
+        // still to be heard.
+        const Seg whole { false, (uint64_t)T1_LBA * SLOTS_PER_SECTOR, (uint64_t)LEN * SLOTS_PER_SECTOR };
+        auto play = [&](const std::vector<Seg>& want, const char* label) {
+            CHECK(cd.playTrack(1));
+            port::sleepMs(300);
+            std::vector<int16_t> v;
+            drainAll(cd, v);
+            matchStream(v, want, label);
+            CHECK(!cd.mediaRemoved());
+        };
+        // Once: asked again, and nothing is missing.
         io.st->fail_at_lba.store(132);
         io.st->fail_budget.store(1);
-        CHECK(cd.playTrack(1));
-        port::sleepMs(100);
-        std::vector<int16_t> v;
-        drainAll(cd, v);
-        matchStream(v, {
-            {false, (uint64_t)T1_LBA * SLOTS_PER_SECTOR, (uint64_t)(132 - T1_LBA) * SLOTS_PER_SECTOR},
-            {true,  0,                                   (uint64_t)20 * SLOTS_PER_SECTOR},
-            {false, (uint64_t)152 * SLOTS_PER_SECTOR, (uint64_t)(T1_LBA + LEN - 152) * SLOTS_PER_SECTOR},
-        }, "silence-fill");
+        play({ whole }, "passing-error");
+        CHECK(cd.unreadSectors() == 0);
+        // One sector for good: it alone is silence, and it is counted.
+        io.st->bad_sector.store(140);
+        play({
+            {false, (uint64_t)T1_LBA * SLOTS_PER_SECTOR, (uint64_t)(140 - T1_LBA) * SLOTS_PER_SECTOR},
+            {true,  0,                                   (uint64_t)SLOTS_PER_SECTOR},
+            {false, (uint64_t)141 * SLOTS_PER_SECTOR, (uint64_t)(T1_LBA + LEN - 141) * SLOTS_PER_SECTOR},
+        }, "bad-sector");
+        CHECK(cd.unreadSectors() == 1);
+        // The very first one: nobody hears the second attempt.
+        io.st->bad_sector.store(T1_LBA + 1);
+        play({
+            {false, (uint64_t)T1_LBA * SLOTS_PER_SECTOR, (uint64_t)SLOTS_PER_SECTOR},
+            {true,  0,                                   (uint64_t)SLOTS_PER_SECTOR},
+            {false, (uint64_t)(T1_LBA + 2) * SLOTS_PER_SECTOR, (uint64_t)(LEN - 2) * SLOTS_PER_SECTOR},
+        }, "bad-start");
+        CHECK(cd.unreadSectors() == 1);
+        // The count is that of the track.
+        io.st->bad_sector.store(0xFFFFFFFFu);
+        play({ whole }, "after-it");
+        CHECK(cd.unreadSectors() == 0);
+        // Half of a read delivered, and then the rest: not a sample is missing.
+        io.st->short_at.store(132);
+        play({ whole }, "short-read");
+        CHECK(cd.unreadSectors() == 0);
+        io.st->short_at.store(0xFFFFFFFFu);
         io.st->fail_at_lba.store(0xFFFFFFFFu);
         io.st->fail_budget.store(0);
     }
@@ -643,7 +671,7 @@ int main() {
         }
         d.stop();
 
-        // 11. Half of what was asked for. The other half is silence.
+        // 11. Half of what was asked for, with the audio callback's format of the disc.
         {
             io2.st->short_at.store(A + 20);       // the second read of the track
             CHECK(d.playTrack(1));
@@ -655,8 +683,7 @@ int main() {
             long wrong = 0;
             for (uint64_t k = 0; k < 60ull * SLOTS_PER_SECTOR && i < v.size(); ++k, ++i) {
                 const uint64_t s = k / SLOTS_PER_SECTOR;
-                const int16_t want = s >= 30 && s < 40 ? 0 : (int16_t)(A + s);
-                if (v[i] != want) ++wrong;
+                if (v[i] != (int16_t)(A + s)) ++wrong;
             }
             std::printf("short read: %ld wrong samples\n", wrong);
             CHECK(wrong == 0);

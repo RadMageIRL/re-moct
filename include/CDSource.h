@@ -148,6 +148,8 @@ public:
     // truncates to whole 1/75s sectors exactly as the old int form did).
     // Returns false when nothing is playing.
     bool seekTo(double seconds) override;
+    // Sectors of this track that the drive could not deliver. There is silence in their place.
+    uint32_t unreadSectors() const { return unread_.load(); }
     bool mediaRemoved() const { return media_removed_.load(); }
     void clearMediaRemoved()  { media_removed_.store(false); }
     bool checkMedia() {
@@ -211,6 +213,7 @@ private:
     std::atomic<bool>       paused_         { false };
     std::atomic<bool>       reader_stop_    { false };
     std::atomic<bool>       media_removed_  { false };
+    std::atomic<uint32_t>   unread_         { 0 };
     std::atomic<int>        current_track_  { kNoTrack };
     // Synthetic, never in tracks_: the TOC does not describe this audio, and
     // tracks_ IS the TOC - everything that counts a disc's tracks reads it.
@@ -244,7 +247,7 @@ private:
     std::thread             reader_thread_;
 
     void readerWorker();
-    bool readSectors(uint32_t lba, int count, uint8_t* buf);
+    int  readSectors(uint32_t lba, int count, uint8_t* buf);   // whole sectors from the first one on
 
     static int  lookupDriveOffset(const std::string& model);
 

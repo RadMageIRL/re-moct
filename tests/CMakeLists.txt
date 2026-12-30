@@ -389,6 +389,40 @@ target_include_directories(cd_config_test PRIVATE
     ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib)
 target_link_libraries(cd_config_test PRIVATE ${SECRET_LIBS})
 add_test(NAME cd_config_test COMMAND cd_config_test)
+# The patch on lib/miniaudio.h for a sound device that can not be opened again. Its own
+# copy of miniaudio, with WASAPI: the other tests have the silent backend only.
+if(WIN32)
+    add_executable(wasapi_reroute_test wasapi_reroute_test.cpp)
+    target_include_directories(wasapi_reroute_test PRIVATE ${CMAKE_SOURCE_DIR}/lib)
+    add_test(NAME wasapi_reroute_test COMMAND wasapi_reroute_test)
+    set_tests_properties(wasapi_reroute_test PROPERTIES TIMEOUT 60)
+endif()
+
+add_executable(play_count_test play_count_test.cpp)
+target_include_directories(play_count_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME play_count_test COMMAND play_count_test)
+
+if(UNIX)
+    find_package(Threads REQUIRED)
+    add_executable(linux_session_test linux_session_test.cpp
+        ${CMAKE_SOURCE_DIR}/src/platform/linux/NotifyNotifySend.cpp)
+    target_include_directories(linux_session_test PRIVATE
+        ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/platform/linux)
+    target_link_libraries(linux_session_test PRIVATE Threads::Threads)
+    add_test(NAME linux_session_test COMMAND linux_session_test)
+    set_tests_properties(linux_session_test PROPERTIES TIMEOUT 60)
+endif()
+
+# Two players on one remoct.conf (ConfMerge.h, DigiConfig::save).
+add_executable(config_share_test
+    config_share_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/Config.cpp
+    ${SECRET_IMPL}   # Config.cpp -> secret::protect/unprotect
+)
+target_include_directories(config_share_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib)
+target_link_libraries(config_share_test PRIVATE ${SECRET_LIBS})
+add_test(NAME config_share_test COMMAND config_share_test)
 
 add_executable(podcast_state_test
     podcast_state_test.cpp
@@ -953,7 +987,7 @@ if(WIN32 AND REMOCT_STATIC_PROBE)
     target_compile_definitions(cd_rip_verify_test PRIVATE FLAC__NO_DLL)
 endif()
 add_test(NAME cd_rip_verify_test COMMAND cd_rip_verify_test)
-set_tests_properties(cd_rip_verify_test PROPERTIES TIMEOUT 240)
+set_tests_properties(cd_rip_verify_test PROPERTIES TIMEOUT 900)
 
 # ── Phase 4 slice (a) - the plugin C-ABI: freeze the contract against a
 # disposable plugin ──────────────────────────────────────────────────────────

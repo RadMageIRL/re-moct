@@ -12,6 +12,7 @@
 // verbatim, so a genuine raster is unnecessary for a round-trip.
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio.h"
+#include "private_temp.h"
 
 #include "ArtEmbed.h"
 #include "ConvertJob.h"
@@ -104,6 +105,7 @@ static void writeId3RgAr(const std::string& mp3) {
 }
 
 int main() {
+    PrivateTemp own_temp;                                    // two runs at a time do not meet
     fs::path dir = fs::temp_directory_path() / "remoct_art_test";
     std::error_code ec; fs::remove_all(dir, ec); fs::create_directories(dir, ec);
     auto P = [&](const std::string& n) { return (dir / n).string(); };

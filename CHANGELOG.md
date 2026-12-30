@@ -5,7 +5,7 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.6.10] - Unreleased
+## [1.6.10] - 2026-12-30
 
 Maintenance release. Corrects keys over PuTTY, `screen` and `tmux` that triggered other shortcuts, CD
 seeking, two radio faults, and faults at the change from one track to the next.

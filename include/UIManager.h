@@ -97,6 +97,9 @@ public:
     // Raised from the WM_MOVING subclass (remoctWndProc). Flag only - a held drag
     // starves WM_TIMER completely, so the timer alone cannot repaint a move.
     void onWinguiLiveMove();
+    // Windows shuts down or signs the user out: saves what the end of the program would.
+    void onWindowsEnds();
+    std::function<void()> last_save;   // what main() writes at the end, for onWindowsEnds()
     const std::string& currentDir() const { return current_dir_; }
 #ifdef PDCURSES
     // wingui only (Alt+Enter): toggle a borderless window that fills the monitor,

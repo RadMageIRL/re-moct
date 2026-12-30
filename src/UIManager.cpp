@@ -179,6 +179,9 @@ LRESULT CALLBACK remoctWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     // RAISE A FLAG ONLY. Drawing from inside a window handler is what aborted the
     // process on the resize path - see onWinguiLiveResize for the full account.
     if (msg == WM_MOVING && g_wingui_ui) g_wingui_ui->onWinguiLiveMove();
+    // Windows shuts down: the process may be gone as soon as this returns, so the main
+    // loop does not get to end. On the thread of the interface, inside its wait for a key.
+    if (msg == WM_ENDSESSION && wp && g_wingui_ui) g_wingui_ui->onWindowsEnds();
     return CallWindowProc(g_prev_wndproc, h, msg, wp, lp);
 }
 
@@ -538,6 +541,15 @@ void UIManager::onWinguiLiveResize() {
     in_live_resize = true;
     resizeWindows();
     in_live_resize = false;
+}
+
+// In the order of the end of the program: run(), ~UIManager(), main().
+void UIManager::onWindowsEnds() {
+    PlayerPort::Guard engine_held(audio_);
+    if (!config_.attached_client) transport(engineproto::Cmd::Stop);   // closes a recording as well
+    audio_.endOfPlayer();
+    if (last_save) last_save();
+    leave::asked().store(true);
 }
 
 // Raised from the WM_MOVING subclass. Flag only - see remoctWndProc.

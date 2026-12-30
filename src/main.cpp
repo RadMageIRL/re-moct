@@ -393,6 +393,7 @@ static int runAttached() {
             std::signal(SIGSEGV, handle_sigsegv);
             leave::listen();
             Log::write("engine", "interface attached");
+            ui.last_save = [&] { config.last_dir = ui.currentDir(); config.save(); };
             ui.run();
             last_dir = ui.currentDir();
         }
@@ -677,6 +678,7 @@ int main(int argc, char* argv[]) {
             if (!started.say.empty()) ui.sayAtStart(started.say);
             g_ui    = &ui;
             if (listener) server.start(std::move(listener), core::localEndpointPath(endpoint));
+            ui.last_save      = [&] { writeSession(ui.currentDir()); };
             ui.quit_requested = [&server] { return server.shutdownRequested(); };   // remoct-x shutdown ends this player too
             integrations.start();       // after the window exists: on Windows the card belongs to it
             // Whatever ends this scope, the clock stops and forgets the UI before the

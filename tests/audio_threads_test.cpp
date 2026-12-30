@@ -5,12 +5,13 @@
 // its thread calls the callback in real time, and no sound device is opened in any build.
 //
 //   1. A prepared track that is dropped while the callback reads it is not freed before the
-//      callback has returned, and the change that the callback made meanwhile is not lost.
+//      callback has returned, and the change that the callback made meanwhile is not lost,
+//      also when another track is prepared at that moment.
 //      The callback is held inside the read, so this does not depend on luck.
 //   2. The same at the end of a crossfade, and while playback is paused in the middle of one.
 //   3. The position is that of the decoder, after reads and after seeks.
 //   4. An equalizer gain that is set while the coefficients are computed is not forgotten.
-//   5. The window of a CD's BPM is copied while the track changes (for the thread sanitizer).
+//   5. The window of a CD's BPM stays as it is while it is copied, whatever the callback does.
 //   6. Everything at once, for the thread sanitizer: many short tracks, one after the other,
 //      while the position, the bit rate and the samples are read, tracks are prepared and
 //      dropped, and gains, speed, crossfade and output change. Without the sanitizer it only
@@ -97,6 +98,12 @@ int main() {
       CHECK(!h.freed_inside.load());
       a.pollEvents(); CHECK(a.currentTrack().path == l2 && ended == 1);      // the change that was heard is the one that is shown
       CHECK(until([&] { return a.positionSec() > 0.05; })); a.stop(); }
+    // Another track is prepared at that moment: the one that is heard keeps its own title.
+    { AudioManager a; int ended = 0; a.setTrackEndCallback([&] { ++ended; }); Hold h; CHECK(a.play(s1)); prepare(a, l2, h);
+      CHECK(until([&] { return h.inside.load(); }));
+      std::thread later([&] { nap(120); h.go = true; });
+      CHECK(a.preloadNext(s3)); later.join();
+      a.pollEvents(); CHECK(a.currentTrack().path == l2 && ended == 1); CHECK(a.next_path_ == s3); a.stop(); }
 
     // ── 2. In a crossfade: at any time, and paused ──
     { AudioManager a; a.crossfade_secs = 29.95f; Hold h; CHECK(a.play(l1)); prepare(a, l2, h);
@@ -126,6 +133,16 @@ int main() {
       stop = true; audio.join(); if (wrong) std::printf("the equalizer kept an old gain %d times\n", wrong); CHECK(wrong == 0); }
 
     // ── 5. The BPM of a CD: the window is copied while the track changes ──
+    // The copy begins with the end of the last analysis. A thread stands for that one and does here what the callback can do meanwhile.
+    { AudioManager a; a.cd_bpm_buf_.assign(AudioManager::CD_BPM_FRAMES, 1.0f); a.cd_source_.current_track_ = 1; a.cd_bpm_track_ = 1; a.cd_mode_ = true; a.cd_bpm_fill_ = AudioManager::CD_BPM_FRAMES; a.cd_bpm_ready_ = true;
+      std::vector<float> o(2 * 4096); std::atomic<bool> ended { false }; bool waited = false, whole = false;
+      a.callback_count_.fetch_add(1); std::thread running([&] { nap(60); ended = true; a.callback_count_.fetch_add(1); });          // one callback is running when the copy is due
+      a.bpm_cancel_ = false; a.bpm_thread_ = std::thread([&] { until([&] { return a.bpm_cancel_.load(); }); waited = ended.load(); a.cd_bpm_reset_ = true;
+          for (int i = 0; i < 3; ++i) a.onDataCallback(o.data(), 4096); whole = a.cd_bpm_ready_.load() && a.cd_bpm_buf_[0] == 1.0f; });
+      a.pollEvents(); running.join(); CHECK(waited); CHECK(whole);
+      a.onDataCallback(o.data(), 4096); CHECK(!a.cd_bpm_ready_.load() && a.cd_bpm_buf_[0] == 0.0f);      // and the change is caught up on
+      a.stopBpmDetection(); a.cd_mode_ = false; a.cd_source_.current_track_ = CDSource::kNoTrack; }
+    // The same with the callback at its own pace, for the thread sanitizer.
     { AudioManager a; a.cd_bpm_buf_.assign(AudioManager::CD_BPM_FRAMES, 0.0f); a.cd_source_.current_track_ = 1; a.cd_mode_ = true; std::atomic<bool> stop { false }; std::atomic<int> full { 0 }, polls { 0 };
       std::thread audio([&] { std::vector<float> o(2 * 4096); int i = 0; while (!stop.load()) { a.onDataCallback(o.data(), 4096); if (a.cd_bpm_ready_.load()) { for (const int p = polls.load(); polls.load() == p && !stop.load();) {} const auto t = std::chrono::steady_clock::now() + std::chrono::microseconds(100 * (++i % 12)); while (std::chrono::steady_clock::now() < t) {} ++full; a.cd_bpm_reset_ = true; } } });
       CHECK(until([&] { ++polls; a.pollEvents(); return full.load() >= 150; }, 20000)); stop = true; audio.join(); a.stopBpmDetection(); a.cd_mode_ = false; a.cd_source_.current_track_ = CDSource::kNoTrack; }

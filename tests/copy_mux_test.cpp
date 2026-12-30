@@ -15,6 +15,7 @@
 //      pass's fields + covr (decision #1: no untagged backlog).
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio.h"
+#include "private_temp.h"
 #include "LocalFileSource.h"
 #include "StreamRecorder.h"
 #include "FrameSync.h"
@@ -50,6 +51,7 @@ static int g_fail = 0;
 #endif
 
 int main() {
+    PrivateTemp own_temp;                                    // two runs at a time do not meet
     const std::string root = (fs::temp_directory_path() / "remoct_copy_mux_test").string();
     std::error_code ec;
     fs::remove_all(root, ec);

@@ -22501,16 +22501,20 @@ static HRESULT STDMETHODCALLTYPE ma_IMMNotificationClient_OnDeviceStateChanged(m
 
             if (isPlayback) {
                 if (pThis->pDevice->wasapi.isDetachedPlayback) {
+                    if (ma_device_reroute__wasapi(pThis->pDevice, ma_device_type_playback) != MA_SUCCESS) {
+                        return S_OK;    /* RE-MOCT patch (lib/MINIAUDIO.md): upstream acde317 */ 
+                    }
                     pThis->pDevice->wasapi.isDetachedPlayback = MA_FALSE;
-                    ma_device_reroute__wasapi(pThis->pDevice, ma_device_type_playback);
                     tryRestartingDevice = MA_TRUE;
                 }
             }
 
             if (isCapture) {
                 if (pThis->pDevice->wasapi.isDetachedCapture) {
+                    if (ma_device_reroute__wasapi(pThis->pDevice, (pThis->pDevice->type == ma_device_type_loopback) ? ma_device_type_loopback : ma_device_type_capture) != MA_SUCCESS) {
+                        return S_OK;    /* RE-MOCT patch (lib/MINIAUDIO.md): upstream acde317 */
+                    }
                     pThis->pDevice->wasapi.isDetachedCapture = MA_FALSE;
-                    ma_device_reroute__wasapi(pThis->pDevice, (pThis->pDevice->type == ma_device_type_loopback) ? ma_device_type_loopback : ma_device_type_capture);
                     tryRestartingDevice = MA_TRUE;
                 }
             }
@@ -22614,7 +22618,10 @@ static HRESULT STDMETHODCALLTYPE ma_IMMNotificationClient_OnDefaultDeviceChanged
             ma_mutex_lock(&pThis->pDevice->wasapi.rerouteLock);
             {
                 if (dataFlow == ma_eRender) {
-                    ma_device_reroute__wasapi(pThis->pDevice, ma_device_type_playback);
+                    if (ma_device_reroute__wasapi(pThis->pDevice, ma_device_type_playback) != MA_SUCCESS) {
+                        ma_mutex_unlock(&pThis->pDevice->wasapi.rerouteLock);
+                        return S_OK;    /* RE-MOCT patch (lib/MINIAUDIO.md): upstream acde317 */
+                    }
 
                     if (pThis->pDevice->wasapi.isDetachedPlayback) {
                         pThis->pDevice->wasapi.isDetachedPlayback = MA_FALSE;
@@ -22628,7 +22635,10 @@ static HRESULT STDMETHODCALLTYPE ma_IMMNotificationClient_OnDefaultDeviceChanged
                     }
                 }
                 else {
-                    ma_device_reroute__wasapi(pThis->pDevice, (pThis->pDevice->type == ma_device_type_loopback) ? ma_device_type_loopback : ma_device_type_capture);
+                    if (ma_device_reroute__wasapi(pThis->pDevice, (pThis->pDevice->type == ma_device_type_loopback) ? ma_device_type_loopback : ma_device_type_capture) != MA_SUCCESS) {
+                        ma_mutex_unlock(&pThis->pDevice->wasapi.rerouteLock);
+                        return S_OK;    /* RE-MOCT patch (lib/MINIAUDIO.md): upstream acde317 */
+                    }
 
                     if (pThis->pDevice->wasapi.isDetachedCapture) {
                         pThis->pDevice->wasapi.isDetachedCapture = MA_FALSE;
@@ -24626,6 +24636,10 @@ static ma_result ma_device_start__wasapi_nolock(ma_device* pDevice)
     }
 
     if (pDevice->type == ma_device_type_capture || pDevice->type == ma_device_type_duplex || pDevice->type == ma_device_type_loopback) {
+        if (pDevice->wasapi.pAudioClientCapture == NULL || pDevice->wasapi.pCaptureClient == NULL) {
+            return MA_FAILED_TO_START_BACKEND_DEVICE;    /* RE-MOCT patch (lib/MINIAUDIO.md): upstream acde317 */
+        }
+
         hr = ma_IAudioClient_Start((ma_IAudioClient*)pDevice->wasapi.pAudioClientCapture);
         if (FAILED(hr)) {
             ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[WASAPI] Failed to start internal capture device. HRESULT = %d.", (int)hr);
@@ -24636,6 +24650,10 @@ static ma_result ma_device_start__wasapi_nolock(ma_device* pDevice)
     }
 
     if (pDevice->type == ma_device_type_playback || pDevice->type == ma_device_type_duplex) {
+        if (pDevice->wasapi.pAudioClientPlayback == NULL || pDevice->wasapi.pRenderClient == NULL) {
+            return MA_FAILED_TO_START_BACKEND_DEVICE;    /* RE-MOCT patch (lib/MINIAUDIO.md): upstream acde317 */
+        }
+
         hr = ma_IAudioClient_Start((ma_IAudioClient*)pDevice->wasapi.pAudioClientPlayback);
         if (FAILED(hr)) {
             ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[WASAPI] Failed to start internal playback device. HRESULT = %d.", (int)hr);
@@ -24676,7 +24694,15 @@ static ma_result ma_device_stop__wasapi_nolock(ma_device* pDevice)
         pDevice->wasapi.hAvrtHandle = NULL;
     }
 
-    if (pDevice->type == ma_device_type_capture || pDevice->type == ma_device_type_duplex || pDevice->type == ma_device_type_loopback) {
+    /* RE-MOCT patch (lib/MINIAUDIO.md): upstream acde317: a side whose client is gone after a failed reroute has nothing to stop. */
+    if (pDevice->wasapi.pAudioClientCapture == NULL) {
+        ma_atomic_bool32_set(&pDevice->wasapi.isStartedCapture, MA_FALSE);
+    }
+    if (pDevice->wasapi.pAudioClientPlayback == NULL) {
+        ma_atomic_bool32_set(&pDevice->wasapi.isStartedPlayback, MA_FALSE);
+    }
+
+    if ((pDevice->type == ma_device_type_capture || pDevice->type == ma_device_type_duplex || pDevice->type == ma_device_type_loopback) && pDevice->wasapi.pAudioClientCapture != NULL) {
         /* If we have a mapped buffer we need to release it. */
         if (pDevice->wasapi.pMappedBufferCapture != NULL) {
             ma_IAudioCaptureClient_ReleaseBuffer((ma_IAudioCaptureClient*)pDevice->wasapi.pCaptureClient, pDevice->wasapi.mappedBufferCaptureCap);
@@ -24701,7 +24727,7 @@ static ma_result ma_device_stop__wasapi_nolock(ma_device* pDevice)
         ma_atomic_bool32_set(&pDevice->wasapi.isStartedCapture, MA_FALSE);
     }
 
-    if (pDevice->type == ma_device_type_playback || pDevice->type == ma_device_type_duplex) {
+    if ((pDevice->type == ma_device_type_playback || pDevice->type == ma_device_type_duplex) && pDevice->wasapi.pAudioClientPlayback != NULL) {
         if (pDevice->wasapi.pMappedBufferPlayback != NULL) {
             ma_silence_pcm_frames(
                 ma_offset_pcm_frames_ptr(pDevice->wasapi.pMappedBufferPlayback, pDevice->wasapi.mappedBufferPlaybackLen, pDevice->playback.internalFormat, pDevice->playback.internalChannels),
@@ -24804,6 +24830,13 @@ static ma_result ma_device_read__wasapi(ma_device* pDevice, void* pFrames, ma_ui
 {
     ma_result result = MA_SUCCESS;
     ma_uint32 totalFramesProcessed = 0;
+
+    if (pDevice->wasapi.pCaptureClient == NULL) {    /* RE-MOCT patch (lib/MINIAUDIO.md): upstream acde317 */
+        if (pFramesRead != NULL) {
+            *pFramesRead = 0;
+        }
+        return MA_DEVICE_NOT_INITIALIZED;
+    }
 
     /*
     When reading, we need to get a buffer and process all of it before releasing it. Because the
@@ -25001,6 +25034,13 @@ static ma_result ma_device_write__wasapi(ma_device* pDevice, const void* pFrames
 {
     ma_result result = MA_SUCCESS;
     ma_uint32 totalFramesProcessed = 0;
+
+    if (pDevice->wasapi.pRenderClient == NULL) {    /* RE-MOCT patch (lib/MINIAUDIO.md): upstream acde317 */
+        if (pFramesWritten != NULL) {
+            *pFramesWritten = 0;
+        }
+        return MA_DEVICE_NOT_INITIALIZED;
+    }
 
     /* Keep writing to the device until it's stopped or we've consumed all of our input. */
     while (ma_device_get_state(pDevice) == ma_device_state_started && totalFramesProcessed < frameCount) {

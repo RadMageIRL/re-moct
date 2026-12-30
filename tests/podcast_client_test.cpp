@@ -6,6 +6,7 @@
 // setHttp(); the fake overrides it at runtime. Pure, both matrix jobs.
 
 #include "PodcastClient.h"
+#include "private_temp.h"
 #include "core/IHttp.h"
 
 #include <cstdio>
@@ -76,6 +77,7 @@ static const char* kFeed = R"(<?xml version="1.0"?>
 </rss>)";
 
 int main() {
+    PrivateTemp own_temp;                                    // two runs at a time do not meet
     FakeHttp h;
     core::setHttp(&h);
 

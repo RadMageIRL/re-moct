@@ -12,6 +12,7 @@
 // asserts the redirect took BEFORE writing - so a test run can never touch the
 // developer's real remoct.conf.
 #include "EncoderQuality.h"
+#include "private_temp.h"
 #include "Config.h"
 
 #include <cstdio>
@@ -34,6 +35,7 @@ static void check(bool cond, const char* what) {
 }
 
 int main() {
+    PrivateTemp own_temp;                                    // two runs at a time do not meet
     // ── EncoderQuality.h: the bitrate ladder cycle ─────────────────────────
     check(cycleBitrate(96000,  +1) == 128000, "cycleBitrate 96 -> 128");
     check(cycleBitrate(128000, +1) == 256000, "cycleBitrate 128 -> 256");

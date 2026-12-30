@@ -81,6 +81,9 @@ static void rule() {
     }
     CHECK(merge("toast_enabled=1\nawesome_theme=1\n", "toast_enabled=0\nawesome_theme=2\n", "toast_enabled=1\nawesome_theme=1\n", true) == "toast_enabled=0\nawesome_theme=2\n");
     CHECK(!settingsmerge::engineOwned("eq_10") && !settingsmerge::engineOwned("fav") && !settingsmerge::engineOwned("lastfm-session"));
+    // Both counted the same file: no play is lost.
+    CHECK(merge("stat=/a|3|100\n", "stat=/a|5|150\n", "stat=/a|4|200\n", false) == "stat=/a|6|200\n");
+    CHECK(merge("", "stat=/a|1|150\n", "stat=/a|2|100\n", false) == "stat=/a|3|150\n");
     CHECK(settingsmerge::entryId("stat", "stat=x") == "stat=x" && settingsmerge::entryId("stat", "stat=x|1") == "stat=x|1");      // broken lines name themselves
 }
 
@@ -149,6 +152,11 @@ static void twoHolders(const std::string& conf) {
     engine.poke(); engine.adopt(); CHECK(engine.isSavedBook("/new.m4b")); engine.setBookPos("/new.m4b", 31.5); engine.save();
     ui.poke(); ui.adopt(); CHECK(ui.bookPos("/new.m4b") == 31.5); ui.save(); CHECK(hasLine(readFile(conf), "book=/new.m4b|31.5"));
     { DigiConfig fresh; fresh.addFavTrack("/x"); CHECK(!fresh.unsaved()); }                     // it never had the file: nothing to say
+    // Every save writes the present values, whoever asks for it.
+    float now = 0.45f; engine.before_save = [&] { engine.volume = now; };
+    engine.save(); now = 0.25f; engine.save(); engine.before_save = nullptr;
+    CHECK(hasLine(readFile(conf), "volume=0.25"));
+    ui.poke(); ui.adopt();
     // A login made in the interface reaches the engine through the file; a logout too.
     ui.listenbrainz_token = "tok"; ui.lastfm_session = "ses"; ui.save();
     engine.poke(); CHECK(engine.adopt()); CHECK(engine.listenbrainz_token == "tok" && engine.lastfm_session == "ses");

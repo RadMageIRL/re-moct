@@ -16,6 +16,7 @@
 // this leg (no smoke dir there); the local gate runs it.
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio.h"
+#include "private_temp.h"
 #include "GainScan.h"
 #include "LocalFileSource.h"
 #include "FlacEncoder.h"
@@ -84,6 +85,7 @@ static float readRg(const std::string& path) {
 }
 
 int main() {
+    PrivateTemp own_temp;                                    // two runs at a time do not meet
     const std::string root = (fs::temp_directory_path() / "remoct_gain_scan_test").string();
     std::error_code ec;
     fs::remove_all(root, ec);

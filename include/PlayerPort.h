@@ -57,6 +57,7 @@ struct CdInfo {
     std::vector<std::uint32_t> data_frames;
     bool                  is_paused = false, media_removed = false;
     CDSource::OpenFail    open_fail = CDSource::OpenFail::None;
+    std::uint32_t         unread = 0;           // sectors of this track that could not be read: silence
 
     const std::vector<CDTrack>& tracks() const { return track_list; }
     const std::string& driveLetter() const     { return drive_letter; }
@@ -64,6 +65,7 @@ struct CdInfo {
     int  driveOffset() const                   { return drive_offset; }
     bool paused() const                        { return is_paused; }
     bool mediaRemoved() const                  { return media_removed; }
+    std::uint32_t unreadSectors() const        { return unread; }
     CDSource::OpenFail lastOpenFail() const    { return open_fail; }
     std::uint32_t fullLeadoutFrame() const     { return full_leadout; }
     const std::vector<std::uint32_t>& dataTrackFrames() const { return data_frames; }

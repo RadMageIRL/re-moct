@@ -81,6 +81,9 @@ public:
     bool tick();
     void save();                                              // everything, now; waits until it is on disk
     std::string takeError();                                  // once for each time that saving begins to fail
+    // Another player had changed the same list: the name under which its version was kept.
+    // It is among the lists from the next start on.
+    std::string takeKept();
 
 private:
     struct Slot {

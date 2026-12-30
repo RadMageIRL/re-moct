@@ -33,6 +33,7 @@
 // Everything here is called with the engine's lock held.
 
 #include "NowPlaying.h"
+#include "PlayCount.h"
 #include "ScrobbleRule.h"
 
 #include <chrono>
@@ -95,7 +96,8 @@ struct Notice {
         CdSwapped,                  // another disc is in the drive than the loaded one; it is the loaded one now. text: the drive
         PlaylistsNotSaved,          // the playlists could not be written to disk; it is tried again. text: why
         AtStart,                    // from before anybody was attached; told once, to the first interface that comes. text
-        Last = AtStart,   // (the highest number: a client knows none above it)
+        PlaylistKept,               // two players changed the same playlist; the other version is one more list from the next start on. text: its name
+        Last = PlaylistKept,   // (the highest number: a client knows none above it)
     };
     Kind        kind;
     std::string text;               // free for the kind's own use (TrackCounted: the title)
@@ -172,8 +174,9 @@ public:
     // is not counted, a track from the queue is not, and a row that only moved
     // (sorted, shifted by a removal) must not be. Whoever moves rows for a
     // reason that is no start says so here, at once after it.
-    void rowMoved();                    // the current row is where it is now; no play
-    void rowMovedTo(int row) { counted_row_ = row; }
+    void rowMoved() {}                  // the current row is where it is now; no play (nothing to do since PlayCount.h)
+    void rowMovedTo(int row) { if (row < 0) play_count_.otherList(); }
+    void playGoesOn(const std::string& path);      // after the CD: no new listen
     // The audiobook position: remembered while a book plays, written when it
     // stops being the thing that plays, and sought to once when it plays again.
     void flushBook();                   // write it now (at exit)
@@ -213,6 +216,7 @@ private:
     std::uint64_t                        replays_ = 0;
 
     void watchStation();
+    void watchDisc();
     void countRow();
     void followBook();
     void followEpisode();
@@ -223,7 +227,8 @@ private:
     std::chrono::steady_clock::time_point sleep_start_ {};
     bool        rec_was_on_ = false;    // a recording was running at the last look
 
-    int         counted_row_ = 0;       // the row the last look saw (the play-count trigger)
+    PlayCount   play_count_;            // when a listen begins
+    std::uint32_t unread_seen_ = 0, unread_logged_ = 0;      // sectors of the CD track that could not be read
     std::string book_path_;             // the audiobook that plays ("" when none)
     double      book_pos_ = 0.0, book_dur_ = 0.0;
     bool        book_resume_pending_ = false;

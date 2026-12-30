@@ -69,15 +69,22 @@ struct Loaded {
     std::vector<List> lists;            // in their order
     Index             index;            // of the lists that are there
     std::vector<int>  damaged;          // of the lists: to be written anew
+    std::map<std::string, std::string> texts;   // each file of a list as it was read, for Writer::known
     int               highest = 0;      // the highest number in use, also by files that were not read
     std::vector<std::string> problems;  // in words, for the log
 };
 Loaded load(const std::string& dir);
 
 // Writes on a thread of its own: a slow disk holds up neither the screen nor the music.
+//
+// Two players can have the same lists. Before a list is replaced or removed, its file is
+// compared with what this player last read or wrote there. If somebody else has changed its
+// name or its rows since, that version is kept as one more list, "<name> (2)".
 class Writer {
 public:
     ~Writer();
+    void known(std::map<std::string, std::string> texts);        // before the first put
+    std::vector<std::string> kept();                             // the names of such lists since the last call
     void put(const std::string& path, std::string content);      // what waits for the same file is replaced
     void drop(const std::string& path);                          // remove the file
     void flush();                                                // until nothing waits
@@ -87,10 +94,14 @@ private:
     struct Op { std::string path, content; bool drop = false; };
     void run();
     void add(Op op);
+    bool keepOther(const Op& op);                                // false: the file could not be kept, leave it alone
     std::mutex              m_;
     std::condition_variable wake_, idle_;
     std::deque<Op>          ops_;
     std::map<std::string, std::string> failed_;
+    std::map<std::string, std::string> known_;                   // file: its text as this player knows it
+    std::map<std::string, std::string> other_;                   // file: where the other version of it went
+    std::vector<std::string>           kept_;
     bool                    busy_ = false, end_ = false;
     std::thread             thread_;
 };

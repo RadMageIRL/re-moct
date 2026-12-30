@@ -118,7 +118,7 @@ inline CdInfo LocalPlayer::cdInfo(const AudioManager& a) {
     i.track_list = s.tracks();          i.drive_letter = s.driveLetter();
     i.drive_model = s.driveModel();     i.drive_offset = s.driveOffset();
     i.offset_known = s.driveOffsetKnown();
-    i.full_leadout = s.fullLeadoutFrame(); i.data_frames = s.dataTrackFrames();
+    i.full_leadout = s.fullLeadoutFrame(); i.data_frames = s.dataTrackFrames(); i.unread = s.unreadSectors();
     i.is_paused = s.paused();           i.media_removed = s.mediaRemoved();
     i.open_fail = s.lastOpenFail();
     return i;

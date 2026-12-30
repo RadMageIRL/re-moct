@@ -44,7 +44,7 @@ template <class V, class S> void streamInfo(V& v, S& i) {
 template <class V, class S> void recorder(V& v, S& r) { v("on", r.on); v("cut", r.cut_index); v("ads", r.ads); v("done", r.finished); v("err", r.error); }
 template <class V, class S> void cdTrack(V& v, S& t) { v("n", t.number); v("start", t.start_frame); v("len", t.length_lba); v("dur", t.duration_sec); }
 template <class V, class S> void drive(V& v, S& c) {
-    v("letter", c.drive_letter); v("model", c.drive_model); v("offset", c.drive_offset); v("known", c.offset_known); v("leadout", c.full_leadout);
+    v("letter", c.drive_letter); v("model", c.drive_model); v("offset", c.drive_offset); v("known", c.offset_known); v("leadout", c.full_leadout); v("unread", c.unread);
     v("data", c.data_frames); v("paused", c.is_paused); v("removed", c.media_removed); v("fail", c.open_fail);
     v.list("tracks", c.track_list, [](auto& w, auto& t) { cdTrack(w, t); });
 }

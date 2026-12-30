@@ -38,6 +38,7 @@
 #include "Config.h"
 #include "CueResolve.h"     // cue sheets: the album a .cue row opens, and what a virtual track path means
 #include "LrcData.h"
+#include "Leave.h"
 #include "Toast.h"
 // IHeartDeepLog moved into the streaming plugin (slice c) - the host no longer
 // includes it. Ctrl+A toggles it across the ABI via audio_.setDeepLog().
@@ -173,6 +174,8 @@ void winguiPaintTickTrampoline() { if (g_wingui_ui) g_wingui_ui->onWinguiPaintTi
 // The previous proc is always called - this observes, it does not intercept.
 WNDPROC g_prev_wndproc = nullptr;
 LRESULT CALLBACK remoctWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    // Ctrl+C: the port calls exit() on the spot. As the X instead, see Leave.h.
+    if (msg == WM_CHAR && wp == 3) { msg = WM_CLOSE; wp = 0; lp = 0; }
     // RAISE A FLAG ONLY. Drawing from inside a window handler is what aborted the
     // process on the resize path - see onWinguiLiveResize for the full account.
     if (msg == WM_MOVING && g_wingui_ui) g_wingui_ui->onWinguiLiveMove();
@@ -337,6 +340,7 @@ UIManager::UIManager(PlayerPort& player, DigiConfig& config,
     // the RE-MOCT caption. Colour / transparent-bg parity (PDC_ORIGINAL_COLORS
     // vs use_default_colors) is tuned on the Task-4 visual re-probe, not here.
     PDC_set_title(REMOCT_WINDOW_TITLE);
+    PDC_set_function_key(FUNCTION_KEY_SHUT_DOWN, leave::WINDOW_CLOSED);   // the X: Leave.h
     applyOsTitleBarTheme();   // dark/light window chrome to match the OS
     // Hide wingui's "Font" menu bar (a light Win32 menu that ignores the dark
     // title bar; the font is config-driven now) via wingui's OWN toggle rather
@@ -470,6 +474,10 @@ UIManager::~UIManager() {
     if (podcast_dl_thread_.joinable()) podcast_dl_thread_.join();
     if (podcast_art_thread_.joinable()) podcast_art_thread_.join();      // art fetch is bounded by bytesByUrl's timeout
     if (podcast_chap_thread_.joinable()) podcast_chap_thread_.join();    // chapters fetch is bounded by its 15s timeout
+    // The cover picker's list and preview, and the cover chosen for a rip.
+    if (rip_art_thread_.joinable())   rip_art_thread_.join();
+    if (art_index_thread_.joinable()) art_index_thread_.join();
+    if (art_thumb_thread_.joinable()) art_thumb_thread_.join();
     if (mb_search_win_) { delwin(mb_search_win_); mb_search_win_ = nullptr; }
     if (mb_pick_win_)   { delwin(mb_pick_win_);   mb_pick_win_   = nullptr; }
 #ifdef PDCURSES
@@ -1706,7 +1714,8 @@ void UIManager::settingsAdopted() {
 
 int UIManager::readKey() {
 #ifdef PDCURSES
-    const int ch = keyOrWake(input_wait_, kTickMs, ERR, [] { return getch(); });
+    int ch = keyOrWake(input_wait_, kTickMs, ERR, [] { return getch(); });
+    if (ch == leave::WINDOW_CLOSED) { leave::asked().store(true); ch = ERR; }   // whatever is open: no dialog gets to see it
 #else
     const auto next = [](int ms) { timeout(ms); const int c = getch(); timeout(0); return c; };
     const int ch = keyOrWake(input_wait_, kTickMs, ERR, [&] { return term_keys_.read(next, ERR); });
@@ -1733,7 +1742,6 @@ void UIManager::run() {
         }
     }
     const uint32_t run_started = port::tickMs();
-    audio_.rowMoved();    // the restored row is no start
     // Directory watch - poll every ~2s for changes
     constexpr int DIR_POLL_INTERVAL = 25;
     try { dir_mtime_ = fs::last_write_time(current_dir_); } catch (...) {}
@@ -2002,7 +2010,9 @@ void UIManager::run() {
                 }
             }
         }
-        if (!rip_status_.empty() && !cd_ripper_.isActive()) {
+        takeRipWords();
+        tellUnreadSectors();
+        if (!rip_status_.empty() && !rip_hold_ && !cd_ripper_.isActive()) {
             // Post-completion linger only (this branch runs after !isActive; per-track
             // statuses during an active rip are held by the else-if below and never
             // expire here). ~5s to match podcast-download completion. This line is
@@ -2066,6 +2076,9 @@ void UIManager::run() {
         }
         // Told to end from outside (remoct-x shutdown): as Ctrl+Q and yes.
         if (quit_requested && quit_requested()) { transport(engineproto::Cmd::Stop); running_ = false; }
+        // By the system: the X of the window, Ctrl+C, a closed terminal, a shutdown (Leave.h).
+        // An engine this interface is only attached to goes on.
+        if (leave::asked().load()) { if (!config_.attached_client) transport(engineproto::Cmd::Stop); running_ = false; }
         // The engine this interface is attached to is gone. The program says why.
         if (!audio_.alive()) running_ = false;
         if (on_pass) on_pass();
@@ -4102,7 +4115,7 @@ static std::string fileTypeTag(const std::string& path_in) {
     if (ext == "AIF") ext = "AIFF";
     if (ext == "MP4") ext = "M4A";
     static const char* known[] = { "FLAC", "MP3", "OGG", "OPUS", "WAV",
-                                   "AIFF", "M4A", "M4B", "WMA", "AAC", "WV" };
+                                   "AIFF", "M4A", "M4B", "AAC", "WV" };
     for (const char* k : known)
         if (ext == k) return ext;
     return "";   // unknown extension: no tag (safer than guessing)
@@ -6527,9 +6540,11 @@ void UIManager::drawCmdLine() {
                      || rip_status_.find("failed") != std::string::npos
                      || rip_status_.find("cancelled") != std::string::npos);
         (void)is_err;
-        wattron(win_cmdline_, COLOR_PAIR(CP_STATUS_OK) | (is_done ? A_BOLD : 0));
+        const bool  problem = !rip_problem_.empty() && rip_status_ == rip_problem_;
+        const short pair    = problem ? CP_MODE : CP_STATUS_OK;
+        wattron(win_cmdline_, COLOR_PAIR(pair) | (is_done || problem ? A_BOLD : 0));
         mvwaddnstr(win_cmdline_, 0, 1, rip_status_.c_str(), screen_cols_ - 2);
-        wattroff(win_cmdline_, COLOR_PAIR(CP_STATUS_OK) | (is_done ? A_BOLD : 0));
+        wattroff(win_cmdline_, COLOR_PAIR(pair) | (is_done || problem ? A_BOLD : 0));
         wnoutrefresh(win_cmdline_);
         return;
     }
@@ -6708,6 +6723,12 @@ void UIManager::drainEngineNotices() {
                 showTrackToast("The playlists could not be saved", n.text, "");
                 break;
             case services::Notice::Kind::AtStart: sayAtStart(n.text); break;
+            case services::Notice::Kind::PlaylistKept:
+                status_msg_        = foldForDisplay("Playlist changed by two players, the other version is there from the next start: " + n.text);
+                status_msg_ticks_  = 0;
+                status_msg_yellow_ = true;
+                redraw_needed_.store(true);
+                break;
             case services::Notice::Kind::SleepTimerFired:
             case services::Notice::Kind::PlaylistLoaded:
                 redraw_needed_.store(true);
@@ -6938,7 +6959,31 @@ void UIManager::handleTagEditInput(int ch) {
     redraw_needed_.store(true);
 }
 
+void UIManager::takeRipWords() {
+    if (!rip_said_new_.exchange(false)) return;
+    std::lock_guard<std::mutex> lk(rip_said_mutex_);
+    rip_status_    = rip_said_;
+    rip_msg_ticks_ = 0;
+    rip_hold_      = rip_said_problem_;
+    rip_problem_   = rip_said_problem_ ? rip_said_ : std::string();
+    redraw_needed_.store(true);
+}
+
+// Where the disc that plays could not be read there is silence. That is said once for each
+// track; the engine writes it down (PlaybackServices::watchDisc).
+void UIManager::tellUnreadSectors() {
+    const std::uint32_t n = audio_.cdMode() ? audio_.cdSource().unreadSectors() : 0;
+    const bool first = n > 0 && (cd_unread_said_ == 0 || n < cd_unread_said_);
+    cd_unread_said_ = n;
+    if (!first) return;
+    status_msg_        = "CD track " + std::to_string(audio_.cdCurrentTrack()) + ": some of it can not be read, silence instead";
+    status_msg_ticks_  = 0;
+    status_msg_yellow_ = true;
+    redraw_needed_.store(true);
+}
+
 void UIManager::handleInput(int ch) {
+    rip_hold_ = false;             // somebody is here and has seen it
     // slice 6: overlay input is common. The RipConfirm modal (^Y) is live on Linux;
     // both MB modals are live on Linux now (^F is no longer gated).
     if (ui_overlay_ == UIOverlay::MBSearch) { handleMBSearchInput(ch); return; }
@@ -7391,9 +7436,8 @@ void UIManager::handleInput(int ch) {
         if (!cd_ripper_.isActive()) { audio_.quietReader(cd.drive); rip_told_ = true; }
         cd_ripper_.start({ cd.drive, cd.model, cd.read_offset, cd.leadout_frame, cd.data_frames }, tracks, out_dir, rel, chosen, std::move(opt),
             [this](const RipProgress& p) {
-                rip_status_ = p.status_msg;
-                rip_msg_ticks_ = 0;
-                redraw_needed_.store(true);
+                { std::lock_guard<std::mutex> lk(rip_said_mutex_); rip_said_ = p.status_msg; rip_said_problem_ = p.problem; }
+                rip_said_new_.store(true);
             }, sel.toc_indices, sel.htoa, disc_override);
         cd_sel_.clear();   // consumed, mirroring how marked_ is cleared after a convert
         return;
@@ -8202,7 +8246,6 @@ void UIManager::handleInput(int ch) {
             config_.save();
             if (config_.follow_playing) {   // snap to the playing row now, not next track change
                 if (auto row = nowPlayingRow()) pl_cursor_ = (int)*row;
-                audio_.rowMoved();  // keep the sync marker coherent
             }
             redraw_needed_.store(true);
             showTrackToast(config_.follow_playing ? "Follow playing: ON"

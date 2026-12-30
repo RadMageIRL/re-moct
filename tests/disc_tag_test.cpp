@@ -25,6 +25,7 @@
 // next real rip. Named here so nobody reads a green bar as more than it is.
 
 #include "DiscTag.h"
+#include "private_temp.h"
 #include "EncoderFactory.h"
 #include "LibraryScanner.h"
 #include "RipFormats.h"
@@ -224,6 +225,7 @@ static int discNoFor(const std::vector<std::pair<std::string,int>>& v,
 }
 
 int main() {
+    PrivateTemp own_temp;                                    // two runs at a time do not meet
     fs::path root = fs::temp_directory_path() / "remoct_disc_tag_test";
     std::error_code ec; fs::remove_all(root, ec);
 

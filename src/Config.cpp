@@ -329,12 +329,39 @@ private:
     bool held_ = false;
 };
 
+#ifdef _WIN32
+// Somebody has the file open for a moment: another process, a virus scanner, a backup.
+bool busyFile() {
+    const DWORD e = GetLastError();
+    return e == ERROR_SHARING_VIOLATION || e == ERROR_ACCESS_DENIED || e == ERROR_LOCK_VIOLATION;
+}
+constexpr int BUSY_TRIES = 100;                          // of 10 ms
+#endif
+
 bool readWhole(const std::string& file, std::string& out) {
+#ifdef _WIN32
+    // Opened so that it does not stand in the way of a process that replaces the file.
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int i = 0; i < BUSY_TRIES; ++i) {
+        h = CreateFileA(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE || !busyFile()) break;
+        Sleep(10);
+    }
+    if (h == INVALID_HANDLE_VALUE) return false;
+    out.clear();
+    char  buf[16384];
+    DWORD n = 0;
+    while (ReadFile(h, buf, sizeof buf, &n, nullptr) && n > 0) out.append(buf, n);
+    CloseHandle(h);
+    return true;
+#else
     std::ifstream f(file, std::ios::binary);
     if (!f) return false;
     std::ostringstream o; o << f.rdbuf();
     out = o.str();
     return true;
+#endif
 }
 } // namespace
 std::string DigiConfig::playlistSignature(const std::vector<std::string>& paths) {
@@ -817,8 +844,13 @@ std::string DigiConfig::serialize() const {
 }
 
 void DigiConfig::save() const {
+    if (before_save) before_save();
     const std::string dest = configPath();
-    const std::string tmp  = dest + ".tmp";
+#ifdef _WIN32
+    const std::string tmp  = dest + "." + std::to_string(GetCurrentProcessId()) + ".tmp";
+#else
+    const std::string tmp  = dest + "." + std::to_string(::getpid()) + ".tmp";
+#endif
     SettingsLock lock(dest);
 
     // Did somebody else write since this process last read or wrote the file?
@@ -850,8 +882,15 @@ void DigiConfig::save() const {
     // flushes the metadata to disk before returning. POSIX rename() already
     // replaces atomically.
 #ifdef _WIN32
-    bool ok = MoveFileExA(tmp.c_str(), dest.c_str(),
-                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    // A file that is just being read can not be replaced; a moment later it can. Without
+    // the wait the fallback below wrote over the live file piece by piece.
+    bool ok = false;
+    for (int i = 0; i < BUSY_TRIES && !ok; ++i) {
+        ok = MoveFileExA(tmp.c_str(), dest.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+        if (!ok && !busyFile()) break;
+        if (!ok) Sleep(10);
+    }
 #else
     std::error_code ec;
     fs::rename(tmp, dest, ec);

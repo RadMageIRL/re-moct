@@ -5,6 +5,7 @@
 #include <iosfwd>
 #include <atomic>
 #include "CdIdentity.h"
+#include <functional>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -292,6 +293,9 @@ struct DigiConfig {
     // file goes in, what another process of this user wrote meanwhile stays
     // (SettingsMerge.h). When nobody else wrote, the file is written whole, as it
     // always was. Under a lock that every process takes.
+    // Copies what lives outside this struct (volume, playlist, ...) into it. Called before
+    // each save, so that no save writes the values of the start over the present ones.
+    std::function<void()> before_save;
     void save() const;
 
     // ── More than one process (experimental-detachengine, step F2c) ─────────

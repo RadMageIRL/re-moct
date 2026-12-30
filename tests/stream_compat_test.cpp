@@ -19,6 +19,7 @@ static bool about(double a, double b, double by) { return std::fabs(a - b) <= by
 // What a listener hears, up to three times as fast as real time, until nothing comes for a while.
 struct Heard {
     std::vector<float> v; int gaps = 0;
+    uint32_t late = 0;         // the longest a pause of 1 or 2 ms took: the computer had no time for this program
     double secs() const { return (double)v.size() / 2 / 44100; }
     double pitch(double from, double to, int c = 0) const { const size_t a = (size_t)(from * 44100), b = std::min((size_t)(to * 44100), v.size() / 2); return b > a ? fx::pitch(v.data() + a * 2 + c, b - a, 2, 44100) : 0; }
     double level(double from, double to, int c = 0) const { double s = 0; size_t n = 0; for (size_t i = (size_t)(from * 44100); i < (size_t)(to * 44100) && i * 2 < v.size(); ++i, ++n) s += (double)v[i * 2 + (size_t)c] * v[i * 2 + (size_t)c]; return n ? std::sqrt(s / (double)n) : 0; }
@@ -26,10 +27,11 @@ struct Heard {
 // The first sound may take longer than a pause: see stream_formats_test.cpp.
 static Heard listen(StreamSource& s, double most = 1e9, int idle_ms = 2500) {
     Heard h; float x[512]; uint32_t last = port::tickMs(), t0 = last; double ahead = 0; bool was = false;
+    auto pause = [&](int ms) { const uint32_t t = port::tickMs(); port::sleepMs(ms); h.late = std::max(h.late, port::tickMs() - t); };
     while (h.secs() < most && port::tickMs() - last < (uint32_t)(h.v.empty() ? std::max(idle_ms, 15000) : idle_ms)) {
-        if (!s.isPrebuffered()) { if (was) ++h.gaps; was = false; s.readFrames(x, 0); port::sleepMs(2); t0 = port::tickMs(); ahead = 0; continue; }
+        if (!s.isPrebuffered()) { if (was) ++h.gaps; was = false; s.readFrames(x, 0); pause(2); t0 = port::tickMs(); ahead = 0; continue; }
         was = true; s.readFrames(x, 256); if (!s.isPrebuffered()) { ++h.gaps; was = false; }
-        h.v.insert(h.v.end(), x, x + 512); last = port::tickMs(); ahead += 256 / 44.1 / 3; while (ahead > port::tickMs() - t0) port::sleepMs(1);
+        h.v.insert(h.v.end(), x, x + 512); last = port::tickMs(); ahead += 256 / 44.1 / 3; while (ahead > port::tickMs() - t0) pause(1);
     }
     return h;
 }
@@ -85,7 +87,7 @@ int main(int argc, char** argv) {
     auto play = [&](Site& o, const char* url = kUrl, int idle = 2500, double most = 1e9) { StreamSource s(o); g_s = &s; Heard h; if (s.open(url)) h = listen(s, most, idle); const std::string e = s.lastError(); s.close(); g_s = nullptr; std::printf("    %.2f s, %d gaps, pieces %s, \"%s\"\n", h.secs(), h.gaps, order(h).c_str(), e.c_str()); return std::make_pair(h, e); };
     const std::string all = "0 1 2 3 4 5 6 7 8 9 10 11"; const double whole = kPieces * kPiece;
     struct Whole { const char* name; long seq; const char* tags; }; for (const Whole& w : {Whole{"from number 0", 0, "#EXT-X-PLAYLIST-TYPE:VOD\n"}, Whole{"from number 1, and no type", 1, ""}, Whole{"no number at all", -2, ""}, Whole{"an event that is over", 0, "#EXT-X-PLAYLIST-TYPE:EVENT\n"}}) if (on(std::string("recording: played from its start, ") + w.name)) {
-        Site o; o.f = [&](const std::string& n, int) { return n == "i.m3u8" ? ok(list(0, kPieces, true, w.seq, w.tags)) : piece(n); }; const auto [h, e] = play(o); CHECK(about(h.secs(), whole, 0.1) && order(h) == all && h.gaps <= 1); CHECK(e == "the stream has ended"); for (int i = 0; i < kPieces; ++i) CHECK(o.count("p" + std::to_string(i)) == 1); }
+        Site o; o.f = [&](const std::string& n, int) { return n == "i.m3u8" ? ok(list(0, kPieces, true, w.seq, w.tags)) : piece(n); }; const auto [h, e] = play(o); CHECK(about(h.secs(), whole, 0.1) && order(h) == all); if (h.gaps > 1) { std::printf("    %d gaps, the longest pause took %u ms\n", h.gaps, (unsigned)h.late); CHECK(h.late > 200); } CHECK(e == "the stream has ended"); for (int i = 0; i < kPieces; ++i) CHECK(o.count("p" + std::to_string(i)) == 1); }
     if (on("recording: an end tag alone does not make one, the last window of a station")) { Site o; o.f = [&](const std::string& n, int) { return n == "i.m3u8" ? ok(list(0, kPieces, true, 2869011)) : n == "p11" ? piece(n) : n[0] == 'p' ? Site::Answer{403, {}} : Site::Answer{}; }; const auto [h, e] = play(o); CHECK(about(h.secs(), kPiece, 0.1) && order(h) == "11"); CHECK(o.count("p0") == 0 && o.count("p9") == 0); }
     if (on("recording: a station that ends while it plays is still a station")) { Site o; o.f = [&](const std::string& n, int k) { return n == "i.m3u8" ? ok(k < 2 ? list(0, 6, false) : list(0, 9, true)) : piece(n); }; const auto [h, e] = play(o, kUrl, 4000); CHECK(order(h) == "4 5 6 7 8" && o.count("p0") == 0); CHECK(e == "the stream has ended"); }
     if (on("recording: a live list and a growing one start near the end")) for (const char* tag : {"", "#EXT-X-PLAYLIST-TYPE:EVENT\n"}) { Site o; o.f = [&](const std::string& n, int k) { return n == "i.m3u8" ? ok(list(0, std::min(kPieces, 6 + k), false, 0, tag)) : piece(n); }; const auto [h, e] = play(o, kUrl, 3000, 4); CHECK(order(h).rfind("5 6 7", 0) == 0 || order(h).rfind("6 7 8", 0) == 0); CHECK(o.count("p0") == 0); }

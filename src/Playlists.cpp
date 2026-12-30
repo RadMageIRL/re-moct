@@ -170,6 +170,7 @@ Playlists::Opened Playlists::open(const std::string& dir) {
     plstore::Loaded l = plstore::load(dir);
     dir_    = dir;
     writer_ = std::make_unique<plstore::Writer>();
+    writer_->known(l.texts);
     out.problems = l.problems;
     out.shown    = shown_;
     for (const std::string& p : l.problems) Log::writef("lists", "%s", p.c_str());
@@ -273,6 +274,15 @@ void Playlists::save() {
     writer_->flush();
     if (const auto failed = writer_->failed(); !failed.empty())
         for (const auto& f : failed) Log::writef("lists", "not saved: %s: %s", f.first.c_str(), f.second.c_str());
+}
+
+std::string Playlists::takeKept() {
+    std::string names;
+    if (writer_) for (const std::string& n : writer_->kept()) {
+        Log::writef("lists", "changed by two players, the other version is kept: %s", n.c_str());
+        names += (names.empty() ? "" : ", ") + n;
+    }
+    return names;
 }
 
 std::string Playlists::takeError() {

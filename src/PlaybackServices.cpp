@@ -15,7 +15,7 @@
 #include <utility>
 
 PlaybackServices::PlaybackServices(AudioManager& audio, PlaylistManager& playlist)
-    : audio_(audio), playlist_(playlist), counted_row_((int)playlist.current()) {}
+    : audio_(audio), playlist_(playlist) {}
 
 void PlaybackServices::setDiscTitles(std::map<int, nowplaying::DiscTrack> titles, bool assumed) {
     disc_titles_  = std::move(titles);
@@ -77,7 +77,7 @@ nowplaying::Facts PlaybackServices::facts() const {
     return f;
 }
 
-void PlaybackServices::rowMoved() { counted_row_ = (int)playlist_.current(); }
+void PlaybackServices::playGoesOn(const std::string& path) { play_count_.goesOn(path, audio_.playGeneration(), (int)playlist_.current()); }
 
 void PlaybackServices::notice(services::Notice n) {
     if (notices_.size() >= 64) notices_.erase(notices_.begin());    // nobody is listening: keep the newest
@@ -88,18 +88,13 @@ void PlaybackServices::notice(services::Notice n) {
 // The play count. These are the lines that stood at the end of the UI loop,
 // with the toast that followed them turned into a notice.
 void PlaybackServices::countRow() {
-    const int cur = (int)playlist_.current();
-    if (cur == counted_row_) return;
-    counted_row_ = cur;
-    // Not for a station: a station is not reflected in currentTrack() (it still
-    // holds the last file), so counting here would count the stale file again.
-    const bool curIsStream = (cur >= 0 && (std::size_t)cur < playlist_.size()
-                              && isStreamPath(playlist_.at((std::size_t)cur).path));
+    // Files only: a station or a disc leaves the last file standing in currentTrack().
     const auto& track = audio_.currentTrack();
-    if (!curIsStream && !track.path.empty()) {
-        store_->recordPlay(track.path);
-        notice({ services::Notice::Kind::TrackCounted, track.title, track.artist, track.album });
-    }
+    const bool  file  = audio_.state() != PlaybackState::Stopped && !audio_.streamMode()
+                      && !audio_.streamConnecting() && !audio_.cdMode() && !playingEpisode();
+    if (!play_count_.begins(file, track.path, audio_.playGeneration(), (int)playlist_.current())) return;
+    store_->recordPlay(track.path);
+    notice({ services::Notice::Kind::TrackCounted, track.title, track.artist, track.album });
 }
 
 // The audiobook position. UIManager::updateBookProgress and flushBookProgress,
@@ -156,6 +151,8 @@ void PlaybackServices::followBook() {
 // A podcast episode. UIManager::playEpisodeFile set these five; the art and the
 // chapters of the episode stay with the client.
 void PlaybackServices::markEpisode(const std::string& path, const std::string& id) {
+    // The episode before this one ends here: its place is kept under its own name.
+    if (!episode_id_.empty() && episode_id_ != id) flushEpisode();
     extras_ = {};
     episode_id_   = id;
     episode_path_ = path;
@@ -277,6 +274,16 @@ void PlaybackServices::watchStation() {
         audio_.streamRecorder().onTitle(audio_.streamNowPlaying());
 }
 
+// Where the disc that plays could not be read there is silence. Written down as it grows.
+void PlaybackServices::watchDisc() {
+    const std::uint32_t n = audio_.cdMode() ? audio_.cdSource().unreadSectors() : 0;
+    if (n < unread_seen_ || n == 0) unread_logged_ = 0;
+    unread_seen_ = n;
+    if (n == 0 || (unread_logged_ > 0 && n < 2 * unread_logged_ + 1)) return;
+    Log::writef("cd", "track %d: %u unreadable sectors so far, silence instead", audio_.cdCurrentTrack(), (unsigned)n);
+    unread_logged_ = n;
+}
+
 void PlaybackServices::tick(long now) {
     // What needs no settings: the sleep timer, a station that died, the
     // recorder's titles, rows a loader read.
@@ -290,6 +297,7 @@ void PlaybackServices::tick(long now) {
         }
     }
     watchStation();
+    watchDisc();
     if (drain ? drain() : playlist_.drainPending()) notice({ services::Notice::Kind::PlaylistLoaded, "", "", "" });
 
     if (!store_) return;

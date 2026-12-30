@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -78,6 +79,20 @@ inline bool engineOwned(const std::string& key) {
     return key.size() == 4 && key.compare(0, 3, "eq_") == 0;       // eq_0 to eq_9
 }
 
+// Both counted the same file: the plays of both, and the later date.
+inline std::string addPlays(const std::string* base, const std::string& mine, const std::string& theirs) {
+    auto split = [](const std::string& l, long long& n, long long& t) {
+        const std::size_t b = l.rfind('|'), a = b == std::string::npos || b == 0 ? std::string::npos : l.rfind('|', b - 1);
+        if (a == std::string::npos) return false;
+        n = std::atoll(l.c_str() + a + 1); t = std::atoll(l.c_str() + b + 1);
+        return true;
+    };
+    long long mn = 0, mt = 0, bn = 0, bt = 0, tn = 0, tt = 0;
+    if (!split(mine, mn, mt) || !split(theirs, tn, tt)) return mine;
+    if (base) split(*base, bn, bt);
+    return mine.substr(0, mine.rfind('|', mine.rfind('|') - 1)) + "|" + std::to_string(tn + (mn > bn ? mn - bn : 0)) + "|" + std::to_string(mt > tt ? mt : tt);
+}
+
 inline std::vector<std::string> mergeList(const std::string& key, const std::vector<std::string>& base,
                                           const std::vector<std::string>& mine, const std::vector<std::string>& theirs) {
     std::unordered_map<std::string, const std::string*> b, m, t;
@@ -89,7 +104,9 @@ inline std::vector<std::string> mergeList(const std::string& key, const std::vec
         const std::string id = entryId(key, l);
         const auto ib = b.find(id), it = t.find(id);
         const bool changed = ib == b.end() || *ib->second != l;      // new here, or another value here
-        if (it != t.end())   out.push_back(changed ? l : *it->second);
+        const bool theirs_too = it != t.end() && (ib == b.end() || *ib->second != *it->second);
+        if (changed && theirs_too && key == "stat") out.push_back(addPlays(ib == b.end() ? nullptr : ib->second, l, *it->second));
+        else if (it != t.end()) out.push_back(changed ? l : *it->second);
         else if (changed)    out.push_back(l);                        // they do not have it (or took it away), and it is mine
         // else: they took it away and I did not touch it
     }

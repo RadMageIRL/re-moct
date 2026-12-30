@@ -36,6 +36,7 @@ Engine::Engine(AudioManager& audio, PlaylistManager& playlist, CdDeck::IdFn disc
     services_.drain = [this] {
         const bool changed = lists_.tick();              // and what has changed goes to disk
         if (const std::string why = lists_.takeError(); !why.empty()) services_.tell({ services::Notice::Kind::PlaylistsNotSaved, why, "", "" });
+        if (const std::string name = lists_.takeKept(); !name.empty()) services_.tell({ services::Notice::Kind::PlaylistKept, name, "", "" });
         return changed;
     };
     services_.disc_row = [this](int track) {
@@ -576,7 +577,7 @@ engineproto::Reply Engine::cd(const engineproto::Command& c) {
             if (!deck_.session().valid) { refuse("nothing waits"); break; }
             const std::string path = deck_.session().path;
             if (drives && cdid::isPath(path) && !deck_.available(path)) deck_.lookInto(drives());
-            if (deck_.resumeSession()) break;
+            if (deck_.resumeSession()) { services_.playGoesOn(path); break; }
             sayCd(deck_.lastStart(), path, r);
             if (r.result == Result::Ok) refuse("that can not be played any more");
             break;

@@ -14,6 +14,11 @@ Includes all changes from 1.7.0-dev.10. The engine keeps all playlists.
 - **Several playlists in the engine.** The playlists, the playing one and its position stay when the interface
   is detached. Each attached interface shows its own playlist, and a change appears in all of them.
 
+### Fixed
+
+- Play counts now reach attached interfaces and the settings file within a few seconds.
+- The last folder of the file browser is now kept when the engine ends.
+
 ### Notes
 
 - An engine started by x.detach.4 to x.detach.10 still works with this version, with one playlist. After it is

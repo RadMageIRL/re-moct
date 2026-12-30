@@ -258,6 +258,7 @@ struct DigiConfig {
 
     void addRecentTrack(const std::string& path);
     void recordPlay(const std::string& path);   // increment count + timestamp
+    std::uint64_t plays_counted = 0;            // since the start, not in the file: tells the engine that there is something to write
 
     // ── Stat-key normalisation (library slice 13) ────────────────────────────
     //

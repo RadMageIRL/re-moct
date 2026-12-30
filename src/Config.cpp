@@ -245,6 +245,7 @@ void DigiConfig::recordPlay(const std::string& path) {
     // NORMALISED (slice 13). Keying on the raw path is what split 17 files' counts
     // across two entries: the same file reached from the browser and from a loaded
     // .m3u produced differently-cased keys, and each accumulated separately.
+    ++plays_counted;
     auto& s = track_stats[libidx::detail::foldPathKey(path)];
     ++s.play_count;
     s.last_played = std::time(nullptr);

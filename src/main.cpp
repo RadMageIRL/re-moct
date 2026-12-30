@@ -608,16 +608,20 @@ int main(int argc, char* argv[]) {
                 return std::to_string(lists.idAt(0)) + "/" + std::to_string(first.contentRevision()) + "/" + std::to_string(first.rowsRevision()) + "/" + std::to_string(first.current()) + "/"
                      + std::to_string((int)playlist.repeatMode()) + "/" + std::to_string(playlist.shuffle()) + "/" + std::to_string((int)(audio.volume() * 100.0f + 0.5f));
             };
-            std::string written; { Engine::Guard g(engine); written = signature(); }
+            // A counted play is written within a second: an interface shows the counts from the
+            // file, and the track may be in any of the playlists.
+            std::string written; std::uint64_t plays = 0; { Engine::Guard g(engine); written = signature(); }
             auto last_write = std::chrono::steady_clock::now();
             while (!g_stop.load() && !server.shutdownRequested()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 { Engine::Guard g(engine); if (config.adopt()) Log::write("engine", "settings read again: somebody else wrote them"); }
-                if (std::chrono::steady_clock::now() - last_write < std::chrono::seconds(30)) continue;
-                last_write = std::chrono::steady_clock::now();
+                if (std::chrono::steady_clock::now() - last_write < std::chrono::seconds(1)) continue;
                 Engine::Guard g(engine);
+                const bool played = config.plays_counted != plays;
+                if (!played && std::chrono::steady_clock::now() - last_write < std::chrono::seconds(30)) continue;
+                last_write = std::chrono::steady_clock::now();
                 const std::string now = signature();
-                if (now != written) { written = now; writeSession(config.last_dir); Log::write("engine", "session written"); }
+                if (played || now != written) { written = now; plays = config.plays_counted; writeSession(config.last_dir); Log::write("engine", "session written"); }
             }
             Log::write("engine", g_stop.load() ? "told to end by the system" : "told to end by a client");
             server.stop();
@@ -628,6 +632,7 @@ int main(int argc, char* argv[]) {
                 engine.services().flushBook();       // where a book or an episode is, if one plays
                 engine.services().flushEpisode();
                 audio.stop();
+                last_dir_at_exit = config.last_dir;      // an interface may have been elsewhere since the start
             }
         } else {
             // ── Start UI ──────────────────────────────────────────────────────

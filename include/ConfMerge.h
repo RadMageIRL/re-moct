@@ -31,7 +31,7 @@ struct Doc {
 inline bool repeated(const std::string& key, char& end) {
     static const std::map<std::string, char> k = {
         {"bookmark", 0}, {"fav", 0}, {"recent", 0}, {"library_root", 0},
-        {"station", '\t'}, {"podcast", '\t'}, {"pod_ep", '\t'}, {"book", '|'}, {"stat", '|'} };
+        {"cdtrack", '\t'}, {"station", '\t'}, {"podcast", '\t'}, {"pod_ep", '\t'}, {"book", '|'}, {"stat", '|'} };
     const auto it = k.find(key);
     if (it == k.end()) return false;
     end = it->second;
@@ -111,6 +111,10 @@ public:
         auto choose = [&](const std::string& n) -> std::string {
             const std::string *m = get(mine, n), *m0 = get(mine0_, n), *d = get(disk, n), *d0 = get(disk0_, n);
             const bool other = foreign_.count(n) || !same(d, d0);
+            if (n == "playlist_sig" || n.rfind("cdtrack=", 0) == 0) {      // what is said about the tracks
+                const std::string* l = take_theirs ? d : m;
+                return l ? *l : std::string();
+            }
             if (n == "playlist_current") {
                 if (take_theirs && d) return *d;
                 if (list_mine) return m ? *m : std::string();

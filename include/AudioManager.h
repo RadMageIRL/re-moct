@@ -467,7 +467,8 @@ private:
     bool         has_selected_device_ = false;
     std::atomic<bool>     bit_perfect_pref_   { false };  // config: attempt it
     std::atomic<bool>     bit_perfect_active_ { false };  // verified, this device
-    mutable std::atomic<uint32_t> endpoint_rate_ { 0 };   // cache; 0 = not yet queried
+    mutable std::atomic<uint32_t> endpoint_rate_ { 0 };   // cache; 0 = not known
+    mutable std::atomic<int64_t>  endpoint_ask_from_ { 0 };   // steady ms: not known, and not asked again before
     int          selected_device_idx_ = -1;  // -1 = default
 
     void teardown();

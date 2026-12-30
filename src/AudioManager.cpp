@@ -358,6 +358,12 @@ std::vector<AudioManager::DeviceInfo> AudioManager::enumerateDevices() const {
 // the header for why. One context init, cached; setDevice() clears the cache.
 uint32_t AudioManager::endpointMixRate() const {
     if (uint32_t cached = endpoint_rate_.load()) return cached;
+    // Not every device says its rate, and this is called with every redraw: each time all
+    // the devices of the system would be opened and listed.
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now < endpoint_ask_from_.load()) return 0;
+    endpoint_ask_from_.store(now + 10000);
     ma_context ctx {};
     if (ma_context_init(nullptr, 0, nullptr, &ctx) != MA_SUCCESS) return 0;
     uint32_t rate = 0;
@@ -389,6 +395,7 @@ uint32_t AudioManager::endpointMixRate() const {
 void AudioManager::setDevice(const ma_device_id* id) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     endpoint_rate_.store(0);          // different endpoint, different mix rate
+    endpoint_ask_from_.store(0);
     if (id) {
         selected_device_id_  = *id;
         has_selected_device_ = true;

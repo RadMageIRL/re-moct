@@ -43,6 +43,8 @@ instances that run at the same time, and play counts.
 - On Linux, messages from `notify-send` no longer appear on the screen.
 - On Windows, an output device that disappears while no replacement can be opened no longer ends the program.
 - On Linux, messages from the ALSA sound library no longer appear on the screen. They are written to the log.
+- If the sample rate of the output device is unknown, all devices are no longer queried with every redraw of the
+  screen, but every 10 seconds at most.
 - On Linux, the log folder is created if the account has no `~/.local` folder yet.
 - `.wma` files are no longer listed as playable. RE-MOCT has no decoder for them.
 

@@ -6,6 +6,8 @@
 #endif
 #include <iostream>
 #include <stdexcept>
+#include <mutex>
+#include <set>
 #include <csignal>
 #ifdef _WIN32
 #include <io.h>        // _write - async-signal-safe stderr from handle_sigsegv
@@ -179,6 +181,13 @@ static void alsaSays(const char* file, int line, const char* function, int err, 
     va_start(ap, fmt);
     std::vsnprintf(text, sizeof text, fmt, ap);
     va_end(ap);
+    // Without a device it says the same hundred things at every try: each of them once.
+    static auto& m    = *new std::mutex;             // never destroyed: a thread may still say something at the end
+    static auto& said = *new std::set<std::string>;
+    {
+        std::lock_guard<std::mutex> lock(m);
+        if (said.size() >= 200 || !said.insert(text).second) return;
+    }
     Log::writef("alsa", "%s (%s:%d %s, %d)", text, file ? file : "", line, function ? function : "", err);
 }
 static void quietAlsa() {

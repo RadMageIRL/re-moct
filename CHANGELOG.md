@@ -5,6 +5,37 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0-dev.11] - Development, unreleased
+
+Corrects the end of the program, reports of incomplete CD rips and CD reads, two instances that run at the
+same time, and play counts.
+
+### Fixed
+
+- **Closing the window, `Ctrl+C`, a closed terminal and a shutdown end RE-MOCT as `Ctrl+Q` does.** The settings,
+  the playlist and a running recording are saved. Previously, changes of the session were lost.
+- RE-MOCT no longer ends with an error on exit after the cover picker or its preview was used.
+- **A rip reports what became of every track.** If a track could not be saved, the final message is "Rip
+  failed" with the number of saved tracks. If parts of the disc could not be read, it is "Rip finished with
+  gaps". The message stays until a key is pressed, and the rip log and `disc.json` contain the details.
+  Previously, such a rip could end with "Rip complete".
+- A rip no longer stops at a track that contains only silence, and no longer loses a track because its last
+  sector is unreadable.
+- **An incomplete read during CD playback is repeated.** Only sectors that remain unreadable are played as
+  silence, and a message and the log report them. Previously, the missing part was silent without a message.
+- **Two instances of RE-MOCT no longer overwrite each other's changes.** Settings, favorites, stations and play
+  counts of both are kept. If both changed the same playlist, the other version is kept as an additional
+  playlist, "<name> (2)", which appears at the next start.
+- Settings that are saved during a session contain the current volume, repeat, shuffle and equalizer values.
+  Previously, they contained the values from the start, which returned after a crash.
+- Play counts include the first track after the start and tracks from the queue. Changing to a CD or a station
+  no longer counts the previous file again.
+- Starting a podcast episode while another one plays keeps the position in the first one.
+- On Windows, an output device that disappears while no replacement can be opened no longer ends the program.
+- On Linux, messages from the ALSA sound library no longer appear on the screen. They are written to the log.
+- On Linux, the log folder is created if the account has no `~/.local` folder yet.
+- `.wma` files are no longer listed as playable. RE-MOCT has no decoder for them.
+
 ## [1.7.0-dev.10] - Development, unreleased
 
 Adds several playlists that are kept between sessions.

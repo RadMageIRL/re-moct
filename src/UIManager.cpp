@@ -342,7 +342,9 @@ UIManager::UIManager(PlaylistManager& playlist, Playlists& lists, AudioManager& 
     // the RE-MOCT caption. Colour / transparent-bg parity (PDC_ORIGINAL_COLORS
     // vs use_default_colors) is tuned on the Task-4 visual re-probe, not here.
     PDC_set_title("RE-MOCT");
-    PDC_set_function_key(FUNCTION_KEY_SHUT_DOWN, leave::WINDOW_CLOSED);   // the X: Leave.h
+    // The X of the window comes as this key, which no keyboard sends (Leave.h). It has to be
+    // one of the library's own: getch() takes any other number apart into the bytes of a character.
+    PDC_set_function_key(FUNCTION_KEY_SHUT_DOWN, KEY_EXIT);
     applyOsTitleBarTheme();   // dark/light window chrome to match the OS
     // Hide wingui's "Font" menu bar (a light Win32 menu that ignores the dark
     // title bar; the font is config-driven now) via wingui's OWN toggle rather
@@ -1909,7 +1911,7 @@ int  UIManager::readKey() {
     StandIn::Away a(stand_in_.get());
 #ifdef PDCURSES
     int ch = keyOrWake(input_wait_, kTickMs, ERR, [] { return getch(); });
-    if (ch == leave::WINDOW_CLOSED) { leave::asked().store(true); ch = ERR; }   // whatever is open: no dialog gets to see it
+    if (ch == KEY_EXIT) { leave::asked().store(true); ch = ERR; }   // the X of the window. Whatever is open: no dialog gets to see it
 #else
     const auto next = [](int ms) { timeout(ms); const int c = getch(); timeout(0); return c; };
     const int ch = keyOrWake(input_wait_, kTickMs, ERR, [&] { return term_keys_.read(next, ERR); });

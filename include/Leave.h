@@ -12,9 +12,6 @@ namespace leave {
 inline std::atomic<bool>& asked() { static std::atomic<bool> a { false }; return a; }
 static_assert(std::atomic<bool>::is_always_lock_free, "set in a signal handler");
 
-// What the window hands to the keyboard queue for its X. No key has this number.
-inline constexpr int WINDOW_CLOSED = 0x7ff0;
-
 #ifndef _WIN32
 // The first signal asks, a second one ends at once: also when the program hangs.
 inline void onSignal(int sig) { std::signal(sig, SIG_DFL); asked().store(true); }

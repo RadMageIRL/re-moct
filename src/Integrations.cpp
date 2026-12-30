@@ -181,21 +181,22 @@ void Integrations::followStation(const Facts& f) {
 }
 
 void Integrations::followCard(const Facts& f) {
-    auto forget = [&] {
-        if (!card_shown_) return;
+    auto clear = [&] {
         media_->clear();
-        card_shown_ = false;
+        card_shown_ = card_active_ = false;
         card_artist_.clear(); card_title_.clear(); card_art_.clear();
     };
-    if (!f.media_on) { forget(); return; }
+    auto over = [&] { if (card_shown_ || card_active_) clear(); };      // said once, also for a source that had no title to show
+    if (!f.media_on) { over(); return; }
     const core::MediaStatus st = statusOf(f.state);
-    if (st == core::MediaStatus::Stopped) { forget(); return; }
+    if (st == core::MediaStatus::Stopped) { over(); return; }
     // Its place on the slider, every pass: cheap, the card sends its own signals sparingly.
     media_->updatePosition(f.card_position, f.card_duration, st);
+    card_active_ = true;
     if (!f.rec.named) {
         // A station between two songs keeps the last one on the card. Another source that
         // says nothing of itself (a station after a track) does not: that title is not its own.
-        if (f.stream != card_stream_ || f.row != card_row_) forget();
+        if (card_shown_ && (f.stream != card_stream_ || f.row != card_row_ || f.file != card_file_)) clear();
         return;
     }
 
@@ -224,7 +225,7 @@ void Integrations::followCard(const Facts& f) {
     // The picture's size is part of what is compared: a cover that is found after
     // the title is published again, for the song that is still on.
     const std::string art_id = std::to_string(art->size()) + "|" + art_eff;
-    card_row_ = f.row; card_stream_ = f.stream;
+    card_row_ = f.row; card_stream_ = f.stream; card_file_ = f.file;
     if (card_shown_ && f.rec.artist == card_artist_ && f.rec.title == card_title_ && art_id == card_art_) return;
     card_artist_ = f.rec.artist; card_title_ = f.rec.title; card_art_ = art_id; card_shown_ = true;
     core::MediaMeta m;

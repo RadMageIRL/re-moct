@@ -149,8 +149,9 @@ private:
     SeekCoalescer        seek_;
     std::chrono::steady_clock::time_point last_seek_ {};
     bool        card_shown_ = false;
+    bool        card_active_ = false;                          // it was told that something plays or is paused
     std::string card_artist_, card_title_, card_art_;
-    int         card_row_ = 0; bool card_stream_ = false;      // what the title belongs to
+    int         card_row_ = 0; bool card_stream_ = false; std::string card_file_;      // what the title belongs to
     std::string file_;                                   // whose picture is in file_cover_
     std::vector<std::uint8_t> file_cover_;
     std::string episode_url_;                            // whose picture is in episode_cover_

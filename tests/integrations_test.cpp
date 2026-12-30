@@ -181,6 +181,11 @@ static void withoutATitle() {
     r.stationOn("B - Song"); r.look(); CHECK(until([&] { return r.card.count() == 2 && r.card.back().title == "Song"; }));
     r.stationOn("Advertisement"); r.look(); r.passes(4); CHECK(r.card.cleared() == 1 && r.card.count() == 2);      // between two songs the last one stays
     r.stationOn(""); r.f.row = 2; r.look(); CHECK(until([&] { return r.card.cleared() == 2; }));                       // another station
+    CHECK(until([&] { return r.card.last == core::MediaStatus::Playing; })); r.stop(); r.look();
+    CHECK(until([&] { return r.card.cleared() == 3; })); r.passes(3); CHECK(r.card.cleared() == 3);                    // it stopped: said once, though it had no title
+    // Row 2 of another playlist: the number is the same, the file is not.
+    r.file("/b.flac", "B", "Two", "", 2); r.look(); CHECK(until([&] { return r.card.count() == 3; }));
+    r.file("/c.wav", "", "", "", 3); r.f.rec.named = false; r.look(); CHECK(until([&] { return r.card.cleared() == 4; })); r.passes(3); CHECK(r.card.cleared() == 4);
 }
 
 static void theStation() {

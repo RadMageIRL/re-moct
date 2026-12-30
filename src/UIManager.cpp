@@ -490,11 +490,9 @@ UIManager::~UIManager() {
         config_.save();
     }
 #endif
-#ifdef _WIN32
-    // MBLookup/CDRipper cancel stay gated: CD is slice 6.
+    // Before the parts of the interface go that a lookup or a rip still reports to.
     mb_lookup_.cancel();
     cd_ripper_.cancel();
-#endif
     destroyWindows();
     endwin();
 }
@@ -8717,7 +8715,12 @@ void UIManager::handleInput(int ch) {
         case ' ':
             // After a CD has ended, was stopped or taken out: go on with what it interrupted.
             if (audio_.state() == PlaybackState::Stopped && deck_.session().valid) resumeSession();
-            else transport(engineproto::Cmd::Toggle);
+            else {
+                engineproto::Command k; k.cmd = engineproto::Cmd::Toggle;
+                const engineproto::Reply r = audio_.execute(k);
+                // It ended before the key arrived, and this side had not heard of it yet.
+                if (r.result == engineproto::Result::Ok && !r.started) resumeSession();
+            }
             break;
         case 't': case 'T':
             show_remaining_ = !show_remaining_; break;

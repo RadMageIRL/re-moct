@@ -757,7 +757,10 @@ engineproto::Reply Engine::execute(const engineproto::Command& c) {
     switch (c.cmd) {
         case Cmd::Pause:  if (st == PlaybackState::Playing) audio_.togglePause(); break;
         case Cmd::Resume: if (st == PlaybackState::Paused)  audio_.togglePause(); break;
-        case Cmd::Toggle: if (st != PlaybackState::Stopped) audio_.togglePause(); break;
+        case Cmd::Toggle:
+            // An attached interface may still show as playing what has just ended: it is told that nothing was there to pause.
+            if (st != PlaybackState::Stopped) audio_.togglePause(); else r.started = false;
+            break;
         case Cmd::Stop:   audio_.stop(); break;
         case Cmd::Next:
         case Cmd::Previous: {

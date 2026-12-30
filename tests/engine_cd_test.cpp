@@ -139,6 +139,8 @@ static void deck_beside_the_playlist(const std::string& name, const std::filesys
     CHECK(until([&] { r->pump(); return r->state() == PlaybackState::Stopped; }, 9000)); CHECK(c->session().valid && r->playlist().current() == 1);
     CHECK(c->resumeSession().result == Result::Ok && r->currentTrack().path == f2 && !c->discPlays() && !c->session().valid); CHECK(until([&] { r->pump(); return r->positionSec() >= 5.5; }, 1500));
     { const auto x = c->resumeSession(); CHECK(x.result == Result::Refused && x.message == "nothing waits"); }
+    // Space right after an end: the engine says that there was nothing to pause, and the interface goes on with what waits.
+    { const auto x = say(*r, Cmd::Toggle), y = say(*r, Cmd::Toggle); CHECK(x.result == Result::Ok && x.started && y.started); }
     // 6. Next and previous belong to what plays. When nothing does, to what the interface shows.
     CHECK(c->playDiscRow(0)); say(*r, Cmd::Next); CHECK(r->cdCurrentTrack() == 2 && r->playlist().current() == 1); say(*r, Cmd::Previous); CHECK(r->cdCurrentTrack() == 1 && r->playlist().current() == 1);
     r->command(Cmd::Stop); say(*r, Cmd::Next, "", 1); CHECK(c->discPlays() && r->cdCurrentTrack() == 2); r->command(Cmd::Stop); { const auto x = say(*r, Cmd::Next); CHECK(x.row_changed); } CHECK(!c->discPlays() && r->currentTrack().path == f3 && r->playlist().current() == 2);
@@ -196,7 +198,7 @@ static void deck_beside_the_playlist(const std::string& name, const std::filesys
     CHECK(c->load("Z", true) == CdOpen::Ready && c->disc().in_playlist && !c->hasOwnList() && r->playlist().size() == 3 && r->playlist().at(0).path == "Z:CD Track 01" && c->rows().size() == 3 && !c->playDiscRow(0));
     CHECK(row(*r, 0).result == Result::Ok && !c->discPlays() && r->cdCurrentTrack() == 1); CHECK(until([&] { r->pump(); return r->playlist().current() == 1 && r->cdCurrentTrack() == 2; }, 6000));
     // 15. The playlist is emptied: what waited in it is forgotten.
-    r->command(Cmd::Stop); CHECK(c->load("Z", false) == CdOpen::Ready); r->edit().clear(); r->edit().addTrack(f1); CHECK(row(*r, 0).result == Result::Ok && c->playDiscRow(0) && c->session().valid); r->edit().clear(); CHECK(!c->session().valid && c->discPlays());
+    r->command(Cmd::Stop); { const auto x = say(*r, Cmd::Toggle); CHECK(x.result == Result::Ok && !x.started && r->state() == PlaybackState::Stopped); } CHECK(c->load("Z", false) == CdOpen::Ready); r->edit().clear(); r->edit().addTrack(f1); CHECK(row(*r, 0).result == Result::Ok && c->playDiscRow(0) && c->session().valid); r->edit().clear(); CHECK(!c->session().valid && c->discPlays());
     // 16. Repeat-one in the disc's list: the same track again, and the scrobbler is told that it is a new pass.
     { const auto was = held([&] { pl.setRepeat(RepeatMode::One); return engine.services().replays(); }); CHECK(c->playDiscRow(1)); CHECK(until([&] { return held([&] { return engine.services().replays(); }) > was; }, 6000)); r->pump(); CHECK(r->cdCurrentTrack() == 2 && c->discPlays()); held([&] { pl.setRepeat(RepeatMode::Off); return 0; }); }
     // A file ends, and a track of the CD waits in the queue: it comes next.

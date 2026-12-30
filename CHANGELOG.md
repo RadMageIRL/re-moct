@@ -15,6 +15,7 @@ rips and CD reads, and play counts.
 - Closing the window or the terminal of an attached interface ends the interface only. The engine continues.
 - An attached interface shows which CD tracks could not be read completely. The engine writes them to its log.
 - Play counts of the engine and of another instance add up.
+- `Space` right after the end of a CD continues what the CD interrupted, also in an attached interface.
 
 ### Notes
 

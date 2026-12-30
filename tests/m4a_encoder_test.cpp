@@ -16,6 +16,7 @@
 
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio.h"
+#include "private_temp.h"
 
 #include "M4aEncoder.h"
 #include "CustomBackends.h"
@@ -213,6 +214,7 @@ static void runOne(const char* label, bool vbr, int level, int cbr, const std::s
 }
 
 int main() {
+    PrivateTemp own_temp;                                    // two runs at a time do not meet
     std::printf("m4a_encoder_test\n");
     std::error_code ec;
     fs::path dir = fs::temp_directory_path(ec) / "remoct_m4a_test";

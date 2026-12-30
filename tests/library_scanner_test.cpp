@@ -15,6 +15,7 @@
 // with no music on it.
 
 #include "LibraryScanner.h"
+#include "private_temp.h"
 #include "AudioExts.h"
 #include "PlaylistManager.h"
 #include "StringUtils.h"
@@ -90,7 +91,7 @@ static std::string tinyWav() {
 // otherwise is not, so the lift has to be provably behaviour-preserving.
 static void test_extension_lift() {
     const char* audio[] = {"a.mp3","a.flac","a.ogg","a.opus","a.wav","a.aiff","a.aif",
-                           "a.m4a","a.m4b","a.aac","a.wma","a.mp4","a.wv"};
+                           "a.m4a","a.m4b","a.aac","a.mp4","a.wv"};
     for (const char* p : audio) {
         CHECK(audioext::isSupportedAudio(p), "audioext accepts %s", p);
         CHECK(PlaylistManager::isSupportedAudio(p), "playlist accepts %s", p);
@@ -461,6 +462,7 @@ static void test_cancel_with_two_roots() {
 }
 
 int main() {
+    PrivateTemp own_temp;                                    // two runs at a time do not meet
     std::error_code ec;
     g_root = (fs::temp_directory_path(ec) / "remoct_libscan_test").string();
     fs::remove_all(P(g_root), ec);

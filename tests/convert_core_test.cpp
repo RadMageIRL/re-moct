@@ -15,6 +15,7 @@
 // the test never hand-rolls an encoder.
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio.h"
+#include "private_temp.h"
 
 #include "ConvertJob.h"
 #include "EncoderFactory.h"
@@ -109,6 +110,7 @@ static std::vector<uint8_t> slurp(const std::string& path) {
 }
 
 int main() {
+    PrivateTemp own_temp;                                    // two runs at a time do not meet
     // ── MarkSet: path-keyed membership ─────────────────────────────────────
     {
         MarkSet m;

@@ -18,6 +18,7 @@
 // really asserting that the rescue is correct on both, not just safe on one.
 
 #include "PlaylistManager.h"
+#include "private_temp.h"
 #include "StringUtils.h"
 
 #include <clocale>
@@ -262,6 +263,7 @@ static void test_hostile_entries_skip_not_abort() {
 }
 
 int main() {
+    PrivateTemp own_temp;                                    // two runs at a time do not meet
     std::setlocale(LC_ALL, "");   // the app's own call - this is what selects the codepage
 
     std::error_code ec;

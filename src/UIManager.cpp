@@ -34,6 +34,7 @@
 #include "PodcastChapters.h"   // feed-published chapter documents (the sidecar's parser)
 #include "Config.h"
 #include "LrcData.h"
+#include "Leave.h"
 #include "Toast.h"
 // IHeartDeepLog moved into the streaming plugin (slice c) - the host no longer
 // includes it. Ctrl+A toggles it across the ABI via audio_.setDeepLog().
@@ -169,6 +170,8 @@ void winguiPaintTickTrampoline() { if (g_wingui_ui) g_wingui_ui->onWinguiPaintTi
 // The previous proc is always called - this observes, it does not intercept.
 WNDPROC g_prev_wndproc = nullptr;
 LRESULT CALLBACK remoctWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    // Ctrl+C: the port calls exit() on the spot. As the X instead, see Leave.h.
+    if (msg == WM_CHAR && wp == 3) { msg = WM_CLOSE; wp = 0; lp = 0; }
     // RAISE A FLAG ONLY. Drawing from inside a window handler is what aborted the
     // process on the resize path - see onWinguiLiveResize for the full account.
     if (msg == WM_MOVING && g_wingui_ui) g_wingui_ui->onWinguiLiveMove();
@@ -333,6 +336,7 @@ UIManager::UIManager(PlaylistManager& playlist, AudioManager& audio,
     // the RE-MOCT caption. Colour / transparent-bg parity (PDC_ORIGINAL_COLORS
     // vs use_default_colors) is tuned on the Task-4 visual re-probe, not here.
     PDC_set_title("RE-MOCT");
+    PDC_set_function_key(FUNCTION_KEY_SHUT_DOWN, leave::WINDOW_CLOSED);   // the X: Leave.h
     applyOsTitleBarTheme();   // dark/light window chrome to match the OS
     // Hide wingui's "Font" menu bar (a light Win32 menu that ignores the dark
     // title bar; the font is config-driven now) via wingui's OWN toggle rather
@@ -482,6 +486,10 @@ UIManager::~UIManager() {
     if (podcast_dl_thread_.joinable()) podcast_dl_thread_.join();
     if (podcast_art_thread_.joinable()) podcast_art_thread_.join();      // art fetch is bounded by bytesByUrl's timeout
     if (podcast_chap_thread_.joinable()) podcast_chap_thread_.join();    // chapters fetch is bounded by its 15s timeout
+    // The cover picker's list and preview, and the cover chosen for a rip.
+    if (rip_art_thread_.joinable())   rip_art_thread_.join();
+    if (art_index_thread_.joinable()) art_index_thread_.join();
+    if (art_thumb_thread_.joinable()) art_thumb_thread_.join();
     flushPodcastProgress();   // persist the resume position if quitting mid-episode
     if (mb_search_win_) { delwin(mb_search_win_); mb_search_win_ = nullptr; }
     if (mb_pick_win_)   { delwin(mb_pick_win_);   mb_pick_win_   = nullptr; }
@@ -1525,24 +1533,16 @@ void UIManager::checkSleepTimer() {
 }
 
 void UIManager::noteTrackChange() {
-    int cur = (int)playlist_.current();
-    if (cur != last_playlist_current_for_sync_) {
-        last_playlist_current_for_sync_ = cur;
-        // Toast for a new FILE track. Skip when the newly current entry is a
-        // radio stream: streams aren't reflected in audio_.currentTrack()
-        // (it still holds the last file), so toasting here re-announces the
-        // stale file - the double toast on file->radio. The radio path
-        // (beginStream -> "Negotiating/Streaming") owns stream toasts.
-        bool curIsStream = (cur >= 0 && (size_t)cur < playlist_.size()
-                            && isStreamPath(playlist_.at((size_t)cur).path));
-        const auto& track = audio_.currentTrack();
-        if (!curIsStream && !track.path.empty()) {
-            config_.recordPlay(track.path);
-            invalidatePlayStats();   // the one thing that changes the source
-            if (config_.toast_enabled)
-                showTrackToast(track.title, track.artist, track.album);
-        }
-    }
+    // Files only: a stream or a disc leaves the last file standing in currentTrack(),
+    // and the radio path (beginStream -> "Negotiating/Streaming") owns stream toasts.
+    const auto& track = audio_.currentTrack();
+    const bool  file  = audio_.state() != PlaybackState::Stopped && !audio_.streamMode()
+                      && !audio_.streamConnecting() && !audio_.cdMode() && !isPlayingPodcast();
+    if (!play_count_.begins(file, track.path, audio_.playGeneration(), (int)playlist_.current())) return;
+    config_.recordPlay(track.path);
+    invalidatePlayStats();   // the one thing that changes the source
+    if (config_.toast_enabled)
+        showTrackToast(track.title, track.artist, track.album);
 }
 
 // Run by the stand-in (StandIn.h), and only while the UI thread is held up in a
@@ -1568,7 +1568,10 @@ void UIManager::show(WINDOW* w) { StandIn::Away a(stand_in_.get()); wrefresh(w);
 int  UIManager::readKey() {
     StandIn::Away a(stand_in_.get());
 #ifdef PDCURSES
-    return getch();
+    const int key = getch();
+    if (key != leave::WINDOW_CLOSED) return key;
+    leave::asked().store(true);               // whatever is open: no dialog gets to see it
+    return ERR;
 #else
     // The first wait is the loop's own (timeout(80)), those inside a sequence are short.
     bool first = true;
@@ -1584,7 +1587,6 @@ int  UIManager::readKey() {
 }
 
 void UIManager::run() {
-    last_playlist_current_for_sync_ = (int)playlist_.current();
     // Directory watch - poll every ~2s for changes
     constexpr int DIR_POLL_INTERVAL = 25;
     try { dir_mtime_ = fs::last_write_time(current_dir_); } catch (...) {}
@@ -1597,6 +1599,7 @@ void UIManager::run() {
 #endif
 
     while (running_) {
+        if (leave::asked().load()) { audio_.stop(); break; }   // as Ctrl+Q does, from anywhere
         servicePendingMove();     // WM_MOVING repaint; never touches geometry
         // Catches a live-resize raised while the drag was in progress (or after it
         // ended, when the modal paint timer has already stopped). Cheap no-op when
@@ -3970,7 +3973,7 @@ static std::string fileTypeTag(const std::string& path) {
     if (ext == "AIF") ext = "AIFF";
     if (ext == "MP4") ext = "M4A";
     static const char* known[] = { "FLAC", "MP3", "OGG", "OPUS", "WAV",
-                                   "AIFF", "M4A", "M4B", "WMA", "AAC", "WV" };
+                                   "AIFF", "M4A", "M4B", "AAC", "WV" };
     for (const char* k : known)
         if (ext == k) return ext;
     return "";   // unknown extension: no tag (safer than guessing)
@@ -8320,14 +8323,10 @@ void UIManager::handleInput(int ch) {
                 return;
             }
             case 'n': case 'N':
-                if (auto p = playlist_.next(); p.has_value()) {
-                    audio_.play(p.value());
-                } else audio_.stop();
+                manualNext();
                 return;
             case 'p': case 'P':
-                if (auto p = playlist_.previous(); p.has_value()) {
-                    audio_.play(p.value());
-                }
+                manualPrevious();
                 return;
             default: return;
         }
@@ -8342,14 +8341,10 @@ void UIManager::handleInput(int ch) {
             case '-': case '_': audio_.adjustVolume(-0.05f); break;
             case '=': case '+': audio_.adjustVolume(+0.05f); break;
             case 'n': case 'N':
-                if (auto p = playlist_.next(); p.has_value()) {
-                    audio_.play(p.value());
-                } else audio_.stop();
+                manualNext();
                 break;
             case 'p': case 'P':
-                if (auto p = playlist_.previous(); p.has_value()) {
-                    audio_.play(p.value());
-                }
+                manualPrevious();
                 break;
             case '[': requestSeek(-5.0); break;
             case ']': requestSeek(+5.0); break;
@@ -8452,7 +8447,6 @@ void UIManager::handleInput(int ch) {
             config_.save();
             if (config_.follow_playing) {   // snap to the playing row now, not next track change
                 if (auto row = nowPlayingRow()) pl_cursor_ = (int)*row;
-                last_playlist_current_for_sync_ = (int)playlist_.current();  // keep the sync marker coherent
             }
             redraw_needed_.store(true);
             showTrackToast(config_.follow_playing ? "Follow playing: ON"
@@ -9060,7 +9054,6 @@ void UIManager::handleInput(int ch) {
         case 'o':
             // Cycle playlist sort mode
             playlist_.cycleSort();
-            last_playlist_current_for_sync_ = (int)playlist_.current();
             pl_cursor_ = (int)playlist_.current();
             break;
         case 'O':
@@ -9467,7 +9460,6 @@ void UIManager::handleInput(int ch) {
                 playlist_.moveUp((std::size_t)pl_cursor_);
                 if (pl_cursor_ > 0) --pl_cursor_;   // scroll follows via the draw-time invariant
                 // Prevent cursor sync from snapping us away
-                last_playlist_current_for_sync_ = (int)playlist_.current();
                 // Keep the follow-sync from stealing the cursor onto the playing
                 // track when the move shifts its row index - we are deliberately
                 // moving pl_cursor_ ourselves. Refreshing the marker means the
@@ -9481,7 +9473,6 @@ void UIManager::handleInput(int ch) {
             if (focus_ == Pane::Playlist && pl_cursor_ < (int)playlist_.size()) {
                 playlist_.moveDown((std::size_t)pl_cursor_);
                 if (pl_cursor_ + 1 < (int)playlist_.size()) ++pl_cursor_;   // scroll follows via the invariant
-                last_playlist_current_for_sync_ = (int)playlist_.current();
                 // Same follow-sync marker refresh as K above.
                 if (auto npr = nowPlayingRow()) last_now_playing_row_ = (int)*npr;
             }
@@ -9501,7 +9492,6 @@ void UIManager::handleInput(int ch) {
                 // Deleting an entry above the playing track shifts current()'s
                 // index; resync the marker so the follow logic doesn't read it as
                 // a track change and snap the cursor to the playing row.
-                last_playlist_current_for_sync_ = (int)playlist_.current();
                 // Same for the follow-sync marker (same family as the K/J fix):
                 // the deletion shifted the playing row's index, not the track.
                 if (auto npr = nowPlayingRow()) last_now_playing_row_ = (int)*npr;
@@ -10826,7 +10816,6 @@ void UIManager::activateDrive(const std::string& drive_entry) {
                 playlist_.addCDTrack(letter + ":" + title, title, t.duration_sec);
             }
             pl_cursor_ = 0; pl_scroll_ = 0;
-            last_playlist_current_for_sync_ = 0;
             right_pane_ = RightPane::Playlist;
             // The same disc in new rows: they get its titles again.
             { std::lock_guard<std::mutex> lk(mb_mutex_); if (!mb_release_.title.empty()) mb_titles_pending_.store(true); }
@@ -10859,7 +10848,6 @@ void UIManager::activateDrive(const std::string& drive_entry) {
                 playlist_.addCDTrack(spec + ":" + title, title, t.duration_sec);
             }
             pl_cursor_ = 0; pl_scroll_ = 0;
-            last_playlist_current_for_sync_ = 0;
             right_pane_ = RightPane::Playlist;
             // The same disc in new rows: they get its titles again.
             { std::lock_guard<std::mutex> lk(mb_mutex_); if (!mb_release_.title.empty()) mb_titles_pending_.store(true); }
@@ -12564,6 +12552,8 @@ void UIManager::playEpisodeFile(const std::string& local_path, const std::string
                                 const std::string& art_url, bool art_is_feed,
                                 const std::string& art_disk,
                                 const std::string& chapters_url) {
+    // The episode before this one ends here: its place is kept under its own name.
+    if (!podcast_playing_id_.empty() && podcast_playing_id_ != id) flushPodcastProgress();
     audio_.play(local_path);
     podcast_playing_id_     = id;
     podcast_playing_path_   = local_path;

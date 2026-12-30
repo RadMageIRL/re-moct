@@ -30,7 +30,7 @@
 #include <set>
 #include <string>
 #include <vector>
-#include <nlohmann/json.hpp>
+#include "json.hpp"
 
 static int g_fail = 0;
 #define CHECK(cond) do { if (!(cond)) { ++g_fail; std::printf("FAIL %s:%d  [%s] %s\n", __FILE__, __LINE__, g_case, #cond); } } while (0)

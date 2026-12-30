@@ -30,7 +30,7 @@ namespace audioext {
 // lift is obviously a lift.
 inline const char* const kAudioExts[] = {
     ".mp3", ".flac", ".ogg", ".opus", ".wav", ".aiff", ".aif",
-    ".m4a", ".m4b", ".aac", ".wma", ".mp4", ".wv"
+    ".m4a", ".m4b", ".aac", ".mp4", ".wv"
 };
 inline constexpr std::size_t kAudioExtCount = sizeof(kAudioExts) / sizeof(kAudioExts[0]);
 

@@ -18,6 +18,7 @@
 //      the finished file stays valid, recording does not fail
 //   5. parseNowPlaying: the "Artist - Title" convention edge cases
 #include "StreamRecorder.h"
+#include "private_temp.h"
 #include "RipFormats.h"
 #include "FrameSync.h"     // slice B: synthetic frame construction (copy mode)
 #include "StringUtils.h"   // utf8_to_wide for the TagLib read-back on Windows
@@ -239,6 +240,7 @@ static OpusTags readOpus(const std::string& path) {
 }
 
 int main() {
+    PrivateTemp own_temp;                                    // two runs at a time do not meet
     const std::string root =
         (fs::temp_directory_path() / "remoct_stream_record_test").string();
     std::error_code ec;

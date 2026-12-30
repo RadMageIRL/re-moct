@@ -370,6 +370,21 @@ if(WIN32)
     set_tests_properties(wasapi_reroute_test PROPERTIES TIMEOUT 60)
 endif()
 
+add_executable(play_count_test play_count_test.cpp)
+target_include_directories(play_count_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME play_count_test COMMAND play_count_test)
+
+if(UNIX)
+    find_package(Threads REQUIRED)
+    add_executable(linux_session_test linux_session_test.cpp
+        ${CMAKE_SOURCE_DIR}/src/platform/linux/NotifyNotifySend.cpp)
+    target_include_directories(linux_session_test PRIVATE
+        ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/platform/linux)
+    target_link_libraries(linux_session_test PRIVATE Threads::Threads)
+    add_test(NAME linux_session_test COMMAND linux_session_test)
+    set_tests_properties(linux_session_test PROPERTIES TIMEOUT 60)
+endif()
+
 # Two players on one remoct.conf (ConfMerge.h, DigiConfig::save).
 add_executable(config_share_test
     config_share_test.cpp

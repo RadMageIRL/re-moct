@@ -1,5 +1,9 @@
 // RE-MOCT – entry point
 
+#ifdef __linux__
+#  include <cstdarg>
+#  include <dlfcn.h>
+#endif
 #include <iostream>
 #include <stdexcept>
 #include <csignal>
@@ -19,6 +23,7 @@
 #  include <objbase.h>     // CoInitializeEx, PropVariant*
 #endif
 
+#include "Leave.h"
 #include "UIManager.h"
 #include "AudioManager.h"
 #include "PlaylistManager.h"
@@ -165,6 +170,25 @@ static void win32_console_init() {
 static void win32_console_init() {}
 #endif
 
+#ifdef __linux__
+// The sound library writes its complaints to the terminal, straight across the player's
+// screen. They go to the log. Looked up at run time: the program does not link ALSA.
+static void alsaSays(const char* file, int line, const char* function, int err, const char* fmt, ...) {
+    char text[400];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(text, sizeof text, fmt, ap);
+    va_end(ap);
+    Log::writef("alsa", "%s (%s:%d %s, %d)", text, file ? file : "", line, function ? function : "", err);
+}
+static void quietAlsa() {
+    using Handler = void (*)(const char*, int, const char*, int, const char*, ...);
+    void* lib = dlopen("libasound.so.2", RTLD_NOW);           // stays loaded: the player needs it
+    if (!lib) return;
+    if (const auto set = reinterpret_cast<int (*)(Handler)>(dlsym(lib, "snd_lib_error_set_handler"))) set(&alsaSays);
+}
+#endif
+
 static UIManager*    g_ui    = nullptr;
 static AudioManager* g_audio = nullptr;
 
@@ -216,6 +240,7 @@ int main(int argc, char* argv[]) {
 
     win32_console_init();
 #ifdef __linux__
+    quietAlsa();
     tlschain::logTo() = +[](const std::string& s) { Log::write("tls", s); };
 #endif
 
@@ -366,7 +391,6 @@ int main(int argc, char* argv[]) {
 
             // Helper: route a path to CD or file playback
             auto play_path = [&](const std::string& p) {
-#ifdef _WIN32
                 std::string drive; int track_num;
                 if (parseCDPath(p, drive, track_num)) {
                     // Slice 3: auto-advance reopen (mid-playback) - fails silently by
@@ -379,7 +403,6 @@ int main(int argc, char* argv[]) {
                     return;
                 }
                 if (audio.cdMode()) audio.closeCD();
-#endif
                 audio.play(p);
                 // No arming here (XF C3): the reconcile poll re-arms on the next
                 // UI tick against the resolver - queue head first, then peekNext,
@@ -393,7 +416,6 @@ int main(int argc, char* argv[]) {
                 if (!entry.has_value()) break;
                 const std::string& qpath = entry->path;
                 audio.clearNext();
-#ifdef _WIN32
                 std::string drive; int track_num;
                 if (parseCDPath(qpath, drive, track_num)) {
                     // Slice 3: this auto-advance queue-pop is a second reopen shape
@@ -416,7 +438,6 @@ int main(int argc, char* argv[]) {
                     return;
                 }
                 if (audio.cdMode()) audio.closeCD();
-#endif
                 play_path(qpath);
                 return;
             }
@@ -443,7 +464,6 @@ int main(int argc, char* argv[]) {
             }
 
             // ── Normal playlist advance ───────────────────────────────────
-#ifdef _WIN32
             if (audio.cdMode()) {
                 if (auto peek = playlist.peekNext(); peek.has_value()) {
                     if (isCDTrackPath(peek.value())) {
@@ -456,9 +476,13 @@ int main(int argc, char* argv[]) {
                         }
                         return;
                     }
-                } else { return; }
+                } else {
+                    // The last track of the disc is over: stop, as after the last file.
+                    // Without it the engine stayed at the end, "playing".
+                    audio.stop();
+                    return;
+                }
             }
-#endif
             if (playlist.next().has_value()) {
                 if (auto p = playlist.currentPath(); p.has_value())
                     play_path(p.value());
@@ -492,6 +516,7 @@ int main(int argc, char* argv[]) {
         g_ui    = &ui;
         g_audio = &audio;
         std::signal(SIGSEGV, handle_sigsegv);
+        leave::listen();
 
         // NOTE deliberately NO custom SIGWINCH handler: ncursesw installs its
         // own at initscr(), which is what turns a terminal resize into

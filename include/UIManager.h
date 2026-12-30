@@ -1,4 +1,5 @@
 #pragma once
+#include "PlayCount.h"
 #include "StandIn.h"
 #include "TerminalKeys.h"
 #include "TextInput.h"
@@ -328,7 +329,7 @@ private:
     // Playlist
     int pl_scroll_ = 0;
     int pl_cursor_ = 0;
-    int last_playlist_current_for_sync_ = 0;  // for move-up/down cursor fix
+    PlayCount play_count_;                    // when a listen begins, for counts and toasts
     // Queue-aware preload (XF C3), UI-thread-only mirrors for NextArm.h's
     // reconcile: the last path handed to preloadNext, and the failure latch.
     // Never read back from AudioManager - next_path_ is audio-thread-mutated.

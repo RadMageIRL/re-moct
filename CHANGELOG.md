@@ -5,6 +5,22 @@ All notable changes to RE-MOCT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0-dev.11-x.detach.12] - Experimental, unreleased
+
+Includes all changes from 1.7.0-dev.11, with corrections to the end of the program, reports of incomplete CD
+rips and CD reads, and play counts.
+
+### Fixed
+
+- Closing the window or the terminal of an attached interface ends the interface only. The engine continues.
+- An attached interface shows which CD tracks could not be read completely. The engine writes them to its log.
+- Play counts of the engine and of another instance add up.
+
+### Notes
+
+- An engine started by x.detach.4 to x.detach.11 still works with this version. The corrections to CD playback
+  and play counts apply after the engine is stopped and started again.
+
 ## [1.7.0-dev.10-x.detach.11] - Experimental, unreleased
 
 Includes all changes from 1.7.0-dev.10. The engine keeps all playlists.

@@ -1204,6 +1204,13 @@ void UIManager::wireMediaControl() {
     media_->setDefaultArt(logoBytes());
 }
 
+// Nothing plays, or the title on the card is not that of what plays now.
+void UIManager::forgetMedia() {
+    media_->clear();
+    media_last_valid_ = media_active_ = false;
+    media_last_artist_.clear(); media_last_track_.clear(); media_last_art_.clear();
+}
+
 // Publish now-playing to the OS on a real change. Called from updateScrobbler's
 // tail with the SAME resolved values Discord uses (no second assembler). The
 // change-trigger is independent of the Discord toggle.
@@ -1211,6 +1218,7 @@ void UIManager::publishMedia(const std::string& artist, const std::string& track
                              const std::string& album, const std::string& art_url,
                              const std::vector<uint8_t>& art_bytes, int pos, int dur) {
     if (!config_.os_media_control) return;
+    media_last_radio_ = audio_.streamMode(); media_last_row_ = deck_.rowStamp(); media_last_file_ = audio_.currentTrack().path;      // what the title belongs to
     // Art precedence (osmedia-art-floor): resolved cover BYTES first (a local
     // file's embedded picture, or radio's resolved cover from the shared
     // radio-art machinery), then a URL, then the RE-MOCT logo floor. The
@@ -1827,11 +1835,8 @@ void UIManager::publishMediaPosition() {
     if (config_.os_media_control) {
         core::MediaStatus st = mediaStatus();
         if (st == core::MediaStatus::Stopped) {
-            if (media_last_valid_) {
-                media_->clear();
-                media_last_valid_ = false;
-                media_last_artist_.clear(); media_last_track_.clear(); media_last_art_.clear();
-            }
+            // Said once, also for a source that had no title to show.
+            if (media_last_valid_ || media_active_) forgetMedia();
         } else {
             double pos = audio_.streamMode() ? (double)audio_.streamPositionSec()
                                              : audio_.positionSec();
@@ -1845,6 +1850,7 @@ void UIManager::publishMediaPosition() {
                 dur = (double)audio_.cdDurationSec();
             }
             media_->updatePosition(pos, dur, st);
+            media_active_ = true;
         }
     }
 }
@@ -7331,6 +7337,9 @@ void UIManager::updateScrobbler() {
     // is skipped and nothing shows. Music/radio keep both-required as the junk filter
     // (empty metadata = ad break / unresolved stream).
     if (track.empty() || (artist.empty() && !isPlayingPodcast() && !cd_unmatched)) {
+        // A station between two songs keeps the last one on the card. Another source that
+        // says nothing of itself does not: that title is not its own.
+        if (media_last_valid_ && (is_radio != media_last_radio_ || deck_.rowStamp() != media_last_row_ || audio_.currentTrack().path != media_last_file_)) forgetMedia();
         static bool warned = false;
         if (!warned) { sclog("skip: empty artist/track (radio=%d) np=\"%s\"",
                              (int)is_radio, audio_.streamMode() ? audio_.streamNowPlaying().c_str() : "(file)"); warned = true; }

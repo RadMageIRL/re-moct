@@ -820,6 +820,7 @@ void UIManager::applyAwesomeTheme() {
         { CP_VIZ_LOW_B,          t.viz_low,  t.base     },   // segmented-LED band colours
         { CP_VIZ_MID_B,          t.viz_mid,  t.base     },   // on the base bg (gap above
         { CP_VIZ_HIGH_B,         t.viz_high, t.base     },   // each half-block segment)
+        { CP_TEXT,               t.text,     t.base     },
     };
 
     if (COLORS >= 256 && can_change_color()) {
@@ -1642,9 +1643,9 @@ void UIManager::drawLeave() {
     const int y0 = std::max(0, (screen_rows_ - BOX_H) / 2), x0 = std::max(0, (screen_cols_ - BOX_W) / 2);
     WINDOW* w = newwin(BOX_H, BOX_W, y0, x0);
     if (!w) return;
-    wbkgd(w, config_.awesome_mode ? COLOR_PAIR(CP_DIM) : COLOR_PAIR(0));
+    wbkgd(w, config_.awesome_mode ? COLOR_PAIR(CP_TEXT) : COLOR_PAIR(0));   // not CP_DIM: a question that has to be read
     werase(w);
-    const char* title = " LEAVE ";
+    const char* title = " Exit RE-MOCT-X ";
     panelFrame(w, title, true);
     if (!config_.awesome_mode) mvwaddstr(w, 0, (BOX_W - (int)strlen(title)) / 2, title);
     mvwaddstr(w, 2, 3, "The engine is a program of its own and can play on.");

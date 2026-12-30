@@ -1472,14 +1472,15 @@ private:
     static constexpr short CP_VIZ_MID_B  = 16;
     static constexpr short CP_VIZ_HIGH_B = 17;
     static constexpr short CP_MODE       = 18;  // iHeart mode confirms (Ctrl+K/F6) on the cmdline: yellow on default bg
+    static constexpr short CP_TEXT       = 19;  // Awesome only: the theme's main text on its base, for text that has to be read
 
     // Art half-block cells allocate curses colours and pairs above the theme's
     // fixed CP_* range. The pair table is global; a collision here would let a
     // theme apply silently repaint art cells. Keep this assertion loud.
     static constexpr short kArtColourBase = 64;   // theme truecolour slots run 16..~31
-    static constexpr short kArtPairBase   = 20;   // theme pairs run 1..CP_VIZ_HIGH_B
+    static constexpr short kArtPairBase   = 20;   // theme pairs run 1..CP_TEXT
 
-    static_assert(CP_VIZ_HIGH_B < kArtPairBase,
+    static_assert(CP_TEXT < kArtPairBase,
                   "theme colour pairs have grown into the art pair range; "
                   "raise kArtPairBase and re-check p_budget in allocArtColorPairs()");
 

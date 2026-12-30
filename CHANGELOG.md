@@ -14,6 +14,11 @@ Includes all changes from 1.7.0-dev.10. The engine keeps all playlists.
 - **Several playlists in the engine.** The playlists, the playing one and its position stay when the interface
   is detached. Each attached interface shows its own playlist, and a change appears in all of them.
 
+### Changed
+
+- The dialog at `Ctrl+Q` is titled "Exit RE-MOCT-X", and its text uses the main text color of the theme.
+  Previously, it was dimmed and hard to read.
+
 ### Fixed
 
 - Play counts now reach attached interfaces and the settings file within a few seconds.

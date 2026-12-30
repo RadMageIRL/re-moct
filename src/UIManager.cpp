@@ -336,7 +336,9 @@ UIManager::UIManager(PlaylistManager& playlist, AudioManager& audio,
     // the RE-MOCT caption. Colour / transparent-bg parity (PDC_ORIGINAL_COLORS
     // vs use_default_colors) is tuned on the Task-4 visual re-probe, not here.
     PDC_set_title("RE-MOCT");
-    PDC_set_function_key(FUNCTION_KEY_SHUT_DOWN, leave::WINDOW_CLOSED);   // the X: Leave.h
+    // The X of the window comes as this key, which no keyboard sends (Leave.h). It has to be
+    // one of the library's own: getch() takes any other number apart into the bytes of a character.
+    PDC_set_function_key(FUNCTION_KEY_SHUT_DOWN, KEY_EXIT);
     applyOsTitleBarTheme();   // dark/light window chrome to match the OS
     // Hide wingui's "Font" menu bar (a light Win32 menu that ignores the dark
     // title bar; the font is config-driven now) via wingui's OWN toggle rather
@@ -1567,7 +1569,7 @@ int  UIManager::readKey() {
     StandIn::Away a(stand_in_.get());
 #ifdef PDCURSES
     const int key = getch();
-    if (key != leave::WINDOW_CLOSED) return key;
+    if (key != KEY_EXIT) return key;
     leave::asked().store(true);               // whatever is open: no dialog gets to see it
     return ERR;
 #else

@@ -900,6 +900,8 @@ private:
     std::string       rip_problem_;       // that last word
     bool              rip_hold_ = false;
     void takeRipWords();
+    void tellUnreadSectors();
+    std::uint32_t cd_unread_said_ = 0, cd_unread_logged_ = 0;   // of the CD track that plays
 
     // [THEME:name] tag on the cwd line, shown on a theme switch (Ctrl+T / F8):
     // bold, then dimmed near the end, gone after ~10s. Counts ~80ms loop ticks

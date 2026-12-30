@@ -1965,6 +1965,7 @@ void UIManager::run() {
             }
         }
         takeRipWords();
+        tellUnreadSectors();
         if (!rip_status_.empty() && !rip_hold_ && !cd_ripper_.isActive()) {
             // Post-completion linger only (this branch runs after !isActive; per-track
             // statuses during an active rip are held by the else-if below and never
@@ -7154,6 +7155,24 @@ void UIManager::takeRipWords() {
     rip_msg_ticks_ = 0;
     rip_hold_      = rip_said_problem_;
     rip_problem_   = rip_said_problem_ ? rip_said_ : std::string();
+    redraw_needed_.store(true);
+}
+
+// Where the disc that plays could not be read there is silence. That is said once for each
+// track, and written down as it grows.
+void UIManager::tellUnreadSectors() {
+    const std::uint32_t n = audio_.cdMode() ? audio_.cdSource().unreadSectors() : 0;
+    if (n < cd_unread_said_ || n == 0) cd_unread_logged_ = 0;
+    const bool first = n > 0 && cd_unread_logged_ == 0;
+    if (first || n >= 2 * cd_unread_logged_ + 1) {
+        if (n > 0) Log::writef("cd", "track %d: %u unreadable sectors so far, silence instead", audio_.cdCurrentTrack(), (unsigned)n);
+        cd_unread_logged_ = n;
+    }
+    cd_unread_said_ = n;
+    if (!first) return;
+    status_msg_        = "CD track " + std::to_string(audio_.cdCurrentTrack()) + ": some of it can not be read, silence instead";
+    status_msg_ticks_  = 0;
+    status_msg_yellow_ = true;
     redraw_needed_.store(true);
 }
 

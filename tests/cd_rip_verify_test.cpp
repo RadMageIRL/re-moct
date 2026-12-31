@@ -37,9 +37,16 @@ static int g_fail = 0;
 static const char* g_case = "";
 
 static int g_requests = 0;
+static std::string g_accuraterip;                          // the answer of that database; empty = no answer
+static bool g_ctdb = false;                                // the CUETools database says yes
 namespace core {
 IHttp& http() {
-    struct None final : IHttp { HttpResponse fetch(const HttpRequest&) override { ++g_requests; return {}; } };
+    struct None final : IHttp { HttpResponse fetch(const HttpRequest& q) override {
+        ++g_requests; HttpResponse r;
+        if (!g_accuraterip.empty() && q.url.find("/dbar-") != std::string::npos) { r.ok = true; r.status = 200; r.body = g_accuraterip; }
+        if (g_ctdb && q.url.find("cuetools") != std::string::npos) { r.ok = true; r.status = 200; r.body = "<x status=\"ok\"/>"; }
+        return r;
+    } };
     static None n; return n;
 }
 }
@@ -392,6 +399,54 @@ int main() {
             CHECK(r.end == RipState::Error && r.problem && has(r.said, "Rip failed, there is no disc in the drive any more: 1 of 3 tracks saved"));
             CHECK(!fs::exists(file(r, 2), ec) && !fs::exists(file(r, 3), ec) && fs::exists(file(r, 1), ec));
         }
+    }
+    // The databases know this disc. AccurateRip leaves out the first and the last five sectors
+    // of a disc and CUETools ten, and silence in a silent place changes no checksum: they may
+    // agree although something could not be read. Then nothing may say "verified".
+    {
+        std::error_code ec; wav.formats = { RipFormat::Wav, RipFormat::Flac };
+        auto verified = [&](const Result& r, int t) {       // in how many of the four places
+            int n = 0;
+            for (const auto& e : r.disc["accuraterip"]["tracks"]) if (e["n"] == t) n += e["status"] == "matched_v2" || e["status"] == "matched_v1" || e["confidence"] != 0;
+            n += has(slurp(r.dir / ("0" + std::to_string(t) + ".flac")), "OK (conf");
+            const auto a = r.log.find("  Track 0" + std::to_string(t) + ": ["); n += a != std::string::npos && has(r.log.substr(a, r.log.find('\n', a) - a), "OK]");
+            for (const auto& e : fs::directory_iterator(r.dir, ec)) if (e.path().extension() == ".cue") {
+                const auto c = slurp(e.path()); const auto b = c.find("  TRACK 0" + std::to_string(t)); n += has(c.substr(b, c.find("  TRACK 0", b + 5) - b), "ACCURATERIP");
+            }
+            return n;
+        };
+        g_case = "AccurateRip knows the disc";
+        const auto first = go({}, RipMode::AccurateRip);
+        std::string db(13, '\0'); db[0] = (char)TRACKS;
+        for (const auto& e : first.disc["accuraterip"]["tracks"]) {
+            const uint32_t crc = (uint32_t)std::stoul(e["crc_v2"].get<std::string>(), nullptr, 16); db += (char)77;
+            for (int i = 0; i < 4; ++i) db += (char)(crc >> (8 * i));
+            db += std::string(4, '\0');
+        }
+        g_accuraterip = db;
+        const auto whole = go({}, RipMode::AccurateRip);
+        CHECK(whole.end == RipState::Done && !whole.problem && has(whole.said, "Rip complete!  AR: 3v2 + 0v1 / 3 tracks"));
+        for (int t = 1; t <= TRACKS; ++t) { CHECK(verified(whole, t) == 4); CHECK(verified(first, t) == 0); }
+        struct { const char* what; int64_t at; int track; } const gaps[] = {
+            { "a gap in the middle", LEN + 100, 2 }, { "a gap in a silent place", SILENT, 1 },
+            { "a gap in the first five sectors", 2, 1 }, { "a gap in the last five sectors", SECTORS - 2, 3 } };
+        for (const auto& g : gaps) {
+            g_case = g.what; Disc d; d.bad = { g.at };
+            const auto r = go(d, RipMode::AccurateRip);
+            CHECK(r.end == RipState::Done && r.problem && has(r.said, "Rip finished with gaps: 1 of 3 tracks, 1 unreadable sector"));
+            CHECK(has(r.seen, "Track " + std::to_string(g.track) + " INCOMPLETE") && silent(r, g.track) == 1 && r.disc["extraction"]["complete"] == false);
+            for (int t = 1; t <= TRACKS; ++t) CHECK(verified(r, t) == (t == g.track ? 0 : 4));
+            CHECK(has(r.log, "AR: 2 v2 + 0 v1 matched, 1 not found / 3 total"));
+        }
+        g_accuraterip.clear();
+        g_case = "the CUETools database"; g_ctdb = true;
+        CHECK(has(slurp(go({}, RipMode::CUETools).dir / "02.flac"), "CTDBDISCSTATUS=Correct"));
+        for (const int64_t at : { (int64_t)2, SECTORS - 7 }) {
+            Disc d; d.bad = { at };
+            const auto r = go(d, RipMode::CUETools);
+            CHECK(r.problem && !has(r.said, "complete") && !has(slurp(r.dir / "02.flac"), "CTDBDISCSTATUS=Correct") && !has(r.seen, "(whole disc): Correct"));
+        }
+        g_ctdb = false; wav.formats = { RipFormat::Wav };
     }
     g_case = "the hidden track";
     {

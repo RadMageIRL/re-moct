@@ -19,6 +19,8 @@ same time, and play counts.
   failed" with the number of saved tracks. If parts of the disc could not be read, it is "Rip finished with
   gaps". The message stays until a key is pressed, and the rip log and `disc.json` contain the details.
   Previously, such a rip could end with "Rip complete".
+- A track with parts that could not be read is never marked as verified by AccurateRip or CUETools. Previously,
+  this was possible if the parts were at the very beginning or end of the disc, or in silence.
 - A rip no longer stops at a track that contains only silence, and no longer loses a track because its last
   sector is unreadable.
 - **An incomplete read during CD playback is repeated.** Only sectors that remain unreadable are played as

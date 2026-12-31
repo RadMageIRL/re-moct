@@ -784,7 +784,7 @@ static std::string arStatusStr(ARStatus s, int conf) {
     case ARStatus::Matched_v1: return "AR v1 OK (conf "+std::to_string(conf)+")";
     case ARStatus::NotFound:   return "AR: not in database";
     case ARStatus::NetworkError: return "AR: network error";
-    case ARStatus::ReadError:    return "AR: inconclusive (preamble read error)";
+    case ARStatus::ReadError:    return "AR: inconclusive (some audio could not be read)";
     default: return "";
     }
 }
@@ -1965,7 +1965,7 @@ void CDRipper::worker(std::string          drive_letter,
         // We compare our crc_v1 and crc_v2 against both out_v1 and out_v2 entries.
         auto checkAR = [&](const ARTrackResult& candidate) -> ARTrackResult {
             ARTrackResult result = candidate;
-            // A preamble read failure already marked this indeterminate — don't
+            // A read failure already marked this indeterminate - don't
             // overwrite it with a (meaningless) match/no-match verdict.
             if (candidate.status == ARStatus::ReadError) return result;
             result.status = ARStatus::NotFound;
@@ -2013,7 +2013,20 @@ void CDRipper::worker(std::string          drive_letter,
             return result;
         };
 
+        // The checksums leave out the five outer sectors at both ends of the disc, and silence
+        // in a silent place does not change them. So they can agree although something could
+        // not be read. A track with silence put in is never called verified.
+        auto withhold = [&](ARTrackResult& r, const ReadAccount& a) {
+            if (!a.filled || (r.status != ARStatus::Matched_v2 && r.status != ARStatus::Matched_v1)) return;
+            r.status = ARStatus::ReadError; r.confidence = 0;
+            if (FILE* lf = port::fopenUtf8(log_path, "a")) {
+                fprintf(lf, "Track %d: the checksum agrees with AccurateRip, but it does not cover the audio that could not be read. NOT VERIFIED\n", tnum);
+                fclose(lf);
+            }
+        };
+
         ar = checkAR(ar);
+        withhold(ar, acct);
         int pass_count = 1;
 
         // ── frame450 drive-offset self-check (track 1 only) ──────────────────
@@ -2201,6 +2214,7 @@ void CDRipper::worker(std::string          drive_letter,
                                          &ebur_p2, &acct2);
             if (acct2.complete) {
                 ar2 = checkAR(ar2);
+                withhold(ar2, acct2);
                 pass_count = 2;
                 {
                     FILE* lf = port::fopenUtf8(log_path, "a");
@@ -2326,7 +2340,7 @@ void CDRipper::worker(std::string          drive_letter,
                                 : " not in AccurateRip database"); break;
             case ARStatus::ReadError:
                 p.status_msg = "Track "+std::to_string(tnum)
-                             +" ripped & kept -- AR inconclusive (preamble read error, see log)"; break;
+                             +" ripped & kept -- AR inconclusive (some audio could not be read, see log)"; break;
             default:
                 p.status_msg = "Track "+std::to_string(tnum)
                              +(mode != RipMode::LocalVerify        ? " ripped (AR skipped)" :
@@ -2377,6 +2391,13 @@ void CDRipper::worker(std::string          drive_letter,
         }
 
         fetchCTDBData(ctdb_id, log_path, toc_track_count, ctdb_status);
+        // The same as above: this checksum leaves out ten sectors at both ends.
+        uint32_t silent = 0;
+        for (const Extracted& e : extracted) silent += e.silent;
+        if (silent && ctdb_status == "Correct") {
+            ctdb_status = "Not verified, some audio could not be read";
+            if (FILE* lf = port::fopenUtf8(log_path, "a")) { fprintf(lf, "Verdict : %s\n", ctdb_status.c_str()); fclose(lf); }
+        }
 
         if (cb) {
             RipProgress p; p.state = RipState::Ripping;

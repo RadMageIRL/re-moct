@@ -56,7 +56,7 @@ inline const char* arStatusPassLabel(ARStatus s) {
         case ARStatus::Matched_v1:   return "AR v1 OK";
         case ARStatus::NotFound:     return "no match";
         case ARStatus::NetworkError: return "network error";
-        case ARStatus::ReadError:    return "preamble read error (inconclusive)";
+        case ARStatus::ReadError:    return "some audio could not be read (inconclusive)";
         case ARStatus::NotQueried:   return "not queried";
     }
     return "???";              // same reasoning as above - visibly broken, not plausible

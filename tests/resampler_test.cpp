@@ -66,7 +66,7 @@ int main() {
         { const auto t = std::chrono::steady_clock::now(); all(r, Src{ &v }, 0, 512); ours = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); }
         { ma_data_converter_config c = ma_data_converter_config_init(ma_format_f32, ma_format_f32, 2, 2, in, out); ma_data_converter d; ma_data_converter_init(&c, nullptr, &d); V o(out * 2 * 11); ma_uint64 i = in * 10, n = out * 11; const auto t = std::chrono::steady_clock::now();
           ma_data_converter_process_pcm_frames(&d, v.data(), &i, o.data(), &n); theirs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); ma_data_converter_uninit(&d, nullptr); }
-        std::printf("%6u to %u: %5.0f times real time (%.2f %% of one processor), miniaudio's converter %5.0f times\n", in, out, 10 / ours, ours * 10, 10 / theirs); CHECK(ours < 5); }
+        std::printf("%6u to %u: %5.0f times real time (%.2f %% of one processor), miniaudio's converter %5.0f times\n", in, out, 10 / ours, ours * 10, 10 / theirs); CHECK(ours < 10); }   // faster than real time, in an emulator as well (5.5 s there, 0.2 s on a computer)
     if (g_fail) { std::printf("resampler_test: %d FAILURE(S)\n", g_fail); return 1; }
     std::printf("resampler_test: ALL PASS\n"); return 0;
 }

@@ -3033,12 +3033,13 @@ void CDRipper::worker(std::string          drive_letter,
             // CD-S4: "never asked" gets its own bucket. It used to fall into
             // ar_none, so a CUETools or Local rip reported twelve failed
             // AccurateRip lookups that were never attempted.
-            int ar_v2=0, ar_v1=0, ar_none=0, ar_nq=0;
+            int ar_v2=0, ar_v1=0, ar_none=0, ar_nq=0, ar_open=0;
             for (const ripsel::Item& item : plan) {
                 const ARTrackResult& r = ar_results[(size_t)item.toc_index];
                 if (r.status==ARStatus::Matched_v2) ++ar_v2;
                 else if (r.status==ARStatus::Matched_v1) ++ar_v1;
                 else if (r.status==ARStatus::NotQueried) ++ar_nq;
+                else if (r.status==ARStatus::ReadError)  ++ar_open;     // asked, but some of it could not be read
                 else ++ar_none;
             }
             fprintf(lf, "\n=== Summary ===\n");
@@ -3052,12 +3053,13 @@ void CDRipper::worker(std::string          drive_letter,
             // The fourth term appears ONLY when it is non-zero. In AccurateRip
             // mode checkAR always assigns a real verdict, so ar_nq is 0 there and
             // this line stays character-identical - the stop condition.
+            const std::string open = ar_open ? ", " + std::to_string(ar_open) + " inconclusive" : std::string();
             if (ar_nq > 0)
-                fprintf(lf, "AR: %d v2 + %d v1 matched, %d not found, %d not queried / %d total\n",
-                        ar_v2, ar_v1, ar_none, ar_nq, sel_count);
+                fprintf(lf, "AR: %d v2 + %d v1 matched, %d not found%s, %d not queried / %d total\n",
+                        ar_v2, ar_v1, ar_none, open.c_str(), ar_nq, sel_count);
             else
-                fprintf(lf, "AR: %d v2 + %d v1 matched, %d not found / %d total\n",
-                        ar_v2, ar_v1, ar_none, sel_count);
+                fprintf(lf, "AR: %d v2 + %d v1 matched, %d not found%s / %d total\n",
+                        ar_v2, ar_v1, ar_none, open.c_str(), sel_count);
             if (mode == RipMode::LocalVerify)
                 fprintf(lf, "Two reads: %d the same, %d different, %d not verified / %d total\n",
                         reads_same, reads_differ, reads_open, sel_count);

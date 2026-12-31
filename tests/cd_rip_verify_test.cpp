@@ -411,11 +411,12 @@ int main() {
     // of a disc and CUETools ten, and silence in a silent place changes no checksum: they may
     // agree although something could not be read. Then nothing may say "verified".
     {
-        std::error_code ec; wav.formats = { RipFormat::Wav, RipFormat::Flac };
-        auto verified = [&](const Result& r, int t) {       // in how many of the four places
+        std::error_code ec; wav.formats = { RipFormat::Wav, RipFormat::Flac, RipFormat::Mp3, RipFormat::Opus, RipFormat::WavPack, RipFormat::M4a };
+        const char* const tagged[] = { ".flac", ".mp3", ".opus", ".wv", ".m4a" };
+        auto verified = [&](const Result& r, int t) {       // in how many of the eight places: disc.json, five kinds of tags, the log, the cue sheet
             int n = 0;
             for (const auto& e : r.disc["accuraterip"]["tracks"]) if (e["n"] == t) n += e["status"] == "matched_v2" || e["status"] == "matched_v1" || e["confidence"] != 0;
-            n += has(slurp(r.dir / ("0" + std::to_string(t) + ".flac")), "OK (conf");
+            for (const char* x : tagged) n += has(slurp(r.dir / ("0" + std::to_string(t) + x)), "OK (conf");
             const auto a = r.log.find("  Track 0" + std::to_string(t) + ": ["); n += a != std::string::npos && has(r.log.substr(a, r.log.find('\n', a) - a), "OK]");
             for (const auto& e : fs::directory_iterator(r.dir, ec)) if (e.path().extension() == ".cue") {
                 const auto c = slurp(e.path()); const auto b = c.find("  TRACK 0" + std::to_string(t)); n += has(c.substr(b, c.find("  TRACK 0", b + 5) - b), "ACCURATERIP");
@@ -433,7 +434,7 @@ int main() {
         g_accuraterip = db;
         const auto whole = go({}, RipMode::AccurateRip);
         CHECK(whole.end == RipState::Done && !whole.problem && has(whole.said, "Rip complete!  AR: 3v2 + 0v1 / 3 tracks"));
-        for (int t = 1; t <= TRACKS; ++t) { CHECK(verified(whole, t) == 4); CHECK(verified(first, t) == 0); }
+        for (int t = 1; t <= TRACKS; ++t) { CHECK(verified(whole, t) == 8); CHECK(verified(first, t) == 0); }
         struct { const char* what; int64_t at; int track; } const gaps[] = {
             { "a gap in the middle", LEN + 100, 2 }, { "a gap in a silent place", SILENT, 1 },
             { "a gap in the first five sectors", 2, 1 }, { "a gap in the last five sectors", SECTORS - 2, 3 } };
@@ -442,16 +443,25 @@ int main() {
             const auto r = go(d, RipMode::AccurateRip);
             CHECK(r.end == RipState::Done && r.problem && has(r.said, "Rip finished with gaps: 1 of 3 tracks, 1 unreadable sector"));
             CHECK(has(r.seen, "Track " + std::to_string(g.track) + " INCOMPLETE") && silent(r, g.track) == 1 && r.disc["extraction"]["complete"] == false);
-            for (int t = 1; t <= TRACKS; ++t) CHECK(verified(r, t) == (t == g.track ? 0 : 4));
-            CHECK(has(r.log, "AR: 2 v2 + 0 v1 matched, 1 not found / 3 total"));
+            for (int t = 1; t <= TRACKS; ++t) CHECK(verified(r, t) == (t == g.track ? 0 : 8));
+            // And the reason is the same everywhere. In the middle of a track the checksum is another one, so the answer is "not found".
+            const bool other = g.at == LEN + 100; const std::string name = "0" + std::to_string(g.track);
+            CHECK(has(r.log, other ? "AR: 2 v2 + 0 v1 matched, 1 not found / 3 total" : "AR: 2 v2 + 0 v1 matched, 0 not found, 1 inconclusive / 3 total"));
+            CHECK(has(r.log, "  Track " + name + (other ? ": [AR not found]" : ": [AR inconclusive: read err]")));
+            for (const auto& e : r.disc["accuraterip"]["tracks"]) if (e["n"] == g.track) CHECK(e["status"] == (other ? "not_found" : "read_error"));
+            for (const char* x : tagged) CHECK(has(slurp(r.dir / (name + x)), other ? "AR: not in database" : "AR: inconclusive (some audio could not be read)"));
         }
         g_accuraterip.clear();
         g_case = "the CUETools database"; g_ctdb = true;
-        CHECK(has(slurp(go({}, RipMode::CUETools).dir / "02.flac"), "CTDBDISCSTATUS=Correct"));
+        const char* const no = "Not verified, some audio could not be read";
+        const auto good = go({}, RipMode::CUETools);
+        CHECK(!good.problem && has(good.seen, "(whole disc): Correct"));
+        for (const char* x : tagged) { const auto f = slurp(good.dir / (std::string("02") + x)); CHECK(has(f, "CTDBDISCSTATUS") && has(f, "Correct") && !has(f, no)); }
         for (const int64_t at : { (int64_t)2, SECTORS - 7 }) {
             Disc d; d.bad = { at };
             const auto r = go(d, RipMode::CUETools);
-            CHECK(r.problem && !has(r.said, "complete") && !has(slurp(r.dir / "02.flac"), "CTDBDISCSTATUS=Correct") && !has(r.seen, "(whole disc): Correct"));
+            CHECK(r.problem && !has(r.said, "complete") && has(r.seen, std::string("(whole disc): ") + no) && has(r.log, std::string("Verdict : ") + no));
+            for (const char* x : tagged) { const auto f = slurp(r.dir / (std::string("02") + x)); CHECK(has(f, no) && !has(f, "Correct")); }
         }
         g_ctdb = false; wav.formats = { RipFormat::Wav };
     }

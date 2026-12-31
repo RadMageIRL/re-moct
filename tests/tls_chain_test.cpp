@@ -41,7 +41,7 @@ static string at(const string& n) { return "http://localhost:" + to_string(g_por
 static Ent make(const string& name, const Ent* ca, Opt o = {}) {
     static long serial = 1; Ent e; e.k = o.key ? o.key : ec(); X509* x = X509_new(); e.x = shared_ptr<X509>(x, X509_free); X509_set_version(x, 2); ASN1_INTEGER_set(X509_get_serialNumber(x), serial++);
     X509_gmtime_adj(X509_getm_notBefore(x), o.from); X509_gmtime_adj(X509_getm_notAfter(x), o.to); X509_set_pubkey(x, e.k->k);
-    X509_NAME_add_entry_by_txt(X509_get_subject_name(x), "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(o.cn ? o.cn : name.c_str()), -1, -1, 0); X509_set_issuer_name(x, X509_get_subject_name(ca ? ca->x.get() : x));
+    X509_NAME* cn = X509_NAME_new(); X509_NAME_add_entry_by_txt(cn, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(o.cn ? o.cn : name.c_str()), -1, -1, 0); X509_set_subject_name(x, cn); X509_set_issuer_name(x, ca ? X509_get_subject_name(ca->x.get()) : cn); X509_NAME_free(cn);   // OpenSSL 4 gives the name of a certificate as const
     X509V3_CTX v; X509V3_set_ctx(&v, ca ? ca->x.get() : x, x, nullptr, nullptr, 0);
     auto ext = [&](int nid, const string& t) { X509_EXTENSION* z = X509V3_EXT_conf_nid(nullptr, &v, nid, t.c_str()); if (!z) { printf("extension %s\n", t.c_str()); abort(); } X509_add_ext(x, z, -1); X509_EXTENSION_free(z); };
     ext(NID_basic_constraints, o.basic ? o.basic : o.ca ? "critical,CA:TRUE" : "critical,CA:FALSE"); ext(NID_key_usage, o.ca ? "critical,keyCertSign,cRLSign" : "critical,digitalSignature");

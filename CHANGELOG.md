@@ -50,7 +50,7 @@ instances that run at the same time, and play counts.
 
 ### Limitations
 
-- The ARM packages of this version are tested in emulation only. 1.6.8 was tested on a Raspberry Pi 4.
+- ARM: the automated tests of this version passed in emulation and on a Raspberry Pi 4, those of the 32-bit version with a 64-bit kernel. CD drives on ARM are not tested.
 
 ## [1.6.10] - 2026-12-30
 

@@ -210,8 +210,8 @@ with their SHA-256 checksums.
   | File name | System | Tested on |
   |---|---|---|
   | `...-linux-x86_64-debian13` | 64-bit PC, Debian `amd64` | PC |
-  | `...-linux-aarch64-debian13` | 64-bit ARM, Debian `arm64`, Raspberry Pi OS (64-bit) | Raspberry Pi 4 (1.6.8) and emulation |
-  | `...-linux-armhf-debian13` | 32-bit ARM, Debian `armhf` | emulation only |
+  | `...-linux-aarch64-debian13` | 64-bit ARM, Debian `arm64`, Raspberry Pi OS (64-bit) | Raspberry Pi 4 and emulation |
+  | `...-linux-armhf-debian13` | 32-bit ARM, Debian `armhf` | Raspberry Pi 4 with a 64-bit kernel, automated tests only, and emulation |
 
   The 32-bit ARM build needs an ARMv7 processor with hardware floating point. ARMv6, as in
   the Raspberry Pi 1, Zero and Zero W, is not supported. `dpkg --print-architecture` prints
